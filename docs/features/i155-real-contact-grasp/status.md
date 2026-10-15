@@ -199,3 +199,68 @@ design** (not weakened).
 repairs the already-red `test_execution_stack_moves_arm_along_a_trajectory`), or
 (ii) re-scope PR-B. Recommend (i): without a working jaw servo the classical
 track cannot grasp anything, so it is a prerequisite for PR-C too.
+
+---
+
+## MANAGER ESCALATION + DECISION (2026-10-15) — ESCALATING, branch paused
+
+I (worktree manager) reviewed the implementer's BLOCKING escalation and **independently
+reproduced** the core fact. The escalation stands.
+
+**Manager re-verification (VERIFIED by execution, domain 83, `mujoco.launch.py nav:=false`):**
+javadoc-ok — at **rest**, with no command published, `/joint_states` reports the jaw joints
+**outside their declared URDF range `[-1.5, 0]`**:
+`left_gripper = +0.3905, right_gripper = +0.3905, left_gripper_mirror = -0.4853,
+right_gripper_mirror = -0.4853`. A jaw joint cannot legitimately be at `+0.39` rad when its
+limit is `0.0`; the jaw servo is not holding its angle, corroborating the implementer's
+finding that the jaws cross/jam past closed and that MoveIt then refuses every plan with
+`START_STATE_IN_COLLISION` on the gripper links.
+
+**Concrete root-cause candidate (manager, read from the model — supports, does not replace,
+the implementer's execution evidence):** `src/robot_description/urdf/gripper.xacro:229-237`
+declares the **mirror** joint `<limit lower="${gripper_joint_lower}" upper="${gripper_joint_upper}">`
+= `[-1.5, 0]` — the *same* range as the driven joint — while giving it
+`<mimic joint="<side>_gripper" multiplier="-1">`. For a `-1` mimic the mirror's natural range is
+the **negation** of the driven joint's (`[0, +1.5]`). With `[-1.5, 0]`, every open command
+(negative) drives the mirror *positive*, outside its own limits → the jaw pair is driven into
+its stops and the two jaws fight/cross. `gripper.xacro` is unchanged since **PR5 / #86**
+(`git log`: `c7f1f83`) — so this is **pre-existing**, not introduced by this branch.
+
+**Why this blocks PR-B:** a friction pinch requires the jaws to (1) open to straddle the
+0.05 m remote and (2) hold a commanded angle at contact. R2's in-scope levers (close target,
+dwell, hold column, MoveIt vel/accel) all presuppose a working jaw servo. No amount of tuning
+inside `src/robot_moveit/` can open a jaw that does not move, and no plan is accepted while
+the jaw state is in self-collision.
+
+**Fix surface (ALL outside #155's owned paths, and `robot_description` is forbidden by the
+issue body):** `src/robot_description/` (mirror-joint limits for the `-1` mimic; MJCF jaw
+`<position kp>` lacking `kv`/`dampratio`; `<joint range>` not enforced at runtime; the
+dfki-ric `<mimic>` handling) and/or `src/robot_bringup/params/controllers.yaml`; the
+un-disabled collision pairs are in `robot_moveit_config/config/sisyphus.srdf` (also not owned).
+
+**What was NOT done (deliberately):** no attach-on-close anywhere; no fake acceptance; no
+edit to any out-of-scope file. The acceptance test `test_grasp_holds_through_lift_and_carry`
+fails **on the blocker, unweakened**.
+
+**State:** in-scope work implemented + committed on `feat/i155-real-contact-grasp`
+(`048fc84`, `cdeb370`, `176bd26`, `e03070f`, `874fe34`); unit tests + linters green; acceptance
+test fails on the blocker. **No PR opened** (branch cannot be green). Escalation posted on
+issue #155. Awaiting Sisyphus's decision.
+
+**Recommendation (to Sisyphus):** re-open `robot_description` (+ the SRDF collision pairs) for
+a jaw-actuation fix as its own small PR **before** PR-B/PR-C — the classical track cannot grasp
+anything without a working jaw servo, so it is a prerequisite for the whole manipulation track
+(it also repairs the pre-existing red `test_execution_stack_moves_arm_along_a_trajectory`).
+Alternative: re-scope PR-B to "planning + arm motion to a pre-grasp pose" without the pinch,
+which defeats the PR's stated purpose (R4 is the whole point).
+
+## Loop (updated)
+
+- [x] prerequisite check
+- [x] context-explorer (context.md)
+- [x] rulings (R1-R10)
+- [x] implementer (implemented, committed — blocked at the jaw)
+- [ ] red-team — not run: blocked before a green implementation (red-teaming a blocked branch wastes a round)
+- [ ] test-runner
+- [ ] PR — not opened: the branch cannot be green while the jaw servo is broken
+- [x] **ESCALATED to Sisyphus (design fork / scope blocker)**
