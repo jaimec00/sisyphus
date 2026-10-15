@@ -263,6 +263,7 @@ class PlanningSceneBridge(Node):
         """
         value = _parameter_or_none(self, 'excluded_object_ids') or []
         return {str(item) for item in value}
+
     def _tick(self):
         world_json = self._read_world_json()
         if world_json is None:
