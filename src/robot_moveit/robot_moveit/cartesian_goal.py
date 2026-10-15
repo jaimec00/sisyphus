@@ -161,6 +161,7 @@ import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from robot_moveit.world_to_scene import scene_objects_from_world_json
 from robot_moveit_ros_interfaces.srv import CartesianGoal
 from robot_world_ros_interfaces.srv import GetWorld
@@ -353,6 +354,22 @@ def _orientation_error(rotation, preferred_quaternion):
     return 2.0 * math.acos(min(1.0, max(-1.0, dot)))
 
 
+def _parameter_or_none(node, name):
+    """Return a declared parameter's value, or ``None`` while it is uninitialized.
+
+    A parameter declared by *type* (see :class:`CartesianGoalNode.__init__`) has
+    no value until someone sets one, and rclpy answers ``get_parameter`` with
+    ``ParameterUninitializedException`` rather than a default. "Unset" is the
+    documented disabled state for the issue #155 switches, so it is translated to
+    ``None`` here instead of leaking an exception out of a service handler.
+    """
+    from rclpy.exceptions import ParameterUninitializedException
+    try:
+        return node.get_parameter(name).value
+    except ParameterUninitializedException:
+        return None
+
+
 def _as_axis(value):
     """Return ``value`` as a normalised 3-tuple, or ``None`` when disabled.
 
@@ -482,10 +499,16 @@ class CartesianGoalNode(Node):
                                DEFAULT_START_TOLERANCE_RAD)
         # Issue #155 / R5: optional orientation constraints (empty = disabled,
         # the pre-#155 behaviour). See the module docstring.
-        self.declare_parameter('approach_axis', [])
-        self.declare_parameter('grasp_axis', [])
+        # Issue #155 / R5: optional orientation constraints. Declared by *type*
+        # (not by an empty-list default): rclpy infers BYTE_ARRAY from an empty
+        # list, which would then refuse the DOUBLE_ARRAY a caller sets (verified:
+        # "Wrong parameter type, expected 'Type.BYTE_ARRAY'"). Declaring by type
+        # leaves the value unset until a caller sets one, which is exactly the
+        # "no constraint" default.
+        self.declare_parameter('approach_axis', Parameter.Type.DOUBLE_ARRAY)
+        self.declare_parameter('grasp_axis', Parameter.Type.DOUBLE_ARRAY)
         self.declare_parameter('axis_min_dot', DEFAULT_AXIS_MIN_DOT)
-        self.declare_parameter('prefer_orientation', [])
+        self.declare_parameter('prefer_orientation', Parameter.Type.DOUBLE_ARRAY)
         self.declare_parameter('max_velocity_scaling_factor',
                                DEFAULT_VELOCITY_SCALING)
         self.declare_parameter('max_acceleration_scaling_factor',
@@ -575,14 +598,14 @@ class CartesianGoalNode(Node):
 
         Returns ``(approach_axis, grasp_axis, min_dot, prefer_orientation)``.
         """
-        prefer = self.get_parameter('prefer_orientation').value or []
+        prefer = _parameter_or_none(self, 'prefer_orientation') or []
         quaternion = None
         if len(prefer) == 4:
             norm = sum(float(v) ** 2 for v in prefer) ** 0.5
             if norm > 0.0:
                 quaternion = tuple(float(v) / norm for v in prefer)
-        return (_as_axis(self.get_parameter('approach_axis').value),
-                _as_axis(self.get_parameter('grasp_axis').value),
+        return (_as_axis(_parameter_or_none(self, 'approach_axis')),
+                _as_axis(_parameter_or_none(self, 'grasp_axis')),
                 float(self.get_parameter('axis_min_dot').value),
                 quaternion)
 

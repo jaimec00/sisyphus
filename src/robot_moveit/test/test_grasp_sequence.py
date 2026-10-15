@@ -168,13 +168,32 @@ def observation(stack):
     sequencer = gs.GraspSequencer(stack._node, stack.spin_for, log=print)
     record = {'sequencer': sequencer, 'fixture': fixture_document(),
               'world_path': stack._world_path}
-    record['scene_ids_before'] = sequencer.planning_scene_object_ids()
+    ids_before = sequencer.wait_for_scene_object(gs.OBJECT_ID)
+    assert ids_before is not None, (
+        'the planning scene never received %r from the fixture; the world '
+        'service or the bridge did not come up:\n%s'
+        % (gs.OBJECT_ID, stack.logs[-2000:]))
+    record['scene_ids_before'] = ids_before
     record['sim_service_ready'] = _wait_for_sim_service(stack)
     started = time.monotonic()
     record['result'] = sequencer.grasp_and_carry()
     record['seconds'] = time.monotonic() - started
-    record['scene_ids_after'] = sequencer.planning_scene_object_ids()
+    after = sequencer.wait_for_scene_object(gs.OBJECT_ID)
+    record['scene_ids_after'] = after if after is not None else set()
+    if not record['result'].success:
+        print(_collision_report(stack))
+        print('[i155-grasp] joint states: %r'
+              % {k: round(v, 4) for k, v in
+                 sorted(sequencer.joint_state_snapshot().items())})
     return record
+
+
+def _collision_report(stack):
+    """Return the stack log's collision-adapter diagnostics (a test aid)."""
+    lines = [line for line in stack.logs.splitlines()
+             if 'CheckStartStateCollision' in line or 'Collision' in line
+             or 'contact(s) detected' in line]
+    return '[i155-grasp] collision diagnostics:\n' + '\n'.join(lines[-20:])
 
 
 def _wait_for_sim_service(stack):
@@ -208,7 +227,8 @@ def test_remote_is_in_the_planning_scene_before_the_grasp(observation):
     This is the precondition that makes the rest meaningful -- the grasp would be
     vacuous if the world service never served the remote, or the planning-scene
     bridge never mirrored it (the object is intentionally absent from the frozen
-    seed, so it can only arrive through this fixture).
+    seed, so it can only arrive through this fixture). The ``observation`` fixture
+    already waits for it; this test states the claim.
     """
     ids = observation['scene_ids_before']
     assert gs.OBJECT_ID in ids, (

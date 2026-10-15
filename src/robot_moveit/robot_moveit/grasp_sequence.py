@@ -264,6 +264,7 @@ class GraspSequencer:
 
         self._column_lift = None
         self._joint_states_seen = threading.Event()
+        self._last_joint_state = {}
         self.object_pose_after_close = None
         self.object_pose_after_carry = None
         self._joint_sub = node.create_subscription(
@@ -277,6 +278,7 @@ class GraspSequencer:
 
     def _on_joint_state(self, message):
         values = dict(zip(message.name, message.position))
+        self._last_joint_state = values
         if 'column_lift' in values:
             self._column_lift = float(values['column_lift'])
             self._joint_states_seen.set()
@@ -408,8 +410,18 @@ class GraspSequencer:
         attached to the robot (``...attached_collision_objects``) -- reading
         both is what makes acceptance 3's "never attached" claim checkable from
         the planner's own view of the world, not just from a log line.
+
+        ``PlanningSceneComponents`` is a bitmask and defaults to 0: asking for
+        no components returns an *empty* scene, which reads exactly like "the
+        world has no objects". Both the world geometry and the attached-object
+        set are requested explicitly (verified: with the default mask the
+        service answered a populated scene with an empty one).
         """
+        from moveit_msgs.msg import PlanningSceneComponents
         request = GetPlanningScene.Request()
+        request.components.components = (
+            PlanningSceneComponents.WORLD_OBJECT_GEOMETRY
+            | PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS)
         response = self._call(
             self._client(GetPlanningScene, PLANNING_SCENE_SERVICE), request,
             timeout=PARAM_SERVICE_TIMEOUT_S)
@@ -418,6 +430,27 @@ class GraspSequencer:
         ids |= {obj.object.id
                 for obj in scene.robot_state.attached_collision_objects}
         return ids
+
+    def wait_for_scene_object(self, object_id, *, present=True, timeout=None):
+        """Return the scene's object ids once they (dis)agree about ``object_id``.
+
+        Returns ``None`` if the scene never agreed within the budget. The ids are
+        returned *from the matching poll* rather than re-read afterwards: the
+        scene is updated by the bridge's own 2 s tick and asynchronously by
+        move_group, so a second immediate read can legitimately observe a
+        different state and would turn a satisfied wait into a flaky assertion.
+        """
+        deadline = time.monotonic() + (SCENE_CHANGE_TIMEOUT_S
+                                       if timeout is None else timeout)
+        while time.monotonic() < deadline:
+            try:
+                ids = self.planning_scene_object_ids()
+            except SequenceError:
+                ids = None
+            if ids is not None and (object_id in ids) == present:
+                return ids
+            self._spin(0.3)
+        return None
 
     def _wait_for_scene(self, object_id, present):
         """Spin until the planning scene (dis)agrees about ``object_id``."""
@@ -459,6 +492,16 @@ class GraspSequencer:
         self._log('jaw command [column_lift, left, right] = %s'
                   % [round(v, 4) for v in message.data])
         return tuple(message.data)
+
+    def joint_state_snapshot(self):
+        """Return the latest ``/joint_states`` sample as ``{name: position}``.
+
+        Diagnostics only: a grasp that cannot plan is usually explained by the
+        *current* robot state (which jaw angle the sim actually holds, whether
+        the mirror joints track), and that is not visible from the goal alone.
+        """
+        self._wait_for_column_lift()
+        return dict(self._last_joint_state)
 
     def _wait_for_column_lift(self):
         deadline = time.monotonic() + TF_TIMEOUT_S
@@ -529,9 +572,14 @@ class GraspSequencer:
                         self.set_goal_constraints)
             self._stage(result, 'exclude_from_scene',
                         self.exclude_from_planning_scene)
-            self._stage(result, 'open_jaws', lambda: self.set_jaw(OPEN_ANGLE))
             self._stage(result, 'pre_grasp', lambda: self.move_to(
                 _offset(base, PRE_GRASP_OFFSET)))
+            # The jaws open *after* the arm is clear of the body, not before:
+            # the sim starts them closed, and wide-open jaws swinging past the
+            # column on the way out is a self-collision the planner then has to
+            # route around (or refuse). From the pre-grasp there is nothing to
+            # hit.
+            self._stage(result, 'open_jaws', lambda: self.set_jaw(OPEN_ANGLE))
             self._stage(result, 'grasp', lambda: self.move_to(base))
             self._stage(result, 'dwell', lambda: self._spin(DWELL_S))
             result.relative_after_close = self._stage(

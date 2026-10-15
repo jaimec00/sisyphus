@@ -65,6 +65,7 @@ import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from robot_moveit.scene_geometry import BOX, CYLINDER
 from robot_moveit.world_to_scene import (
     scene_objects_from_world_json,
@@ -84,6 +85,23 @@ _PRIMITIVE_DIMENSIONS = {
     # the only place it happens.
     CYLINDER: lambda dims: [float(dims[1]), float(dims[0])],
 }
+
+
+def _parameter_or_none(node, name):
+    """Return a declared parameter's value, or ``None`` while it is uninitialized.
+
+    ``excluded_object_ids`` is declared by *type* (rclpy infers ``BYTE_ARRAY``
+    from an empty-list default, which would refuse the ``STRING_ARRAY`` a holder
+    sets -- verified). A type-only declaration has no value until someone sets
+    one, and rclpy answers ``get_parameter`` with
+    ``ParameterUninitializedException``; "unset" is the documented "exclude
+    nothing" state, so it is translated to ``None``.
+    """
+    from rclpy.exceptions import ParameterUninitializedException
+    try:
+        return node.get_parameter(name).value
+    except ParameterUninitializedException:
+        return None
 
 
 def collision_object_for(scene_object: SceneObject) -> CollisionObject:
@@ -151,9 +169,12 @@ class PlanningSceneBridge(Node):
         # wrongly block the lift/carry plan (the arm cannot collide with
         # something it is holding), and #155's ruling forbids attaching it. The
         # exclusion is planning-only bookkeeping: the sim body stays a free
-        # joint, untouched. Empty by default, so every existing caller is
+        # joint, untouched. Unset by default, so every existing caller is
         # unchanged; a holder sets it for the grasp's duration and clears it.
-        self.declare_parameter('excluded_object_ids', [])
+        # Declared by *type*, not by an empty-list default: rclpy infers
+        # BYTE_ARRAY from `[]` and would then refuse the STRING_ARRAY a caller
+        # sets (verified against the installed rclpy).
+        self.declare_parameter('excluded_object_ids', Parameter.Type.STRING_ARRAY)
 
         world_service = self.get_parameter('world_service').value
         apply_service = self.get_parameter('apply_service').value
@@ -240,9 +261,8 @@ class PlanningSceneBridge(Node):
         *runtime* switch a holder flips -- a cached copy would ignore it, and
         the holder's object would be re-added on the next poll.
         """
-        value = self.get_parameter('excluded_object_ids').value or []
+        value = _parameter_or_none(self, 'excluded_object_ids') or []
         return {str(item) for item in value}
-
     def _tick(self):
         world_json = self._read_world_json()
         if world_json is None:
