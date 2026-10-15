@@ -182,19 +182,21 @@ def _launch_file(package, name):
 _SHM_NAME_RE = re.compile(r'^(?:fastrtps_|sem\.fastrtps_)')
 
 
-def _unique_domain_id():
+def _unique_domain_id(base=EXECUTION_DOMAIN_BASE):
     """Return a per-run ROS domain id derived from the process id.
 
     Never a fixed literal: two concurrent invocations of this suite must not
     share a domain (nor the FastDDS SHM port namespace that hangs off it), the
     exact hazard the re-red-team reproduced by running this suite twice on the
     hardcoded ``120``. ``base + (pid % span)`` is cheap, deterministic within a
-    process, and spreads simultaneous runs across ``span`` values.
+    process, and spreads simultaneous runs across ``span`` values. ``base`` is a
+    parameter so a sibling suite (issue #155's grasp test) can pick its own band
+    rather than colliding with this one.
     """
-    return str(EXECUTION_DOMAIN_BASE + (os.getpid() % PYTEST_DOMAIN_PID_SPAN))
+    return str(base + (os.getpid() % PYTEST_DOMAIN_PID_SPAN))
 
 
-def _next_retry_domain_id(domain_id):
+def _next_retry_domain_id(domain_id, base=EXECUTION_DOMAIN_BASE):
     """Return a domain different from ``domain_id`` for a fresh-domain retry."""
     return str(int(domain_id) + PYTEST_DOMAIN_PID_SPAN + next(_DOMAIN_ATTEMPT))
 
@@ -477,11 +479,25 @@ class _ExecutionStack:
     (test_mujoco_launch.py): a private domain, a launch subprocess in its own
     process group, one SingleThreadedExecutor, ``killpg`` on exit. Adds a
     stacked ``joint_states`` recorder the trajectory assertions read.
+
+    ``DOMAIN_BASE``/``WORLD_FILENAME``/``_write_world`` are overridable so a
+    sibling suite (issue #155) can reuse all of this hygiene -- the orphan reap,
+    the SHM sweep, the fresh-domain retry, the readiness ladder -- while seeding
+    a different world from a different domain band.
     """
+
+    #: Domain band for this stack (see :data:`EXECUTION_DOMAIN_BASE`).
+    DOMAIN_BASE = EXECUTION_DOMAIN_BASE
+    #: ``printf``-style template for the live world file: domain, pid.
+    WORLD_FILENAME = 'pr2_i147_execution_%s_%d.json'
+
+    def _write_world(self, path):
+        """Seed the live world-state file the launched stack will serve."""
+        return _seed_live_world(path)
 
     def __init__(self, domain_id=None):
         self._domain_id = (str(domain_id) if domain_id is not None
-                           else _unique_domain_id())
+                           else _unique_domain_id(self.DOMAIN_BASE))
         self._process = None
         self._group = None
         self._output = None
@@ -501,8 +517,8 @@ class _ExecutionStack:
         os.makedirs(os.path.join(os.path.expanduser('~'), '.ros'), exist_ok=True)
         self._world_path = os.path.join(
             os.path.expanduser('~'), '.ros',
-            'pr2_i147_execution_%s_%d.json' % (self._domain_id, os.getpid()))
-        _seed_live_world(self._world_path)
+            self.WORLD_FILENAME % (self._domain_id, os.getpid()))
+        self._write_world(self._world_path)
 
         # Clear stale FastDDS state *before* launching: reap this worktree's
         # escaped children (an orphan `robot_state_publisher` reparented to
@@ -707,19 +723,21 @@ def _is_transient_bringup_failure(text):
     return any(marker in text for marker in _TRANSIENT_BRINGUP_MARKERS)
 
 
-def _bring_up_stack(domain_id):
-    """Launch on ``domain_id`` and return a *ready* ``_ExecutionStack``.
+def _bring_up_stack(domain_id, stack_cls=None):
+    """Launch on ``domain_id`` and return a *ready* stack instance.
 
     Readiness is two-stage and both stages matter: the ``cartesian_goal``
     service must answer (the goal node is up), and ``/joint_states`` must be
     flowing (the sim's controllers are spawned and active). The second lags the
     first by tens of seconds -- the embedded controller_manager serialises
     controller switches -- so the recorder is attached immediately and re-armed,
-    and the joint-state wait gets its own generous budget.
+    and the joint-state wait gets its own generous budget. ``stack_cls`` lets a
+    sibling suite reuse the ladder with its own world fixture.
     """
     from robot_moveit_ros_interfaces.srv import CartesianGoal
 
-    running = _ExecutionStack(domain_id=domain_id)
+    stack_cls = stack_cls or _ExecutionStack
+    running = stack_cls(domain_id=domain_id)
     running.__enter__()
     try:
         running.wait_for_client(
@@ -766,8 +784,10 @@ def stack():
     """
     last_error = None
     for attempt in range(_BRINGUP_ATTEMPTS):
-        domain_id = (_unique_domain_id() if attempt == 0
-                     else _next_retry_domain_id(_unique_domain_id()))
+        domain_id = (_unique_domain_id(_ExecutionStack.DOMAIN_BASE)
+                     if attempt == 0
+                     else _next_retry_domain_id(
+                         _unique_domain_id(_ExecutionStack.DOMAIN_BASE)))
         try:
             running = _bring_up_stack(domain_id)
         except Exception as exc:  # noqa: BLE001 - retry decision below

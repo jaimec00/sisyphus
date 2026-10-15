@@ -146,6 +146,14 @@ class PlanningSceneBridge(Node):
         # and the apply service is a full-scene diff -- faster would be chatter.
         self.declare_parameter('poll_period_s', 2.0)
         self.declare_parameter('service_timeout_s', 10.0)
+        # Issue #155 / R3: world object ids to keep OUT of the planning scene.
+        # While a skill holds an object the *static* scene copy of it would
+        # wrongly block the lift/carry plan (the arm cannot collide with
+        # something it is holding), and #155's ruling forbids attaching it. The
+        # exclusion is planning-only bookkeeping: the sim body stays a free
+        # joint, untouched. Empty by default, so every existing caller is
+        # unchanged; a holder sets it for the grasp's duration and clears it.
+        self.declare_parameter('excluded_object_ids', [])
 
         world_service = self.get_parameter('world_service').value
         apply_service = self.get_parameter('apply_service').value
@@ -225,6 +233,16 @@ class PlanningSceneBridge(Node):
 
     # -- loop ---------------------------------------------------------------
 
+    def _excluded_ids(self):
+        """Return the current set of world ids to keep out of the scene (R3).
+
+        Read fresh every tick (not cached in ``__init__``): the exclusion is a
+        *runtime* switch a holder flips -- a cached copy would ignore it, and
+        the holder's object would be re-added on the next poll.
+        """
+        value = self.get_parameter('excluded_object_ids').value or []
+        return {str(item) for item in value}
+
     def _tick(self):
         world_json = self._read_world_json()
         if world_json is None:
@@ -236,6 +254,20 @@ class PlanningSceneBridge(Node):
             # reported, never guessed at, and never allowed to clear the scene.
             self.get_logger().error('could not parse world document: %s' % error)
             return
+
+        # The exclusion is applied as a *filter*, before the diff: an excluded
+        # object is simply not in ``current_ids``, so ``diff_scene`` emits a
+        # REMOVE for it on the first tick after it is excluded (it was in
+        # ``self._applied_ids``) and never re-ADDs it while it stays excluded.
+        excluded = self._excluded_ids()
+        if excluded:
+            kept = [d for d in descriptors if d.object_id not in excluded]
+            if len(kept) != len(descriptors):
+                self.get_logger().info(
+                    'excluding %r from the planning scene (R3: held object) '
+                    % sorted({d.object_id for d in descriptors}
+                             & excluded))
+            descriptors = kept
 
         self._log_estimated_labels(descriptors)
 

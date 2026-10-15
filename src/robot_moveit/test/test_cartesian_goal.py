@@ -185,3 +185,80 @@ def test_target_identification_uses_the_explicit_switch():
     by_pose = CartesianGoal.Request()
     by_pose.use_target_pose = True
     assert _target_is_identifiable(by_pose)
+
+
+# -- the issue #155 orientation constraints (R5) -----------------------------
+
+def test_as_axis_normalises_and_treats_junk_as_disabled():
+    """An unset/garbage parameter means "no constraint", never a bad goal.
+
+    The parameter arrives from a launch file or a runtime ``set_parameters``
+    call, so "empty" must be the disabled state and a malformed value must
+    degrade to it -- an unparseable array turning a valid goal into a failure
+    would be a much worse behaviour than ignoring the constraint.
+    """
+    from robot_moveit.cartesian_goal import _as_axis
+
+    assert _as_axis([]) is None
+    assert _as_axis(None) is None
+    assert _as_axis([0.0, 0.0]) is None
+    assert _as_axis([0.0, 0.0, 0.0]) is None
+    assert _as_axis([0.0, 0.0, -2.0]) == (0.0, 0.0, -1.0)
+    scaled = _as_axis([3.0, 0.0, 0.0])
+    assert scaled == (1.0, 0.0, 0.0)
+
+
+def test_axes_match_is_signed_for_approach_and_absolute_for_grasp():
+    """A gripper pointing *up* is not a top-down approach; the jaws are symmetric.
+
+    The approach axis is the direction the jaws point, so its sign is
+    meaningful; the jaw-separation axis is a line, so both signs are the same
+    grasp. Getting this backwards would accept an upside-down grasp (or reject
+    half the valid ones).
+    """
+    from robot_moveit.cartesian_goal import _axes_match
+
+    identity = [[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]]
+    down = (0.0, 0.0, -1.0)
+    y_axis = (0.0, 1.0, 0.0)
+
+    # local +x -> +x: not a top-down approach
+    assert not _axes_match(identity, down, None, 0.9)
+    # local +z -> +z aligns with the requested jaw axis
+    assert _axes_match(identity, None, y_axis, 0.9) is False
+    assert _axes_match(identity, None, (0.0, 0.0, 1.0), 0.9)
+    # the jaw axis is a line: the opposite sign is accepted
+    assert _axes_match(identity, None, (0.0, 0.0, -1.0), 0.9)
+    # and no constraint at all is always satisfied
+    assert _axes_match(identity, None, None, 0.9)
+
+    flipped = [[1.0, 0, 0], [0, 1.0, 0], [0, 0, -1.0]]
+    assert not _axes_match(flipped, (0.0, 0.0, -1.0), None, 0.9)
+
+
+def test_orientation_error_is_zero_for_the_same_rotation_and_bounded():
+    """The tie-break's metric: 0 for the same orientation, pi at most.
+
+    Compared up to sign (``q`` and ``-q`` are the same orientation) -- without
+    that, the search would chase a phantom 360 deg difference.
+    """
+    from robot_moveit.cartesian_goal import _matrix_to_quaternion, _orientation_error
+
+    identity = [[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]]
+    quaternion = _matrix_to_quaternion(identity)
+    assert quaternion == pytest.approx((0.0, 0.0, 0.0, 1.0))
+    assert _orientation_error(identity, quaternion) == pytest.approx(0.0)
+    assert _orientation_error(identity, (0.0, 0.0, 0.0, -1.0)) == pytest.approx(0.0)
+    assert _orientation_error(
+        identity, (1.0, 0.0, 0.0, 0.0)) == pytest.approx(math.pi)
+
+    # a 90 deg yaw about z: the matrix -> quaternion round trip must agree with
+    # the closed form, or the tie-break is measuring the wrong angle.
+    yaw = math.pi / 2
+    rotated = [[math.cos(yaw), -math.sin(yaw), 0],
+               [math.sin(yaw), math.cos(yaw), 0],
+               [0, 0, 1.0]]
+    q = _matrix_to_quaternion(rotated)
+    assert q == pytest.approx(
+        (0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2)), abs=1e-9)
+    assert _orientation_error(rotated, quaternion) == pytest.approx(yaw)

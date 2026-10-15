@@ -69,6 +69,28 @@ arm must adopt to get there -- and it is what the Mock backend's reach test (a
 *sphere* around the shoulder) already models. Recorded in implementation.md
 along with the reason R5's literal ``pose_stamped_msg`` form cannot work here.
 
+Optional orientation constraint (issue #155 / R5)
+------------------------------------------------
+A *position-only* goal is orientation-blind: for a given point the FK search
+returns whichever in-tolerance joint state the grid reaches first, and on this
+under-actuated arm that is often a *forward* approach where a *top-down* one is
+needed (a grasp must come down onto the object with the jaws straddling its thin
+axis, else the close pinches nothing). Two optional, backward-compatible
+parameters pin the orientation without touching the goal shape:
+
+* ``approach_axis`` -- the base-frame direction the gripper's approach axis
+  (``<side>_gripper_base_link`` local ``+x``, the direction the jaws point) must
+  have at the goal;
+* ``grasp_axis`` -- the base-frame direction the jaw-separation axis (local
+  ``+z``) must have (compared by absolute value -- the jaws are symmetric).
+
+Both default to empty (disabled) so every existing caller is unchanged. When
+set, a candidate only counts if it is within ``goal_tolerance_m`` *and* every
+requested axis is aligned to at least ``axis_min_dot`` (cosine). The search then
+returns ``NO_IK_SOLUTION`` when no sampled state satisfies both -- honestly
+reporting an unreachable *constrained* goal rather than silently returning a
+mis-oriented one.
+
 Plan -> execute
 ---------------
 ``moveit_py``'s ``PlanningComponent`` plans with the full collision checker (the
@@ -130,6 +152,7 @@ memory (ruling R5's probe):
   lists of ``VariableBounds`` objects (a pybind quirk), read via
   ``entry[0].min_position`` / ``.max_position``.
 """
+import math
 import threading
 
 from geometry_msgs.msg import PoseStamped
@@ -203,6 +226,20 @@ DEFAULT_PLANNING_TIME_S = 5.0
 #: package does not ship).
 PLANNING_PIPELINE = 'ompl'
 
+#: Minimum cosine between a requested axis (``approach_axis`` / ``grasp_axis``)
+#: and the candidate's actual axis, when the constraint is enabled. 0.9 is ~26
+#: deg: loose enough that a 14-per-joint FK grid (which walks the tool joint
+#: last, so the tool orientation is quantised) still finds candidates, tight
+#: enough to reject a wrong-axis approach. Overridable per node.
+DEFAULT_AXIS_MIN_DOT = 0.9
+
+#: Default MoveIt velocity/acceleration scaling for a plan's execution. The
+#: original PR2 value (0.5) is kept as the default so existing callers are
+#: unchanged; a caller that carries a grasped object can lower it (issue #155
+#: R2(c): inertia must not break a friction hold).
+DEFAULT_VELOCITY_SCALING = 0.5
+DEFAULT_ACCELERATION_SCALING = 0.5
+
 #: Service-call / TF wait budget inside a request handler.
 _SERVICE_TIMEOUT_S = 5.0
 
@@ -266,6 +303,101 @@ def _orientation_is_unset(quaternion):
 def _distance(a, b):
     """Euclidean distance between two 3-vectors."""
     return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2) ** 0.5
+
+
+def _matrix_to_quaternion(rotation):
+    """Return ``(x, y, z, w)`` for a 3x3 rotation given as rows of a list.
+
+    Shepperd's method (largest diagonal term first, for numerical stability).
+    Pure, so the orientation tie-break is unit-testable without a robot model.
+    """
+    m = rotation
+    trace = m[0][0] + m[1][1] + m[2][2]
+    if trace > 0.0:
+        scale = (trace + 1.0) ** 0.5 * 2.0
+        w = 0.25 * scale
+        x = (m[2][1] - m[1][2]) / scale
+        y = (m[0][2] - m[2][0]) / scale
+        z = (m[1][0] - m[0][1]) / scale
+    elif m[0][0] > m[1][1] and m[0][0] > m[2][2]:
+        scale = (1.0 + m[0][0] - m[1][1] - m[2][2]) ** 0.5 * 2.0
+        w = (m[2][1] - m[1][2]) / scale
+        x = 0.25 * scale
+        y = (m[0][1] + m[1][0]) / scale
+        z = (m[0][2] + m[2][0]) / scale
+    elif m[1][1] > m[2][2]:
+        scale = (1.0 + m[1][1] - m[0][0] - m[2][2]) ** 0.5 * 2.0
+        w = (m[0][2] - m[2][0]) / scale
+        x = (m[0][1] + m[1][0]) / scale
+        y = 0.25 * scale
+        z = (m[1][2] + m[2][1]) / scale
+    else:
+        scale = (1.0 + m[2][2] - m[0][0] - m[1][1]) ** 0.5 * 2.0
+        w = (m[1][0] - m[0][1]) / scale
+        x = (m[0][2] + m[2][0]) / scale
+        y = (m[1][2] + m[2][1]) / scale
+        z = 0.25 * scale
+    return (x, y, z, w)
+
+
+def _orientation_error(rotation, preferred_quaternion):
+    """Return the rotation angle (radians) between ``rotation`` and a quaternion.
+
+    Compared up to sign (a rotation and its negation are the same orientation),
+    so the result is the *smallest* angle taking one to the other -- what an
+    orientation tie-break wants. Pure.
+    """
+    qx, qy, qz, qw = _matrix_to_quaternion(rotation)
+    px, py, pz, pw = preferred_quaternion
+    dot = abs(qx * px + qy * py + qz * pz + qw * pw)
+    return 2.0 * math.acos(min(1.0, max(-1.0, dot)))
+
+
+def _as_axis(value):
+    """Return ``value`` as a normalised 3-tuple, or ``None`` when disabled.
+
+    A parameter array that is empty (the default) or not three numbers means
+    "no constraint" -- the pre-#155 behaviour -- rather than an error, so an
+    unset parameter can never turn a valid goal into a failure. A non-zero
+    vector is normalised so a caller may pass any scale.
+    """
+    if value is None:
+        return None
+    try:
+        numbers = [float(component) for component in value]
+    except (TypeError, ValueError):
+        return None
+    if len(numbers) != 3:
+        return None
+    norm = (numbers[0] ** 2 + numbers[1] ** 2 + numbers[2] ** 2) ** 0.5
+    if norm == 0.0:
+        return None
+    return tuple(component / norm for component in numbers)
+
+
+def _axes_match(rotation, approach_axis, grasp_axis, min_dot):
+    """Return True iff ``rotation`` puts the gripper's axes where asked.
+
+    ``rotation`` is the goal link's 3x3 rotation (column 0 = the link's local
+    ``+x`` in the base frame, column 2 = its local ``+z``). The approach axis is
+    the link's local ``+x`` (the direction the jaws point) and the
+    jaw-separation axis its local ``+z``; the gripper is symmetric about the
+    grasp plane, so ``grasp_axis`` is compared by absolute value while
+    ``approach_axis`` is signed (a gripper pointing *up* is not a top-down
+    approach). With both constraints absent this is always True -- the caller's
+    unconstrained path. Pure, so it is unit-testable without a robot model.
+    """
+    if approach_axis is None and grasp_axis is None:
+        return True
+    if approach_axis is not None:
+        dot = sum(rotation[i][0] * approach_axis[i] for i in range(3))
+        if dot < min_dot:
+            return False
+    if grasp_axis is not None:
+        dot = sum(rotation[i][2] * grasp_axis[i] for i in range(3))
+        if abs(dot) < min_dot:
+            return False
+    return True
 
 
 #: A goal is *identified* either by a world object id or by an explicit pose.
@@ -348,6 +480,16 @@ class CartesianGoalNode(Node):
         self.declare_parameter('ik_max_candidates', DEFAULT_IK_MAX_CANDIDATES)
         self.declare_parameter('start_tolerance_rad',
                                DEFAULT_START_TOLERANCE_RAD)
+        # Issue #155 / R5: optional orientation constraints (empty = disabled,
+        # the pre-#155 behaviour). See the module docstring.
+        self.declare_parameter('approach_axis', [])
+        self.declare_parameter('grasp_axis', [])
+        self.declare_parameter('axis_min_dot', DEFAULT_AXIS_MIN_DOT)
+        self.declare_parameter('prefer_orientation', [])
+        self.declare_parameter('max_velocity_scaling_factor',
+                               DEFAULT_VELOCITY_SCALING)
+        self.declare_parameter('max_acceleration_scaling_factor',
+                               DEFAULT_ACCELERATION_SCALING)
 
         self._reach_radius = float(self.get_parameter('reach_radius').value)
         self._planning_time = float(
@@ -422,6 +564,35 @@ class CartesianGoalNode(Node):
             'cartesian_goal ready (reach_radius=%.2f m, frame=%s, world=%s)'
             % (self._reach_radius, BASE_FRAME, self._world_service))
 
+    def _current_constraints(self):
+        """Return the *live* orientation constraints (issue #155 / R5).
+
+        Read from the parameter server on every request rather than cached in
+        ``__init__``: a grasp caller narrows the search for its own goals (and
+        widens it back afterwards) by setting these at runtime, and a cached
+        copy would ignore that -- the failure mode the exclusion parameter in
+        ``planning_scene_bridge`` is written to avoid too.
+
+        Returns ``(approach_axis, grasp_axis, min_dot, prefer_orientation)``.
+        """
+        prefer = self.get_parameter('prefer_orientation').value or []
+        quaternion = None
+        if len(prefer) == 4:
+            norm = sum(float(v) ** 2 for v in prefer) ** 0.5
+            if norm > 0.0:
+                quaternion = tuple(float(v) / norm for v in prefer)
+        return (_as_axis(self.get_parameter('approach_axis').value),
+                _as_axis(self.get_parameter('grasp_axis').value),
+                float(self.get_parameter('axis_min_dot').value),
+                quaternion)
+
+    def _current_scaling(self):
+        """Return the live MoveIt velocity/acceleration scaling factors."""
+        return (float(self.get_parameter(
+                    'max_velocity_scaling_factor').value),
+                float(self.get_parameter(
+                    'max_acceleration_scaling_factor').value))
+
     # -- MoveIt backend ----------------------------------------------------
 
     def _moveit_py(self):
@@ -490,6 +661,12 @@ class CartesianGoalNode(Node):
             'moveit_node_name', 'goal_tolerance_m',
             'ik_samples_per_joint', 'ik_max_candidates',
             'start_tolerance_rad',
+            # Issue #155: the orientation constraints and the execution scaling
+            # are this node's own switches, not MoveIt config -- they must not
+            # be replayed into MoveItPy's parameter set.
+            'approach_axis', 'grasp_axis', 'axis_min_dot',
+            'prefer_orientation',
+            'max_velocity_scaling_factor', 'max_acceleration_scaling_factor',
         }
         params = {name: value for name, value in overrides.items()
                   if name not in own_switches}
@@ -641,7 +818,10 @@ class CartesianGoalNode(Node):
 
     # -- Cartesian -> joint-space goal (see the module docstring) ---------
 
-    def _joint_goal_for_position(self, moveit, side, target_xyz):
+    def _joint_goal_for_position(self, moveit, side, target_xyz,
+                                 approach_axis=None, grasp_axis=None,
+                                 min_dot=DEFAULT_AXIS_MIN_DOT,
+                                 prefer_orientation=None):
         """Return a joint-space goal state reaching ``target_xyz``, or ``None``.
 
         A bounded forward-kinematics search: discretise the arm's five active
@@ -650,6 +830,11 @@ class CartesianGoalNode(Node):
         candidate whose tip is closest to the target. Coarse by design -- it
         only has to land inside ``goal_tolerance_m``; the planner smooths the
         path from there.
+
+        ``approach_axis`` / ``grasp_axis`` optionally require the goal link's
+        local ``+x`` / ``+-z`` to point along the given base-frame directions
+        (see the module docstring's orientation section); a candidate must
+        satisfy every requested axis as well as the position tolerance.
 
         Why not IK: see the module docstring. The arm is 5-DOF, KDL's IK targets
         a full pose, and no single orientation covers the workspace; the FK
@@ -694,17 +879,33 @@ class CartesianGoalNode(Node):
             state.set_joint_group_positions(group_name, positions)
             state.update()
             # `get_global_link_transform` returns a 4x4 numpy matrix (verified),
-            # not a pose object -- the translation is its last column.
+            # not a pose object -- the translation is its last column and the
+            # first three columns of the top-left 3x3 are the link's local
+            # x/y/z axes in the base frame (what the optional axis constraints
+            # read).
             transform = state.get_global_link_transform(link_name)
-            return _distance(
+            distance = _distance(
                 (float(transform[0][3]), float(transform[1][3]),
                  float(transform[2][3])), target_xyz)
+            if distance > self._goal_tolerance_m:
+                return distance, False
+            rotation = [[float(transform[i][j]) for j in range(3)]
+                        for i in range(3)]
+            return distance, _axes_match(
+                rotation, approach_axis, grasp_axis, min_dot)
 
         # Global grid over the full URDF range. A 5-DOF grid is expensive, so
         # the loop exits the moment a candidate lands inside tolerance -- a
         # reachable target is usually found well before the grid is exhausted.
+        #
+        # An orientation *preference* (issue #155) changes that: the closest
+        # orientation is only knowable after the whole grid is walked, so the
+        # early exit is disabled and the tie-break replaces the
+        # lowest-position-residual rule. Without a preference the behaviour is
+        # byte-for-byte what it always was.
         best = None
         best_distance = None
+        best_error = None
         budget = self._ik_max_candidates
         for count, index in enumerate(_product_of_ranges(len(names), samples)):
             if count >= budget:
@@ -717,7 +918,23 @@ class CartesianGoalNode(Node):
                 low + (high - low) * ((index[i] + 0.5) / samples)
                 for i, (low, high) in enumerate(bounds)
             ]
-            distance = _distance_for(positions)
+            distance, axes_ok = _distance_for(positions)
+            # An axis-constrained candidate that lands in tolerance but points
+            # the wrong way is not a goal: skip it (it must never become the
+            # returned state, nor stop the search).
+            if not axes_ok:
+                continue
+            if prefer_orientation is not None:
+                state.set_joint_group_positions(group_name, positions)
+                state.update()
+                rotation = [[float(state.get_global_link_transform(link_name)[i][j])
+                             for j in range(3)] for i in range(3)]
+                error = _orientation_error(rotation, prefer_orientation)
+                if best_error is None or error < best_error:
+                    best_error = error
+                    best = positions
+                    best_distance = distance
+                continue
             if best_distance is None or distance < best_distance:
                 best_distance = distance
                 best = positions
@@ -727,11 +944,14 @@ class CartesianGoalNode(Node):
         if best is None or best_distance > self._goal_tolerance_m:
             self.get_logger().warn(
                 '%s: FK search best residual %s for (%.2f, %.2f, %.2f) '
-                '(tolerance %.2f)'
+                '(tolerance %.2f%s)'
                 % (side, ('none' if best_distance is None
                           else '%.4f m' % best_distance),
                    target_xyz[0], target_xyz[1], target_xyz[2],
-                   self._goal_tolerance_m))
+                   self._goal_tolerance_m,
+                   (', approach_axis=%s grasp_axis=%s'
+                    % (approach_axis, grasp_axis))
+                   if (approach_axis or grasp_axis) else ''))
             return None
 
         # `set_goal_state(robot_state=...)` takes moveit_py's OWN
@@ -859,7 +1079,11 @@ class CartesianGoalNode(Node):
 
         target_xyz = (target.pose.position.x, target.pose.position.y,
                       target.pose.position.z)
-        goal_state = self._joint_goal_for_position(moveit, side, target_xyz)
+        approach_axis, grasp_axis, min_dot, prefer = self._current_constraints()
+        goal_state = self._joint_goal_for_position(
+            moveit, side, target_xyz, approach_axis=approach_axis,
+            grasp_axis=grasp_axis, min_dot=min_dot,
+            prefer_orientation=prefer)
         if goal_state is None:
             return self._fail(
                 response, STATUS_FAILURE, MoveItErrorCodes.NO_IK_SOLUTION,
@@ -1002,8 +1226,8 @@ class CartesianGoalNode(Node):
         params.planning_pipeline = PLANNING_PIPELINE
         params.planning_time = self._planning_time
         params.planning_attempts = 5
-        params.max_velocity_scaling_factor = 0.5
-        params.max_acceleration_scaling_factor = 0.5
+        params.max_velocity_scaling_factor, params.max_acceleration_scaling_factor = (
+            self._current_scaling())
         return params
 
     @staticmethod

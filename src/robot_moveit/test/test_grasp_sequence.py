@@ -1,0 +1,349 @@
+# Copyright (c) 2026 Jaime C.
+#
+# Use of this source code is governed by an MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT.
+
+"""Issue #155 acceptance: the pinch holds the `remote` through lift + carry.
+
+This is the acceptance test for PR-B. It brings up the **real** execution stack
+(``robot_moveit/moveit_execution.launch.py``: MuJoCo sim + dfki-ric control stack
++ move_group + the planning-scene bridge + ``cartesian_goal``) against the
+shipped ``remote`` fixture, drives :class:`~robot_moveit.grasp_sequence.
+GraspSequencer` through pre-grasp -> approach -> close -> dwell -> lift -> carry,
+and reads the *sim* back to decide whether the grasp actually happened.
+
+The three claims, and where each is checked:
+
+* **acceptance 1** -- the jaws close on the remote at its known pose and it does
+  not drop through the lift and carry (``test_grasp_holds_through_lift_and_carry``).
+  A dropped object shows up two ways at once: its pose in the gripper frame
+  changes, and its world height falls back to the support pad.
+* **acceptance 2** -- the object tracks the gripper: its pose in the
+  ``right_gripper_base_link`` frame, captured after the close settles, is
+  maintained through the lift and carry within 15 mm and 15 deg, **and** the
+  object actually travelled with the gripper (>= 0.10 m from its fixture pose).
+  The measured maxima are printed and asserted here; the manager's numbers are
+  in R6.
+* **acceptance 3** -- no attach-on-close anywhere in the path
+  (``test_no_attach_or_equality_in_the_grasp_path``): the derived MJCF the sim
+  loads has **no** ``<equality>`` and the remote is a **free-jointed** body, and
+  the live world document's ``held_by`` is still empty after the grasp. Neither
+  is an assertion about the node's intent -- both are read off artifacts the run
+  produced.
+
+Why the stack is reused rather than rebuilt
+-------------------------------------------
+All of the DDS hygiene this suite needs (per-run domain from the pid, orphan
+reaping, ``/dev/shm`` sweeping, fresh-domain retry, the readiness ladder) is
+already implemented and hardened in ``test_moveit_execution.py``. This module
+**subclasses** its stack and overrides two class attributes -- the domain band
+and the world fixture -- instead of copying it, so a fix to that hygiene lands in
+both suites.
+
+Reading the object's pose
+-------------------------
+Acceptance 1 and 2 are judged from the **sim** (R7), through
+``mujoco_ros2_control``'s ``GetBodyState`` service, which returns the named
+body's world pose. Reading the MoveIt planning scene instead would be circular:
+the scene is exactly what the grasp path edits (R3's exclusion), and the world
+document would only echo the fixture back.
+"""
+import json
+import os
+import time
+
+import pytest
+
+from robot_moveit import grasp_sequence as gs
+from test_moveit_execution import (
+    _bring_up_stack,
+    _BRINGUP_ATTEMPTS,
+    _ExecutionStack,
+    _is_transient_bringup_failure,
+    _next_retry_domain_id,
+    _unique_domain_id,
+    STACK_READY_TIMEOUT_S,
+)
+
+#: Domain band for this suite. 140-155: clear of the execution suite's 120-135,
+#: the bridge suite's fixed 119 and the nav/other suites' lower bands, so a
+#: concurrent run of any of them shares neither a domain nor FastDDS's SHM port
+#: namespace. The value actually used is ``base + (pid % 16)`` (R6 / the peer
+#: suite's :func:`_unique_domain_id`).
+GRASP_DOMAIN_BASE = 140
+
+#: Acceptance 2's bounds (R6, the manager's numbers).
+MAX_RELATIVE_DRIFT_M = 0.015
+MAX_RELATIVE_DRIFT_DEG = 15.0
+MIN_OBJECT_DISPLACEMENT_M = 0.10
+
+#: The sim's derived MJCF (written by ``mujoco.launch.py`` at launch time) --
+#: the artifact acceptance 3's evidence is read from.
+DERIVED_MJCF = os.path.join(os.path.expanduser('~'), '.ros',
+                            'sisyphus_derived_scene.xml')
+
+
+def _fixture_path():
+    """Return the installed share path of the shipped ``remote`` fixture."""
+    from ament_index_python.packages import get_package_share_directory
+    return os.path.join(get_package_share_directory('robot_moveit'), 'world',
+                        'remote_pick_world.json')
+
+
+def fixture_document():
+    """Return the shipped fixture parsed as a ``robot_world`` document."""
+    from robot_world.storage import read_document
+    return read_document(_fixture_path())
+
+
+def _install_fixture(path):
+    """Copy the shipped fixture to ``path`` (the live file the stack serves).
+
+    The world service *writes back* to the file it is given, so the shipped
+    artifact under ``share/`` cannot be used directly -- it would be mutated (and
+    may not be writable). This is the same live-file pattern the execution suite
+    uses for its own seed.
+    """
+    import shutil
+    shutil.copyfile(_fixture_path(), path)
+    with open(path) as handle:
+        payload = json.load(handle)
+    assert any(obj['object_id'] == gs.OBJECT_ID for obj in payload['objects']), (
+        'the shipped fixture does not contain %r' % gs.OBJECT_ID)
+    return path
+
+
+class _GraspStack(_ExecutionStack):
+    """The execution stack, launched against the shipped ``remote`` fixture."""
+
+    DOMAIN_BASE = GRASP_DOMAIN_BASE
+    WORLD_FILENAME = 'i155_grasp_%s_%d.json'
+
+    def _write_world(self, path):
+        """Install the ``remote`` fixture as the live world-state file."""
+        return _install_fixture(path)
+
+
+@pytest.fixture(scope='module')
+def stack():
+    """One *ready* grasp stack for the module, retried on fresh domains.
+
+    Same contract as the execution suite's fixture (per-run domain, fresh-domain
+    retry for a transient DDS-discovery failure, a genuine defect fails every
+    attempt); only the stack class and its world fixture differ.
+    """
+    last_error = None
+    for attempt in range(_BRINGUP_ATTEMPTS):
+        domain_id = (_unique_domain_id(GRASP_DOMAIN_BASE) if attempt == 0
+                     else _next_retry_domain_id(
+                         _unique_domain_id(GRASP_DOMAIN_BASE)))
+        try:
+            running = _bring_up_stack(domain_id, _GraspStack)
+        except Exception as exc:  # noqa: BLE001 - retry decision below
+            last_error = exc
+            if not _is_transient_bringup_failure(str(exc)):
+                raise
+            if attempt + 1 < _BRINGUP_ATTEMPTS:
+                print('[i155-grasp] bringup attempt %d/%d failed transiently; '
+                      'relaunching on a fresh domain'
+                      % (attempt + 1, _BRINGUP_ATTEMPTS))
+            continue
+        with running:
+            yield running
+        return
+    raise AssertionError(
+        'the grasp stack never came up after %d attempts; last error:\n%s'
+        % (_BRINGUP_ATTEMPTS, last_error))
+
+
+@pytest.fixture(scope='module')
+def observation(stack):
+    """Run the capability once and return everything the tests assert on.
+
+    The sequence is expensive (each constrained goal walks the whole FK grid)
+    and the claims are about one physical grasp, so it runs exactly once and
+    every test reads this record.
+    """
+    sequencer = gs.GraspSequencer(stack._node, stack.spin_for, log=print)
+    record = {'sequencer': sequencer, 'fixture': fixture_document(),
+              'world_path': stack._world_path}
+    record['scene_ids_before'] = sequencer.planning_scene_object_ids()
+    record['sim_service_ready'] = _wait_for_sim_service(stack)
+    started = time.monotonic()
+    record['result'] = sequencer.grasp_and_carry()
+    record['seconds'] = time.monotonic() - started
+    record['scene_ids_after'] = sequencer.planning_scene_object_ids()
+    return record
+
+
+def _wait_for_sim_service(stack):
+    """Return True once the sim's ``GetBodyState`` service is advertised.
+
+    R7 asks for the exact runtime service name to be confirmed by a probe rather
+    than assumed; this doubles as the readiness gate for the observation channel
+    (the service appears with the sim plugin, which is up well before the first
+    goal).
+    """
+    from mujoco_ros2_control.srv import GetBodyState
+    client = stack._node.create_client(GetBodyState, gs.SIM_GET_BODY_STATE)
+    deadline = time.monotonic() + STACK_READY_TIMEOUT_S
+    while time.monotonic() < deadline:
+        stack.spin_for(0.2)
+        if client.service_is_ready():
+            return True
+    return False
+
+
+def _stage_report(result):
+    """Return a readable dump of the sequence's audit trail."""
+    lines = ['  %-24s %s %s' % (name, 'ok ' if ok else 'FAIL', detail)
+             for name, ok, detail in result.stages]
+    return '\n'.join(lines)
+
+
+def test_remote_is_in_the_planning_scene_before_the_grasp(observation):
+    """The fixture reaches MoveIt: the object is a collision object in the scene.
+
+    This is the precondition that makes the rest meaningful -- the grasp would be
+    vacuous if the world service never served the remote, or the planning-scene
+    bridge never mirrored it (the object is intentionally absent from the frozen
+    seed, so it can only arrive through this fixture).
+    """
+    ids = observation['scene_ids_before']
+    assert gs.OBJECT_ID in ids, (
+        'the planning scene never received %r from the fixture; got %r'
+        % (gs.OBJECT_ID, sorted(ids)))
+
+
+def test_sim_body_state_service_is_available(observation):
+    """R7: the observation channel is the sim's ``GetBodyState`` service."""
+    assert observation['sim_service_ready'], (
+        'no %s service on the stack; acceptance 1/2 cannot be read from the sim'
+        % gs.SIM_GET_BODY_STATE)
+
+
+def test_grasp_holds_through_lift_and_carry(observation):
+    """Acceptance 1 + 2: the pinch holds and the object travels with the gripper.
+
+    Three assertions, each with its own failure mode:
+
+    1. every stage of the sequence completed (a goal that will not plan, a
+       service that never answered -- the audit trail says which);
+    2. the object's pose **in the gripper frame** moved by no more than 15 mm /
+       15 deg between the settled close and the end of the carry (R6) -- a slip
+       or a drop shows up here directly;
+    3. the object genuinely went along: its world displacement from the fixture
+       pose is >= 0.10 m, and it is still well above the support pad it was
+       resting on (so "held" cannot be satisfied by having left it behind).
+    """
+    result = observation['result']
+    assert result.success, (
+        'the grasp sequence did not complete:\n%s' % _stage_report(result))
+
+    after_close = result.relative_after_close
+    after_carry = result.relative_after_carry
+    assert after_close is not None and after_carry is not None, (
+        'relative-pose measurements missing:\n%s' % _stage_report(result))
+
+    delta = result.relative_delta()
+    print('[i155-grasp] object in the gripper frame: after close '
+          '%.4f m / %.1f deg; after carry %.4f m / %.1f deg; drift '
+          '%.4f m / %.1f deg; world displacement %.4f m; sequence %.1f s'
+          % (after_close[0], after_close[1], after_carry[0], after_carry[1],
+             delta[0], delta[1], result.object_displacement() or 0.0,
+             observation['seconds']))
+    assert delta[0] <= MAX_RELATIVE_DRIFT_M, (
+        'the object moved %.4f m in the gripper frame through lift+carry '
+        '(limit %.3f m): it was not held by friction'
+        % (delta[0], MAX_RELATIVE_DRIFT_M))
+    assert delta[1] <= MAX_RELATIVE_DRIFT_DEG, (
+        'the object rotated %.1f deg in the gripper frame through lift+carry '
+        '(limit %.0f deg)' % (delta[1], MAX_RELATIVE_DRIFT_DEG))
+
+    fixture_object = observation['fixture'].find_object(gs.OBJECT_ID)
+    fixture_z = fixture_object.pose.position.z
+    carried = result.object_pose_after_carry
+    assert carried is not None, 'no object pose measured after the carry'
+    displacement = ((carried[0][0] - fixture_object.pose.position.x) ** 2
+                    + (carried[0][1] - fixture_object.pose.position.y) ** 2
+                    + (carried[0][2] - fixture_z) ** 2) ** 0.5
+    assert displacement >= MIN_OBJECT_DISPLACEMENT_M, (
+        'the object only moved %.4f m from its fixture pose (need >= %.2f m); '
+        'it was left behind rather than carried'
+        % (displacement, MIN_OBJECT_DISPLACEMENT_M))
+    assert carried[0][2] > fixture_z + 0.03, (
+        'the object is back at its resting height (z=%.4f vs fixture %.4f): it '
+        'was dropped through the lift' % (carried[0][2], fixture_z))
+
+
+def test_no_attach_or_equality_in_the_grasp_path(observation):
+    """Acceptance 3: no attach-on-close anywhere -- evidence, not assertion.
+
+    Three independent artifacts, each produced by this run:
+
+    1. the derived MJCF the sim loaded contains **no** ``<equality>`` element at
+       all (an attach-on-close would need one: a weld/equality constraint is the
+       only way to bind a body to the gripper in MuJoCo);
+    2. the remote's body in that MJCF is **free-jointed** (``<freejoint>``), i.e.
+       its pose is decided by contact, not by a constraint;
+    3. the live world document (rewritten by the world service during the run)
+       still records ``held_by`` as ``None`` for the remote -- the bookkeeping
+       attach-on-close would leave behind (D34's in-process backend writes it;
+       this path must not).
+    """
+    assert os.path.exists(DERIVED_MJCF), (
+        'the derived MJCF %s was not materialized; acceptance 3 cannot be '
+        'evidenced' % DERIVED_MJCF)
+    with open(DERIVED_MJCF) as handle:
+        mjcf = handle.read()
+    assert '<equality' not in mjcf, (
+        'the derived MJCF contains an <equality> element -- the sim is '
+        'constraining something, so "held by friction" is not what this run '
+        'shows')
+
+    # The remote's body block, located by its own name and bounded by the next
+    # body/element so the freejoint must belong to *it*.
+    marker = 'name="%s"' % gs.OBJECT_ID
+    assert marker in mjcf, (
+        'the remote body %r is not in the derived MJCF; the fixture never '
+        'reached the sim' % gs.OBJECT_ID)
+    start = mjcf.index(marker)
+    block = mjcf[start:mjcf.index('</body>', start)]
+    assert '<freejoint' in block, (
+        'the remote body in the derived MJCF is not free-jointed (%r) -- its '
+        'pose is constrained, not decided by contact' % block[:200])
+    assert '<weld' not in block and 'equality' not in block, (
+        'the remote body carries a weld/equality link -- attach-on-close:'
+        '\n%s' % block[:400])
+
+    world = observation['fixture']
+    assert world.find_object(gs.OBJECT_ID).held_by is None, (
+        'the fixture document itself already records the remote as held')
+    # The live file the world service writes back to is the one this run used.
+    live_path = observation['world_path']
+    assert live_path and os.path.exists(live_path), (
+        'the live world-state file %r is gone; the held_by evidence cannot be '
+        'read' % live_path)
+    from robot_world.storage import read_document
+    live_object = read_document(live_path).find_object(gs.OBJECT_ID)
+    assert live_object is not None, (
+        'the live world file no longer contains the remote')
+    assert live_object.held_by is None, (
+        'the live world file records the remote as held_by=%r -- the grasp '
+        'path wrote the attach bookkeeping (D34) it must not'
+        % live_object.held_by)
+
+
+def test_planning_scene_is_restored_after_the_grasp(observation):
+    """R3: the exclusion is temporary -- the object is mirrored again afterwards.
+
+    The exclusion exists only for the grasp; leaving it in place would silently
+    change how every later goal is planned (the object would stop blocking
+    anything), which is the kind of drift the sequence's cleanup stage exists to
+    prevent.
+    """
+    assert gs.OBJECT_ID in observation['scene_ids_after'], (
+        'the planning scene never got %r back after the grasp; the exclusion was '
+        'left in place (scene: %r)'
+        % (gs.OBJECT_ID, sorted(observation['scene_ids_after'])))
