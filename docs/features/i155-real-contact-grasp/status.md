@@ -1,0 +1,201 @@
+# status.md — issue #155 (PR B: real-contact grasp — pinch holds through lift + carry)
+
+Worktree `/home/sisyphus/worktrees/i155-real-contact-grasp`, branch `feat/i155-real-contact-grasp`,
+off `origin/main` `cca5e06` (fix(i152): coherent world seed — physical world default-on (#153)).
+Manager: Sisyphus worktree manager subagent. gh authed as `jaimec00`.
+
+## Brief (restated from the issue body — the issue IS the brief)
+
+Get the **classical track** (MoveIt 2 + dfki-ric control stack, D39) to **physically grasp the
+`remote`** — jaws close around it and **friction holds it through lift + carry**, with
+**no attach-on-close** (R4). Inherits #149 R1–R6. PR-A (#150/#151) + seed fix (#152/#153) landed the
+collidable world; PR-C composes the full chore (out of scope).
+
+**Owned paths:** `src/robot_moveit/` (+ its tests), `scripts/test_baseline.json`.
+**Do NOT touch:** `src/robot_backends/`, `src/robot_mcp/`, `src/robot_world/`, `src/robot_description/`.
+
+**Acceptance**
+1. Gripper closes on the `remote` at its known pose; object does **not** drop through lift + carry —
+   held by friction, not an equality constraint.
+2. Object pose tracks the gripper during carry (relative pose within a stated tolerance).
+3. No attach-on-close anywhere in the grasp path (R4) — **evidence, not assertion**.
+4. Full `pixi run test` green on this host (excluding documented pre-existing/environmental failures:
+   `mujoco_ros2_control` provisioning, `robot_brain` OpenClaw-CLI drift); docs-clean CI green.
+
+## Prerequisite check (manager, VERIFIED 2026-10-15) — PASS
+
+| Check | Result |
+|---|---|
+| `pixi install` | ✅ default env installed (cached) |
+| `pixi run install-openclaw` | ✅ OpenClaw 2026.10.3 installed (`node/`) |
+| `vcs import src < robot.repos` | ✅ `mujoco_ros2_control` @ f151b7d + `mujoco` 3.12.0 imported |
+| `pixi run build` | ✅ 19 packages finished (first attempt failed on a **transient** mesh download for `mujoco_ros2_control_examples`; retry green) |
+| `ros2 pkg prefix mujoco_ros2_control` | ✅ resolves to worktree `install/` |
+| Sim smoke `test_mujoco_launch.py::test_joint_command_moves_sim_state` | ✅ PASS (5 passed) — sim spawns, ros2_control loads, all 5 controllers activate |
+
+**ENV GOTCHA (manager, VERIFIED):** run everything through `pixi run bash -c '<cmd>'`, **not**
+`bash -lc`. A login shell re-sources the profile and **wipes `CONDA_PREFIX`**, so
+`mujoco_ros2_control` dies with `error while loading shared libraries: libcontroller_manager.so`.
+`bash -c` preserves pixi's activation env. Symptom of the mistake: `controller_manager
+list_controllers never became available`.
+
+## Repo state relevant to the brief (manager, VERIFIED)
+
+- The **frozen world seed** (`src/robot_world/robot_world/default_world.json`) has **no `remote`**
+  object — it holds mug/plate/bowl/counter/book/cup/sofa. `src/robot_world/` is **out of scope**.
+- `remote` already has a **physical geom profile** in two places:
+  `src/robot_description/robot_description/world_bodies.py:212` →
+  `PhysicalGeom(BOX, (0.09, 0.025, 0.01), 0.15)`; `src/robot_moveit/robot_moveit/scene_geometry.py:70`
+  → `(BOX, (0.18, 0.05, 0.02))` (full dims). Both out-of-scope-safe to read.
+- `mujoco.launch.py` takes `world_state_path` (a live world-state JSON) — so `robot_moveit` can ship
+  its own **world fixture** (a world-state file containing the `remote` at an in-reach pick pose)
+  and pass it through the launch, materializing the remote as a collidable sim body via PR-A's
+  `world_objects` path. This keeps `robot_world` untouched. (To be confirmed by context-explorer.)
+- i149 (the aborted PR3) established (VERIFIED by FK sweep) that a **top-down** grasp at
+  `z≈0.9` within 0.6 m of base is **kinematically infeasible** for the SO-101 5-DOF arm; a feasible
+  top-down pick was found at ~`(0.22, -0.15, 0.62)` (right arm). PR-B's fixture pose must be chosen
+  from the verified feasible set, not copied from i149 R8.
+
+## Rulings (manager, recorded 2026-10-15 BEFORE implementer dispatch)
+
+Context map: `docs/features/i155-real-contact-grasp/context.md` (context-explorer). Rulings are binding;
+a downstream agent that believes one is wrong escalates in-process — never silently deviates.
+
+**R1 (OQ1 — interface).** PR-B adds **no new ROS interface package**. Implement the grasp-through-carry
+capability as an in-package module `src/robot_moveit/robot_moveit/grasp_sequence.py` (a class exposing a
+`grasp_and_carry()`-style sequence), plus a thin node entry point in the same package that triggers it and
+reports status **using only `std_msgs`** (no custom `.srv`/`.action`). The acceptance test may drive the
+library in-process against the live stack, or drive the node — implementer's choice; the library is the
+deliverable capability. **Deliberate, recorded deviation from i149 R3** (a public `pick_and_place` action
+needs `robot_moveit_ros_interfaces`, which #155's owned paths exclude): the public action + brain wiring are
+**PR-C's** to add. Record this deviation in `implementation.md`; the manager posts it as a follow-up on the issue.
+
+**R2 (OQ2 — R12 surface collapse; retention levers).** `src/robot_description/` and `src/robot_bringup/`
+stay **closed**. R12(a) never existed (`arm_gripper_position_controller` is a gain-less forward position
+controller) and R12(b) is out of scope (seed freeze #152). The retention levers are therefore **all
+command-side, inside `src/robot_moveit/`**: (a) the jaw close *target angle* — command past first contact
+(the remote is 0.05 m thick; the pads close to ≈0.01 m, so commanding toward fully-closed builds sustained
+normal force at `kp=100`); (b) close dwell/settle time; (c) holding `column_lift` constant during the pinch;
+(d) MoveIt velocity/accel scaling for lift + carry (`cartesian_goal._plan_request_parameters`) so inertia
+does not break friction. **If friction retention is still unreachable after reasonable tuning on those,
+ESCALATE — do NOT silently retreat to attach-on-close and do NOT silently edit out-of-scope files.**
+
+**R3 (OQ3 — the grasped object in the planning scene).** The `remote` must **not** be an equality/physics
+attach and must **not** be MoveIt-*attached* (R4's "no attach-on-close anywhere in the grasp path" must hold
+literally). The `planning_scene_bridge` mirrors every object and `cartesian_goal` rejects a goal that collides
+with it, so while the gripper holds the remote the *static* scene copy would wrongly block the lift/carry plan.
+Ruling: **exclude the grasped object from the planning scene for the duration of the grasp** (a planning-only
+bookkeeping change owned by `robot_moveit` — e.g. the bridge gains a backward-compatible "excluded object"
+parameter/mechanism, or the sequence removes it). This is *exclusion*, **not** attachment. Implementer documents
+it as such; red-team verifies the sim body stays free-jointed and unconstrained.
+
+**R4 (OQ4 — pick pose + fixture ownership).** The `remote` fixture is a **`robot_moveit` artifact**, passed as
+`world_state_path` to `moveit_execution.launch.py` — **never a seed edit** (`robot_world` frozen). Ship it as a
+JSON in the package (`setup.py data_files` — currently only `launch/*`); the test copies it to a temp **live**
+path (the world service writes back, so a read-only share path is wrong) exactly like
+`test_moveit_execution.py::_seed_live_world`. Pick pose starts from i149's FK-verified top-down feasible point
+`(0.22, −0.15, 0.62)` (right arm) and **must be re-verified by execution on the real stack** — do not copy blind.
+
+**R5 (OQ4 — approach orientation; R2 "top-down").** `cartesian_goal` today solves a **position-only** joint
+goal (`goal_tolerance_m=0.02`, orientation uncontrolled) — a wrong-axis close would produce a silently bad
+grasp. The grasp must be executed with the **jaws straddling the remote's thin axis, approach top-down**. The
+implementer must make the approach orientation **deterministic and correct**: either (i) extend `cartesian_goal`'s
+FK sweep with an optional, backward-compatible approach/approach-axis constraint, or (ii) with the FK sweep
+unchanged, choose the fixture's yaw so the remote's 0.05 m axis aligns with the jaw axis at the verified
+top-down config. Either way the **red-team must verify the actual jaw orientation at close from the sim** (not
+just position), and the test must assert the object does not slip (which catches a wrong-axis grasp).
+
+**R6 (OQ5 — acceptance-2 tolerance).** Acceptance 2 is asserted as: the remote's pose **in the `<side>_gripper`
+(eef) frame**, captured after close+settle, is maintained through lift + carry within **translation ≤ 0.015 m and
+rotation ≤ 15°**. Additionally assert the object **actually moved with the gripper** (its world displacement ≥
+0.10 m from the fixture pose, i.e. it was carried, not left behind). These numbers are the manager's;
+the implementer records the **measured** maxima in `implementation.md`, and if the physics cannot meet them,
+**escalates** rather than silently loosening the tolerance.
+
+**R7 (OQ6 — observation channel + no-attach evidence).** Acceptance-2 evidence is read from the **sim**, via
+`GetBodyState` (`/mujoco_get_body_state`, world-frame pose of the `remote` body) — confirm the exact runtime
+service name in one probe. Acceptance-3 evidence is **greppable**: the derived MJCF for the fixture contains
+**no `<equality>`** and the remote body is a **free joint** (not a weld/attach), plus `held_by` is never written
+by this path. The test asserts both.
+
+**R8 (jaws command; #149 R10/R11).** Jaws are commanded by a **direct topic publish** of `std_msgs/Float64MultiArray`
+`[column_lift, left_gripper, right_gripper]` to **`/arm_gripper_position_controller/commands`** (topic name
+execute-verified by context-explorer). `column_lift` holds the current lift (do **not** move the column during the
+pinch). No `GripperCommand`, no gripper planning group. **Right arm** (`right_arm_controller` /
+`right_eef`); follow R11 of #149.
+
+**R9 (scope guard).** Owned paths only: `src/robot_moveit/**` + `scripts/test_baseline.json`. If any needed change
+lands outside (notably `robot_moveit_config/config/*` — the joint-limit/ompl knobs are **not** owned), stop and
+escalate rather than editing it. `scripts/test_baseline.json` ratchet must be committed with the change.
+
+**R10 (evidence quality).** Every acceptance claim is executed, not asserted: the grasp test brings up the real
+stack (`moveit_execution.launch.py`) with R6 domain hygiene from `test_moveit_execution.py`, drives the sequence,
+and reads the sim. A test that would pass on a broken grasp is a BLOCK.
+
+## Loop
+
+- [x] prerequisite check (sim/ROS-control path runs on this host)
+- [ ] context-explorer (context.md)
+- [ ] rulings
+- [ ] implementer
+- [ ] red-team (N+1)
+- [ ] test-runner
+- [ ] PR
+
+---
+
+## ESCALATION (implementer, BLOCKING) — 2026-10-15
+
+**Finding (VERIFIED by execution, not inferred): the sim's jaw joints do not
+track a position command, so acceptance 1–2 are unreachable from the owned
+paths.** Full evidence and commands in `implementation.md` §7.
+
+1. Publishing `[column_lift, 0.0, -1.5]` to
+   `/arm_gripper_position_controller/commands` leaves the **physical** right jaw
+   essentially closed — the relative angle between `right_gripper_upper_jaw_link`
+   and `right_gripper_lower_jaw_link`, read from the sim's `GetBodyState` body
+   orientations, moves **0.9° → 11.7°** and stays. `column_lift` (the same
+   message, the same controller) *does* track, so the publish path is fine.
+2. With **no command at all**, `/joint_states` reports `<side>_gripper` outside
+   the URDF's `[-1.5, 0]` range (+0.42 rad in one run, −0.13 in another), and
+   after a −1.5 command the jaw jumps to ≈ +0.42 and **stays there for every
+   later command** — the jaws cross and jam past closed.
+3. MoveIt then aborts every plan: `CheckStartStateCollision` →
+   `6 contact(s) detected : base_chassis_link - column_top, column_rail_link -
+   head_camera_link, <both sides>_gripper_lower_jaw_link - *_upper_tip_link,
+   <both sides>_gripper_lower_tip_link - *_upper_jaw_link` → `status=2`
+   (`GOAL/START_STATE_IN_COLLISION`). The stage *before* the jaw command in the
+   same run plans and executes fine, so the collision appears with the jaw state.
+4. **Pre-existing, not this PR:** `test_moveit_execution.py::
+   test_execution_stack_moves_arm_along_a_trajectory` fails on this worktree with
+   the same start-state self-collision (left arm, jaws untouched). The two
+   modules this PR edits are inert for it (new parameters default to disabled).
+
+**Why it blocks:** the jaws must open to straddle the 0.05 m remote and then hold
+a commanded angle for the pinch. R2's four in-scope levers (close target angle,
+dwell, hold column, MoveIt vel/accel) all presuppose a jaw servo that holds an
+angle; none can open a jaw that does not move — and no plan is accepted while the
+jaw state is in self-collision.
+
+**Where the fix belongs (all outside #155's owned paths):**
+`src/robot_description/` (MJCF overlay jaw actuators: `<position kp="100">` with
+no `kv`/`dampratio`, and `<joint range=…>` not enforced at runtime; the dfki-ric
+`<mimic>` handling) and `src/robot_bringup/params/controllers.yaml`; the
+un-disabled collision pairs are in
+`robot_moveit_config/config/sisyphus.srdf`. R2 keeps `robot_description` /
+`robot_bringup` closed, R9 keeps `robot_moveit_config` closed, and the issue body
+forbids `robot_description` outright.
+
+**State of the worktree:** all in-scope work is implemented and committed
+(`048fc84`, `cdeb370`): the constrained FK search (with unit tests), the
+planning-scene exclusion, `grasp_sequence.py` + node, the shipped world fixture,
+and the acceptance test (R6 domain hygiene reused by subclassing
+`_ExecutionStack`). Unit tests, linters and 4 of the 5 acceptance tests pass;
+`test_grasp_holds_through_lift_and_carry` fails on the blocker above **by
+design** (not weakened).
+
+**Ask (manager decision):** either (i) re-open `robot_description` /
+`robot_moveit_config` for a jaw-actuation + SRDF fix (Sisyphus → Jaime: this also
+repairs the already-red `test_execution_stack_moves_arm_along_a_trajectory`), or
+(ii) re-scope PR-B. Recommend (i): without a working jaw servo the classical
+track cannot grasp anything, so it is a prerequisite for PR-C too.
