@@ -151,6 +151,21 @@ sequence **once** and asserts on the record:
 
 Tests 1, 2, 4 and 5 **pass**. Test 3 fails, for the reason in §7.
 
+`scripts/test_baseline.json` is deliberately **left at `robot_moveit: 20`**. The
+ratchet only moves on an otherwise-green run (`scripts/check_test_integrity.py`),
+and this suite cannot be green while §7 stands; the count only ever has to be a
+*floor*, and the suite now produces more than it (13 + 5 + 2 + 3 + 5 = 28
+non-linter tests), so nothing fails on the count. Once §7 is resolved and the
+run is green, `pixi run test` will raise the floor itself.
+
+Fixture caveat: the pick pose sits at `y = −0.220`, i.e. **inside** the
+`|y| ≤ 0.30` navigation corridor band the #152 seed fix keeps clear. The
+`moveit_execution` stack runs with `nav:=false` by default (this PR never moves
+the base), so nothing here is affected — but a caller that runs *this fixture*
+with `nav:=true` would find the remote's support pad in the drive corridor.
+Keeping the remote out of the corridor is impossible at this arm's verified
+top-down reachable set (all of it lies in `y ∈ [−0.25, −0.10]`).
+
 ## 6. Acceptance-2 maxima
 
 **Not measured.** The sequence aborts at `grasp`, so no post-close or post-carry
