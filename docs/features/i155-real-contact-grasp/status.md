@@ -264,3 +264,92 @@ which defeats the PR's stated purpose (R4 is the whole point).
 - [ ] test-runner
 - [ ] PR — not opened: the branch cannot be green while the jaw servo is broken
 - [x] **ESCALATED to Sisyphus (design fork / scope blocker)**
+
+---
+
+## RESUME (2026-10-15, after Sisyphus) — blocker lifted, loop restarted
+
+Sisyphus: the jaw prerequisite is **fixed and merged** — PR #157 -> `origin/main` `3bc2124e`
+(issue #156 closed). Root cause was numerical instability of the jaw position DOF (pure-P
+`kp=100` on a very light jaw → undamped oscillator diverging at `dt=0.002`), fixed by joint-level
+viscous damping `d=0.9` on the four jaw joints + negating the mirror joint's limits to `[0, +1.5]`.
+
+Manager actions:
+- `git fetch origin && git rebase origin/main` → **clean, no conflicts** (branch now on `3bc2124e`).
+- Re-provisioned: `pixi install` + `pixi run build` → green (19 pkgs).
+- Re-pinned `node/` to openclaw **2026.9.1** (env-only, gitignored — the unpinned 2026.10.3 rejects
+  `robot_brain`'s shipped agents.list fragment).
+- **Re-verified the jaw by execution** (domain 84, `mujoco.launch.py nav:=false`): rest all four
+  gripper joints `0.0` (in range); `[0,0,-1.5]` → `right_gripper -1.4999 / mirror +1.4999`;
+  `[0,0,-0.75]` → `-0.75 / +0.75`; `[0,0,0.0]` → `0.0 / 0.0`. **The jaws now track.**
+- Loop restarted: resuming the implementer to drive the acceptance test green, then red-team (N+1)
+  → test-runner → PR. Rulings R1-R10 unchanged.
+
+## Loop (updated)
+
+- [x] prerequisite check
+- [x] context-explorer (context.md)
+- [x] rulings (R1-R10)
+- [x] implementer round 1 (committed; blocked on the jaw)
+- [x] **blocker resolved upstream (#157 merged); rebase + rebuild + jaw re-verified**
+- [~] implementer round 2 (resumed — driving acceptance green)
+- [ ] red-team (N+1)
+- [ ] test-runner
+- [ ] PR
+
+---
+
+## IMPLEMENTER RE-RUN (2026-10-15, after #157 merged into main 3bc2124e) — ESCALATING
+
+Rebased onto `3bc2124e` (`fix(i156)` / PR #157), rebuilt (19 pkgs green). The
+jaw blocker is **gone** — verified by execution, not assumed:
+
+* at rest all four gripper joints read 0.0 (in range); `[0,0,-1.5]` ->
+  `right_gripper -1.4999` / mirror `+1.4999`; `[0,0,-0.1]` -> `-0.1001`;
+* the old `START_STATE_IN_COLLISION` abort is gone — `grasp_and_carry()` now
+  runs **every stage** (`pre_grasp` -> `open_jaws` -> `grasp` -> `dwell` ->
+  `measure_after_close` -> `lift` -> `carry`), all goals planning + executing.
+
+**But acceptance 1/2 still fail, for a new and out-of-scope reason: the remote
+is never touched (world displacement 0.0000 m).** Measured acceptance-2 from the
+sim (R7): drift through lift+carry **0.0871 m / 0.3°** (limit 0.015 m / 15°);
+world displacement **0.0000 m** (need >= 0.10 m).
+
+**Root cause (VERIFIED by execution, worktree probes `/tmp/i155_probe*`).** The
+launch publishes a **static identity** `world -> base_link`, but the sim's
+mobile base is a **free joint** (`base_free`). Read back with
+`GetBodyState('base_link')`, the base sits ~1 cm off the origin and **rotates
+several degrees — up to ~20° of yaw — as the sequence runs** (at the close, and
+even on a mid-air jaw command). A joint goal computed in the base frame
+therefore lands the gripper wherever the base is, not where the world point is:
+in pure MuJoCo the same joint vector puts the pads 17 cm off the remote once the
+measured base transform is applied.
+
+**What was done in-scope** (commit `3134cb2`):
+
+1. fixture re-placed at the gripper's **measured** grip centre — the first pass
+   shipped it 2.6 cm off (`(0.25321,-0.22020,0.66358)` vs the measured pads'
+   midpoint at the contact angle `(0.25156,-0.24619,0.65891)`);
+2. the sequencer reads the sim's base pose and expresses every goal in that base
+   frame (logged fallback to the nominal frame when the base has drifted so far
+   the world point is unreachable in the base frame);
+3. acceptance 2 is measured from the sim (object + the gripper's wrist-roll
+   body), not the static-TF frame that carried the base's error.
+
+It is **still not enough**: the base moves *while* the jaws close and the arm
+moves, so no goal-time correction survives to the close. Anchoring the base from
+`robot_moveit` was also tried (streaming zeros to
+`/base_velocity_controller/commands`; probes 6/10) and does not hold it — the
+base still jumped 3 cm / 12° at the close.
+
+**Where the fix belongs (all outside #155's owned paths, R2/R9 closed):** the
+base needs a hold the sim's `kv=10` omni-wheel velocity actuators do not give
+it — a fixed base / stiff base-pose hold for manipulation, i.e.
+`src/robot_description/` (the `base_free` joint) and/or `src/robot_bringup/`
+(the static `world -> base_link` should be the sim's real base pose).
+
+**Ask (manager):** re-open `robot_description`/`robot_bringup` for a base hold
+as its own small PR before PR-B can be green (this also affects PR-C, which must
+move the base). No attach-on-close anywhere; no fake acceptance; the test fails
+**unweakened**. `scripts/test_baseline.json` unchanged (the suite's test count
+did not change).

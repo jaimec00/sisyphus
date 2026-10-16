@@ -4,14 +4,21 @@ Worktree `/home/sisyphus/worktrees/i155-real-contact-grasp`.
 Branch `feat/i155-real-contact-grasp`, off `origin/main` `cca5e06`.
 Implementer: OpenClaw subagent (`deepseek-flash`). Manager: Sisyphus worktree manager.
 
-> **STATUS: BLOCKED — acceptance 1 and 2 are not reachable from the owned paths.**
-> Everything in scope is implemented, committed and unit/e2e-exercised; the
-> grasp-through-carry sequence aborts at the `grasp` stage because the **sim's
-> jaw joints do not track a position command**, which (a) leaves the gripper
-> unable to straddle the remote and (b) puts MoveIt's *start state* in
-> self-collision so the planner refuses the approach. The fix belongs in
-> `src/robot_description/` (and/or `robot_moveit_config`), both of which ruling
-> R2/R9 keep closed. Escalation recorded in `status.md`; see §7 for the evidence.
+> **STATUS: BLOCKED (different blocker than the first pass).**
+> The jaw-actuation prerequisite is **fixed and merged** (#156/#157): the jaws
+> track, the old `START_STATE_IN_COLLISION` is gone, and
+> `grasp_and_carry()` now runs **every stage** (`pre_grasp` -> `open_jaws` ->
+> `grasp` -> `dwell` -> `measure` -> `lift` -> `carry`), all goals planning and
+> executing. **Acceptance 1/2 still fail: the remote never moves** (measured
+> world displacement **0.0000 m**). Cause, measured on the real stack: the
+> **sim's mobile base is a free joint** whose actual world pose is not the
+> static identity `world -> base_link` the launch publishes -- it settles ~1 cm
+> off the origin and rotates **several to ~20 degrees** during the sequence --
+> so the gripper's real world pose is not where the base-frame goal put it and
+> the 5 cm-wide remote falls outside the jaws. Everything inside
+> `src/robot_moveit/` that can address this has been done (see §7); the base
+> hold itself lives in `robot_description`/`robot_bringup` (R2/R9 keep those
+> closed). Escalation recorded in `status.md`.
 
 ---
 
@@ -107,7 +114,7 @@ its candidate budget covers completely):
 | approach axis | `(0.1066, -0.2412, -0.9646)` → 15.3° off vertical |
 | jaw-separation axis | `(0.1776, 0.9592, -0.2202)` |
 | `prefer_orientation` (x y z w) | `(-0.542888, 0.561565, 0.362414, 0.508501)` |
-| fixture `remote_1` centre | `(0.25321, -0.22020, 0.66358)` |
+| fixture `remote_1` centre | `(0.25156, -0.24619, 0.65891)` — the measured pads' midpoint at the contact angle for a 0.05 m part; the first pass shipped `(0.25321, -0.22020, 0.66358)`, i.e. 2.6 cm off (§7d) |
 | fixture yaw | `-0.183101 rad` (−10.491°) — aligns the remote's 0.05 m axis with the jaw axis |
 | derived support pad top | `0.65358` (the sim derives it from the object's own pose; no constant) |
 
@@ -168,12 +175,108 @@ top-down reachable set (all of it lies in `y ∈ [−0.25, −0.10]`).
 
 ## 6. Acceptance-2 maxima
 
-**Not measured.** The sequence aborts at `grasp`, so no post-close or post-carry
-relative pose exists to report. The design target (from the offline chain
-analysis) is ≤ 1.5° of wrist drift, i.e. well inside R6's 15° / 15 mm, but that
-is an analysis, not a measurement, and is labelled as such.
+**Measured** (from the sim, R7; the sequence runs in
+`test_grasp_sequence.py::test_grasp_holds_through_lift_and_carry`):
 
-## 7. BLOCKER — the sim's jaw joints do not track a position command
+| Quantity | Measured | Limit |
+|---|---|---|
+| object in the gripper frame, after close | **0.1590 m / 123.0°** | – |
+| object in the gripper frame, after carry | **0.2461 m / 122.8°** | – |
+| **drift through lift + carry** | **0.0871 m / 0.3°** | 0.015 m / 15° |
+| object world displacement (fixture → carry) | **0.0000 m** | ≥ 0.10 m |
+
+The drift is ~87 mm, i.e. **not held**: with the grip broken the gripper simply
+walks away from a remote that has not moved at all (0.0000 m displacement — it
+was never touched). The design target remains ≤ 1.5° of wrist drift (§4),
+unreachable while the base moves (see §7).
+
+Note the earlier pass reported `relative 0.1497 m` because acceptance 2 was
+measured with the **static-TF** `right_gripper_base_link` frame; that frame
+carries the base's error and so flattered the number. The measurement is now
+taken entirely from the sim (object + the gripper's wrist-roll body), which is
+what R7 asks for.
+
+## 7. BLOCKER — the sim's mobile base is not held, and is not where `world -> base_link` says
+
+**All VERIFIED by execution** on this worktree (probes kept under `/tmp/i155_*`,
+commands below). The jaw blocker of the first pass is *gone*: §7a.
+
+**(a) The sequence now runs end to end.** With #157 merged, the jaws track
+(`right_gripper` reaches `-1.4999` for a `-1.5` command, `-0.1001` for `-0.1`,
+and the mirror tracks at `-1x`), the `START_STATE_IN_COLLISION` abort is gone,
+and every stage of `grasp_and_carry()` plans and executes. The failure is now
+the *grasp itself*: `test_grasp_holds_through_lift_and_carry` fails on
+acceptance 2 with **world displacement 0.0000 m** — the remote is never touched.
+
+**(b) The sim's base is a free joint that is not at the origin.** The derived
+MJCF gives the mobile base `<freejoint name="base_free"/>`. Read back from the
+sim (`GetBodyState('base_link')`), it sits at:
+
+| run / moment | base position (m) | base yaw (deg) |
+|---|---|---|
+| probe 9, idle | `(-0.0082, -0.0017, -0.0004)` | -1.22 |
+| probe 11, at the grasp | `(-0.0106, -0.0018, -0.0005)` | -2.56 |
+| probe 12, at the grasp | `(-0.0002, -0.0075, -0.0005)` | +0.60 |
+| probe 12, *after the close* | `(0.0393, 0.0240, -0.0005)` | **+12.35** |
+| probe 8, after a mid-air jaw command | `(0.0098, -0.0210, -0.0005)` | -8.01 |
+| probe 5, after the close | `(0.0555, 0.0519, -0.0005)` | **+17.3** |
+
+The launch publishes a **static identity** `world -> base_link`
+(`planning_scene_bridge.launch.py`, commented as "the robot sits at the world
+origin"). Every world-frame goal therefore lands the gripper wherever the base
+happens to be — and the base moves (**up to ~20° of yaw**) *during the
+sequence*.
+
+**(c) That is what misses the remote.** The command chain is
+`cartesian_goal` computes the goal in `base_link` (via the identity TF) -> FK
+search -> a joint goal the planner executes. Confirmed independently in pure
+MuJoCo: the same joint vector that puts the pads on the remote with the base at
+the origin leaves them **17 cm** away once the base transform measured in (b)
+is applied (probe 5: pads at `(0.3667, -0.0928)` vs the remote at
+`(0.2532, -0.2202)`, exactly the FK rotated by the measured base pose).
+
+**(d) The fixture was also ~2.6 cm off the gripper's real grip centre.**
+Measured in the derived MJCF (base at the origin): with a 0.05 m object between
+the pads the contact angle is ~`-0.248 rad` and the pads' midpoint is
+`(0.25156, -0.24619, 0.65891)` — the fixture shipped the remote at
+`(0.25321, -0.22020, 0.66358)`, i.e. 2.6 cm away. **Fixed** in
+`world/remote_pick_world.json`.
+
+**(e) What was done in-scope, and why it is not enough.**
+
+* the fixture is re-placed at the measured grip centre (d);
+* the sequencer reads the base's actual world pose from the sim and expresses
+every goal in that base frame, so the gripper reaches the *world* point the
+sequence means (with a logged fallback to the nominal frame if the base has
+drifted so far that the world point is unreachable in the base frame);
+* acceptance 2 is measured from the sim (object + the gripper's wrist-roll
+body) instead of the static-TF frame, which carried the base's error.
+
+With all three in place the sequence completes and the grasp **still** misses:
+the base rotates (b) *while the jaws are closing and while the arm moves*, so
+no goal-time correction survives to the close. Anchoring the base from
+`robot_moveit` was also tried (`stdout` of a stream of zeros to
+`/base_velocity_controller/commands`; probes 6/10) and does **not** hold it —
+the base still jumped 3 cm / 12° at the close.
+
+**(f) Where the fix belongs (all outside #155's owned paths).** The base needs
+a hold the sim's `kv=10` omni-wheel velocity actuators do not give it: a fixed
+base (or a stiff base pose hold) during manipulation, i.e.
+`src/robot_description/` (the `base_free` joint) and/or `src/robot_bringup/`
+(the launch's static `world -> base_link` should be the sim's actual base pose).
+R2 keeps both closed and R9 keeps `robot_moveit_config` closed.
+
+**(g) Reachability side-effect.** With an honest base pose, a rotated base can
+put the *world* goal outside the arm's reach **in the base frame**: the lift
+goal `(0.1664, -0.2134, 0.8718)` came back as
+`no arm configuration puts the gripper within 0.02 m of (0.17, -0.29, 0.87)`
+when the base was ~20° off (run 5). That is the same root cause, surfaced by
+`cartesian_goal` honestly rather than silently mis-planned.
+
+## 7a. RESOLVED (#156/#157) — the jaw joints did not track a position command
+
+Kept for the record: this was the first pass's blocker, and it is fixed on
+`main` (`fix(i156)` / PR #157).
 
 All of the following is **VERIFIED by execution** on this worktree, with the
 commands used given.
@@ -248,12 +351,17 @@ as a follow-up on the issue.
 
 ## 9. Notes for the red-team
 
-* The **ruling** worth attacking first is R2's premise: it assumes the jaws are
-  position-commanded at `kp=100` and will hold a commanded angle. §7 shows they
-  do not — on this sim, for reasons outside the PR's paths.
+* The **ruling** worth attacking first is R2's premise — not about the jaws
+  (fixed, §7a) but about the *frame*: R5 assumes a world-frame goal reaches the
+  world point. It does not while the base is a free joint and `world ->
+  base_link` is a static identity (§7).
 * The second: R5's "top-down approach" is satisfied only to ~15° (the arm cannot
   do better at a reachable top-down point — 620 of 537,824 grid candidates meet
   `approach ≥ 0.97` at all, and none meet `approach ≥ 0.99`), so the pads meet the
   remote's faces at a ~13° wedge.
-* `test_grasp_sequence.py::test_grasp_holds_through_lift_and_carry` is expected to
-  FAIL until §7 is resolved. It is deliberately not weakened.
+* The base compensation in `grasp_sequence.py` is worth attacking as *scope*:
+  it works around the launch's static TF rather than fixing it. It is honest
+  (documented, logged fallback, no silent path) but the real fix is a base hold
+  (§7f).
+* `test_grasp_sequence.py::test_grasp_holds_through_lift_and_carry` is expected
+  to FAIL until §7 is resolved. It is deliberately not weakened.
