@@ -403,3 +403,36 @@ R2 keeps both closed and R9 keeps `robot_moveit_config` closed.
 0.015 m / 15°) and world displacement **0.0174 m** (need ≥ 0.10 m) — unweakened.
 No attach-on-close anywhere. Full evidence, the per-stage in-sim trace table and
 the candidate-by-candidate measurements are in `implementation.md` §§3–8.
+
+---
+
+## IMPLEMENTER RESUME-4 (2026-10-16) — the shove is fixed; the pads still miss the part
+
+Resumed the timed-out run (`e9cedae` and earlier; nothing was left uncommitted).
+Worked the R2 in-scope levers, in this order, measuring each:
+
+* **`93d60d2`** — press past first contact (ramped overtravel, clamped so the pads
+  can never be commanded through a 0.02 m part), lift/carry at 0.1 scaling, a
+  pre-lift settle, and per-stage sim traces. Drift **0.0968 -> 0.0492 m**,
+  rotation **8.6 -> 2.0 deg**.
+* **`f75f07f`** — **pre-close the jaws above the part** before the descent. This is
+  the fix that removed the root cause: the pads' midpoint slides ~5 cm along the
+  approach axis as the jaws travel open->closed, and the FK axis gate (0.95)
+  leaves that axis 15.3 deg off vertical, so closing the jaws *at* the part swept
+  the fingertips across it and **shoved the part 5-9 cm out of the fingers before
+  the pads ever touched it** (per-step close trace, before/after in
+  `implementation.md` §10.3). With the pre-close, the part moves **1.1 mm** through
+  the whole close and the base's yaw goes **~15 deg -> 0.02 deg**.
+
+**Still failing** (`test_grasp_holds_through_lift_and_carry`, unweakened,
+`1 failed, 10 passed`): the pads register **~8-9 mm above the part's centre** and
+the jaw settles at a `0.0435 m` gap against a `0.05 m` part — i.e. the pads close
+past the part's side faces instead of straddling them, so the lift leaves the part
+on its support (displacement 0.0038 m, rotation drift 0.6 deg).
+
+The measured cause of that last gap: the **alignment servo did not converge this
+run** (11 -> 17 -> 16 mm; r5b, jaws open, converged to 4 mm), and its last
+correction left the FK search's reachable set ("no arm configuration puts the
+gripper within 0.02 m"). Next step is the alignment, not the close: a damped
+correction and/or an aim point reachable by construction. Rulings unchanged; no
+attach-on-close; `scripts/test_baseline.json` unchanged; no PR opened.

@@ -4,17 +4,21 @@ Worktree `/home/sisyphus/worktrees/i155-real-contact-grasp`, branch
 `feat/i155-real-contact-grasp` (rebased on `3bc2124e`, the #157 jaw fix).
 Implementer: OpenClaw subagent (`deepseek-flash`). Manager: Sisyphus worktree manager.
 
-> **STATUS: the in-scope grasp pipeline works end to end and is measured; the
-> pinch itself is still not held, and the blocking mechanism is *contact with the
-> object displacing the sim's unheld base* (measured, with a no-contact control).
-> Nothing here attaches the object (R4): the failure is honest and the acceptance
-> test fails unweakened.**
+> **STATUS (2026-10-16, resume-4): the close is now clean — the part is no
+> longer shoved out of the fingers and the base no longer moves — but the pads
+> still do not register on the part's side faces: they end ~8-9 mm high at the
+> close, so the jaw closes past the part's width and the lift leaves the part
+> behind. Measured per iteration below (§10); the acceptance test still fails,
+> unweakened, and nothing here attaches the object (R4).**
 >
-> What changed in this run: the pad-alignment servo (4 mm), pad-based goals, an
-> FK local refinement, a contact-detecting walk-in close. What remains: the base
-> is pushed ~3.4 cm / ~15 deg by the grasp reaction, sweeping the arm-mounted
-> pads across the object before the pinch settles. §7 has the measurement and the
-> out-of-scope mechanism.
+> What changed in this run: the pads are driven onto the measured part by the
+> alignment servo; the close walks in, detects contact, then **presses past it**
+> (a standing position error is what makes normal force, and friction needs it);
+> the lift/carry run at a tenth of the default scaling; and — the fix this run
+> landed — the jaws are **pre-closed above the part** before the descent, so the
+> ~5 cm of fingertip travel the close sweeps along a 15 deg-tilted approach axis
+> happens in free space instead of across the part. §10 has the per-iteration
+> measurements and the remaining failure.
 
 ---
 
@@ -281,3 +285,86 @@ object" contact assertion).
   the pads shut on air).
 * Probe scripts and their logs are under `/tmp/i155-probe*` / `/tmp/i155_*`; they
   are not part of the deliverable.
+
+---
+
+## 10. RESUME-4 (2026-10-16): the shove is fixed; the pads still miss the part
+
+Resumed a timed-out run (its work committed: `e9cedae` + earlier). Owned paths only;
+no attach-on-close anywhere; `scripts/test_baseline.json` unchanged.
+
+### 10.1 What was changed (all in `robot_moveit/grasp_sequence.py`)
+
+| Change | Why |
+|---|---|
+| **Press past first contact** (`CLOSE_OVERTRAVEL_RAD = 0.05`, ramped, clamped at `CLOSE_MAX_CLOSE_RAD`) | A close that stops at the *first* sign of contact applies ~0 N; friction is proportional to normal force. The servo now holds a standing error on the part (~26 N at the pad, inside the actuator's 3 N*m stop). |
+| **Lift/carry at 0.1 scaling** (was 0.25) + a `PRE_LIFT_SETTLE_S = 1.0` dwell | R2(b)/(d): keep the inertial transient below the friction margin. |
+| **Pre-close the jaws before the descent** (`PRE_CLOSE_RAD = -0.35`) | The fix that mattered — see 10.3. |
+| Per-step close trace + per-stage trace (pads/object/base/yaw/jaw/gap) | A failing grasp has to carry its own mechanism; R7's channel is the sim. |
+| `_jaw_gap` + `_yaw_deg` helpers, unit test for the gap | The numbers the close is tuned against are now pinned pure (no robot). |
+
+### 10.2 Measured, per iteration (acceptance 2, from the sim, R7)
+
+| Run | change | drift | rotation | world displacement | note |
+|---|---|---|---|---|---|
+| prior run | walk-in close, 6 N preload | **0.0968 m** | 8.6 deg | 0.0174 m | part dragged 9 cm out of the fingers during the close |
+| `93d60d2` | + press past contact, 0.1 carry scaling | **0.0492 m** | 2.0 deg | 0.0054 m | close drags the part 9.2 cm in y; base yaws ~15 deg |
+| `f75f07f` | + pre-close before the descent | **0.0750 m** | **0.6 deg** | 0.0038 m | **close is clean**: part moves 1.1 mm, base yaw 0.02 deg — but the part is not lifted |
+
+The last row's drift is *larger* only because the gripper now carries on to the
+end of the carry while the part stays put (a clean miss, not a drag): the
+rotation drift, the base motion, and the part's motion during the close are all
+an order of magnitude better.
+
+### 10.3 The mechanism, and how the pre-close fixes it (measured, `f75f07f`)
+
+The per-step close trace (`/tmp/i155-grasp-r5c.log`, before the fix) shows the
+part being **shoved 5-9 cm in +y while the pads were still 1-2 cm clear of it**:
+`obj-pads` goes from `(0.0044, -0.0075, -0.019)` at jaw -1.10 to
+`(-0.0245, -0.0471, -0.0019)` at -0.70, and the part's own y jumps
+-0.2462 -> -0.1902 between -0.70 and -0.46. Cause: the pads' midpoint slides
+~5 cm along the approach axis as the jaws travel from open (-1.5) to closed, and
+the FK search's axis gate (0.95 ~ 18 deg) leaves that axis **15.3 deg off
+vertical**, so that travel is a diagonal sweep across the part's neighbourhood.
+The contact detection then fires *after* the part has been pushed aside, the part
+perches 4 mm high against the finger geometry, and the lift leaves it behind.
+
+With `PRE_CLOSE_RAD = -0.35` the same jaw travel happens above the part. The
+close trace now reads (same trace, `f75f07f`): the part's pose moves **1.1 mm**
+through the whole walk-in and press, `obj-pads` stays within `(0.004, -0.006,
+-0.009)`, the base translates 1 mm and **yaws 0.02 deg** (was ~15 deg).
+
+### 10.4 The remaining failure (VERIFIED, `f75f07f`)
+
+Two measured facts, together:
+
+1. **The pads end ~8-9 mm above the part's centre**: at the settled close,
+   pads `(0.2539, -0.2455, 0.6668)` vs part `(0.2522, -0.2471, 0.6586)`. The part
+   is 20 mm tall, so the pads cover its upper half only.
+2. **The jaw closes *past* the part's width**: `jaw close: ... held -0.1901 ->
+   -0.2156`, and `_jaw_gap(-0.2156) = 0.0435 m` against a 0.05 m part — i.e. the
+   pads' inner faces are 3.3 mm inside the part's side faces, which they can only
+   be if they are not straddling them.
+
+So the pinch never forms on the two side faces: the jaw's contact is with the
+part's *top* corner region, and a lift simply leaves the part on its support
+(`after_lift`: part z = 0.6589, its resting height).
+
+Why the pads are 8-9 mm high: the alignment servo, run with the jaws pre-closed,
+**did not converge this run** — it wandered 11.3 -> 15.6 -> 16.6 -> 17.1 -> 16.1
+-> 16.2 mm and returned its best (the r5b run, with the jaws wide open, converged
+to 4.0 mm on its first iteration). Its corrections went through
+`move_to_world`, and the base-compensated goal failed outright on the last
+iteration ("no arm configuration puts the gripper within 0.02 m of (0.27, -0.24,
+0.66)"), i.e. the corrected point left the FK search's reachable set. The
+alignment is therefore the thing to fix next: a half-step (damped) correction and
+more iterations, or an aim point that is reachable by construction.
+
+### 10.5 State
+
+`test/test_grasp_sequence.py` -> `1 failed, 10 passed`; the failure is
+`test_grasp_holds_through_lift_and_carry` (drift 0.0750 m / 0.6 deg, displacement
+0.0038 m), **unweakened**. No attach-on-close (the derived MJCF has no
+`<equality>`, the part is free-jointed, `held_by` is never written — the three
+tests that assert it pass). The full `pixi run test` gate was run once at the end
+(§10.6).
