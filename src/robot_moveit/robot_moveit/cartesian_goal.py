@@ -1275,19 +1275,30 @@ class CartesianGoalNode(Node):
                 if best_distance <= self._goal_tolerance_m:
                     break
 
-        # Local refinement (opt-in): polish the winning grid cell with a
-        # shrinking pattern search and then a continuous damped-least-squares
-        # solve, so the achieved point lands within ~1 mm of the request instead
-        # of wherever the grid happened to sample. See `ik_refine_iterations`;
-        # the DLS is what makes the result move smoothly with the request.
-        if (refine_iterations > 0 and best is not None
-                and best_distance <= self._goal_tolerance_m):
-            steps = [(high - low) / float(samples) for low, high in bounds]
-            best, best_distance, best_score = _refine(
-                best, best_distance, best_score, steps)
+        # Local refinement (opt-in): polish the winning grid cell so the achieved
+        # point lands within ~1 mm of the request instead of wherever the grid
+        # happened to sample. See `ik_refine_iterations`.
+        #
+        # The damped-least-squares solve runs FIRST and is deliberately *not*
+        # gated on the grid having landed inside the goal tolerance: under the
+        # grasp's axis constraints the feasible set is thin, and the case that
+        # matters is precisely the one where the nearest grid sample is a couple
+        # of centimetres off a plainly reachable point (measured: the
+        # base-compensated goals the pad-alignment servo asks for came back "no
+        # arm configuration within 0.02 m" with the best grid sample 0.023 m
+        # away). Gating the polish on "already in tolerance" is what left those
+        # goals unresolvable.
+        if refine_iterations > 0 and best is not None:
             solved, solved_distance = _solve(best)
             if solved_distance < best_distance:
                 best, best_distance = solved, solved_distance
+            if best_distance <= self._goal_tolerance_m:
+                steps = [(high - low) / float(samples) for low, high in bounds]
+                best, best_distance, best_score = _refine(
+                    best, best_distance, best_score, steps)
+                solved, solved_distance = _solve(best)
+                if solved_distance < best_distance:
+                    best, best_distance = solved, solved_distance
 
         if best is None or best_distance > self._goal_tolerance_m:
             self.get_logger().warn(
