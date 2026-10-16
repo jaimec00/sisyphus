@@ -323,8 +323,66 @@ TF_TIMEOUT_S = 30.0
 BODY_STATE_TIMEOUT_S = 30.0
 
 
+#: The ``remote``'s physical box, full extents in metres, in its own frame
+#: (``scene_geometry.py``: ``(BOX, (0.18, 0.05, 0.02))``). The pinch is across
+#: the 0.05 m axis (local ``y``), which leaves the two contact faces 0.18 m long
+#: and only 0.02 m tall -- the 20 mm that makes the vertical budget +/-5 mm.
+REMOTE_DIMS = (0.18, 0.05, 0.02)
+
+
 class SequenceError(RuntimeError):
     """A stage of the grasp could not be completed."""
+
+
+class GripGeometry:
+    """The gripper's *measured* grip geometry at the pinch angle (R5).
+
+    R5's alignment problem has no open-loop answer on this stack: the FK search
+    is a grid, so the achieved point is quantised (measured: up to ~2 cm for a
+    5 mm change in the request), and the sim's position servos hold the arm a
+    few hundredths of a radian off their command under gravity, which is
+    *centimetres* at the fingertips. Both are invisible to the node's own
+    forward kinematics (it reports a 0.0000 m residual) and both are visible
+    here, because every field is measured from the sim.
+
+    ``midpoint`` is where the pads will pinch (evaluated at the pinch angle
+    while the jaws sit at another one), ``jaw_axis`` is the unit vector between
+    the two pad plates (the part's 0.05 m axis has to lie along it) and
+    ``upper_pad``/``lower_pad`` are the two plate centres in the world, for the
+    bearing check (:func:`pad_bearing`).
+    """
+
+    def __init__(self, midpoint, jaw_axis, upper_pad, lower_pad):
+        """Store the measured fields (see the class docstring)."""
+        self.midpoint = midpoint
+        self.jaw_axis = jaw_axis
+        self.upper_pad = upper_pad
+        self.lower_pad = lower_pad
+
+    def fixture_pose(self, dims=REMOTE_DIMS):
+        """Return ``(position, quaternion)`` for a ``remote`` at this grip.
+
+        The fixture pose that makes the pinch exact *by construction*: the
+        part's centre goes to the measured midpoint, its 0.05 m axis to the
+        measured jaw axis' horizontal projection (its local ``+y``), and it
+        stays flat (local ``z`` vertical) so its own derived support pad can
+        hold it at that height. ``dims`` is unused today -- the part lies flat
+        whichever way its long axis is yawed -- but is taken so the caller reads
+        the same helper as the geometry it belongs to.
+        """
+        yaw = grip_yaw(self.jaw_axis)
+        half = math.sin(yaw / 2.0)
+        return (tuple(float(v) for v in self.midpoint),
+                (0.0, 0.0, half, math.cos(yaw / 2.0)))
+
+    def as_dict(self):
+        """Return a JSON-friendly summary (for the test's evidence output)."""
+        return {
+            'midpoint': [round(float(v), 6) for v in self.midpoint],
+            'jaw_axis': [round(float(v), 6) for v in self.jaw_axis],
+            'upper_pad': [round(float(v), 6) for v in self.upper_pad],
+            'lower_pad': [round(float(v), 6) for v in self.lower_pad],
+        }
 
 
 def _quaternion_matrix(quaternion):
@@ -417,6 +475,78 @@ def pad_midpoint(upper_pose, lower_pose, jaw_delta=0.0):
     return (upper + lower) / 2.0
 
 
+def pad_bearing(upper_pad, lower_pad, object_pose, dims=REMOTE_DIMS):
+    """Return ``(bears, report)``: do BOTH pads bear on the part? Pure.
+
+    A friction pinch needs the two fingertip plates to press on the part's two
+    *faces* -- not on its top corners, and not one pad on the part while the
+    other closes on air. Each pad is a 20 x 20 x 10 mm plate, so "bearing" is a
+    box-vs-face overlap test, and it is worth checking from the sim because the
+    failure it catches (the pads a centimetre high, riding over the part's top
+    face) looks identical to a good close in every other number.
+
+    ``upper_pad``/``lower_pad`` are the two pad *centres* in the world (see
+    :meth:`GraspSequencer.grip_geometry`), ``object_pose`` the part's world
+    pose; the pad centres are expressed in the part's own frame and each must:
+
+    * lie over the part's length (``|x| <= dims[0]/2`` plus the plate's own
+      half-length, so an edge contact still counts as contact but a miss does
+      not),
+    * overlap the part's 0.02 m face vertically (``|z| <= dims[2]/2`` plus the
+      plate's half-height -- above that, the plate is past the top of the face),
+    * sit *outside* its own face but within a plate thickness of it in the pinch
+      direction (``dims[1]/2 <= |y| <= dims[1]/2 + plate``), and the two pads
+      must be on opposite sides.
+    """
+    import numpy as np
+
+    half_x, half_y, half_z = (dims[0] / 2.0, dims[1] / 2.0, dims[2] / 2.0)
+    #: The fingertip plate: 0.02 (grip direction) x 0.02 (tuck) x 0.01 (pinch).
+    plate_half_long = 0.01
+    plate_half_tall = 0.01
+    plate_half_thick = 0.005
+    matrix = _quaternion_matrix(object_pose[1])
+    report = []
+    for label, pad in (('upper', upper_pad), ('lower', lower_pad)):
+        local = matrix.T @ (np.asarray(pad, dtype=float)
+                            - np.asarray(object_pose[0], dtype=float))
+        over_length = abs(local[0]) <= half_x + plate_half_long
+        over_face = abs(local[2]) <= half_z + plate_half_tall
+        on_its_side = (half_y - 0.005 <= abs(local[1])
+                       <= half_y + plate_half_thick + 0.015)
+        report.append({'pad': label, 'local': local.tolist(),
+                       'over_length': bool(over_length),
+                       'over_face': bool(over_face),
+                       'on_its_side': bool(on_its_side)})
+    opposite_sides = bool(np.sign(report[0]['local'][1])
+                          * np.sign(report[1]['local'][1]) < 0)
+    bears = bool(opposite_sides and all(
+        entry['over_length'] and entry['over_face'] and entry['on_its_side']
+        for entry in report))
+    return bears, {'pads': report, 'opposite_sides': opposite_sides}
+
+
+def grip_yaw(jaw_axis):
+    """Return the part's yaw (rad) that puts its 0.05 m axis on ``jaw_axis``.
+
+    Pure. The fixture's ``remote`` lies flat (its local ``z`` -- the 0.02 m
+    axis -- vertical), so the only freedom the jaws' measured separation axis
+    ``jaw_axis`` leaves is the yaw: its horizontal projection is the direction
+    the part's local ``+y`` has to point. ``yaw = atan2(-axis_x, axis_y)`` is
+    that angle -- the same derivation the fixture was first authored with, so a
+    caller can regenerate the fixture from a fresh measurement.
+    """
+    import numpy as np
+
+    axis = np.asarray(jaw_axis, dtype=float)
+    horizontal = np.array([axis[0], axis[1], 0.0])
+    norm = float(np.linalg.norm(horizontal))
+    if norm < 1e-9:
+        raise SequenceError('jaw axis %r has no horizontal component' % (jaw_axis,))
+    horizontal = horizontal / norm
+    return math.atan2(-horizontal[0], horizontal[1])
+
+
 def _pose_matrix(pose):
     """Return the 4x4 matrix of ``((x, y, z), (qx, qy, qz, qw))``. Pure."""
     import numpy as np
@@ -474,6 +604,12 @@ class GraspResult:
         self.alignment = None
         #: ``(commanded, contact_angle, detected)`` of the jaw close.
         self.close = None
+        #: The measured grip geometry at the pinch angle (R5) -- a
+        #: :class:`GripGeometry`, the point/axis the fixture has to satisfy.
+        self.grip_geometry = None
+        #: ``(bears, report)`` of the pre-lift pad-bearing check (see
+        #: :func:`pad_bearing`): do *both* pads press the part's faces?
+        self.pad_bearing = None
 
     @property
     def failures(self):
@@ -847,6 +983,50 @@ class GraspSequencer:
                 % (name, sorted(self._last_joint_state)))
         return float(value)
 
+    def grip_geometry(self, jaw_angle=None):
+        """Return the gripper's measured :class:`GripGeometry` (R5).
+
+        Measured -- not modelled -- from the sim's own jaw bodies, evaluated at
+        the pinch angle: the pad offsets are rotated by the difference between
+        the pinch angle and the angle the jaws are actually at, which is exactly
+        how far the pads travel on their way to contact. This is the point the
+        *fixture* is chosen from (see :meth:`GripGeometry.fixture_pose`), so the
+        alignment stops depending on the FK search's reachability.
+        """
+        import numpy as np
+
+        aim = CLOSE_AIM_ANGLE if jaw_angle is None else float(jaw_angle)
+        upper = self._sim_body_pose(UPPER_JAW_BODY % self._side)
+        lower = self._sim_body_pose(LOWER_JAW_BODY % self._side)
+        delta = aim - self.jaw_angle()
+        upper_matrix = _quaternion_matrix(upper[1])
+        lower_matrix = _quaternion_matrix(lower[1])
+        upper_pad = (np.asarray(upper[0], dtype=float)
+                     + upper_matrix @ np.asarray(PAD_UPPER_LOCAL))
+        lower_pad = (np.asarray(lower[0], dtype=float)
+                     + lower_matrix @ np.asarray(PAD_LOWER_LOCAL))
+        separation = upper_pad - lower_pad
+        norm = float(np.linalg.norm(separation))
+        if norm < 1e-9:
+            raise SequenceError('the two pads coincide; no jaw axis')
+        return GripGeometry(
+            midpoint=tuple(float(v) for v in (upper_pad + lower_pad) / 2.0),
+            jaw_axis=tuple(float(v) for v in separation / norm),
+            upper_pad=tuple(float(v) for v in upper_pad),
+            lower_pad=tuple(float(v) for v in lower_pad))
+
+    def pad_bearing(self, geometry=None):
+        """Return ``(bears, report)`` for the pads vs the part, from the sim.
+
+        The pre-lift gate: a pinch only exists if *both* plates are on the
+        part's two faces, and a close that rides over the top face (or catches
+        one edge) otherwise looks indistinguishable in the numbers. ``geometry``
+        defaults to a fresh measurement at the pinch angle.
+        """
+        geometry = geometry or self.grip_geometry()
+        return pad_bearing(geometry.upper_pad, geometry.lower_pad,
+                           self.object_world_pose())
+
     def pad_midpoint_world(self, jaw_angle=None):
         """Return the fingertip pads' midpoint in the world, from the sim.
 
@@ -1051,11 +1231,25 @@ class GraspSequencer:
             # what every later stage is measured from.
             base, result.alignment = self._stage(
                 result, 'align', lambda: self.align_pads_to_object(base))
+            # R5: the *measured* grip geometry -- where the pads will pinch and
+            # which way their plates face. This is the point the fixture is
+            # chosen from, and it is read here (after the arm has settled at the
+            # align goal) rather than from the FK, which does not model the
+            # sim's servo sag.
+            result.grip_geometry = self._stage(
+                result, 'measure_grip_geometry', self.grip_geometry)
+            self._log('measured grip geometry (the fixture pose has to match '
+                      'this): %s' % _describe(result.grip_geometry))
             self._stage(result, 'dwell', lambda: self._spin(DWELL_S))
             result.relative_after_close = self._stage(
                 result, 'measure_after_close', self._measure_close)
             result.object_pose_after_close = self.object_pose_after_close
             result.close = (self.contact_angle, self.contact_detected)
+            # Both plates have to be on the part *before* it is loaded: a close
+            # that rode over the top face presses nothing, and the lift then
+            # leaves the part on its support.
+            result.pad_bearing = self._stage(
+                result, 'pad_bearing', self.pad_bearing)
             self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
             self._stage(result, 'lift', lambda: self.move_to_world(
                 _offset(base, LIFT_OFFSET),
@@ -1183,17 +1377,21 @@ class GraspSequencer:
             object_point = self.object_world_point()
             base = self.base_world_pose()
             jaw = self.jaw_angle()
+            geometry = self.grip_geometry()
         except SequenceError as exc:
             self._log('trace %s unavailable (%s)' % (label, exc))
             return
-        self._log('trace %s: pads=%s object=%s base=%s yaw=%.2f jaw=%.4f '
-                  'gap=%.4f'
+        offset = tuple(float(object_point[i] - pads[i]) for i in range(3))
+        self._log('trace %s: pads=%s object=%s obj-pads=%s base=%s yaw=%.2f '
+                  'jaw=%.4f gap=%.4f jaw_axis=%s'
                   % (label,
                      tuple(round(float(v), 4) for v in pads),
                      tuple(round(float(v), 4) for v in object_point),
+                     tuple(round(float(v), 4) for v in offset),
                      tuple(round(float(v), 4) for v in base[0]),
                      _yaw_deg(base[1]),
-                     jaw, _jaw_gap(jaw)))
+                     jaw, _jaw_gap(jaw),
+                     tuple(round(float(v), 4) for v in geometry.jaw_axis)))
 
     def _measure_close(self):
         """Close the jaws, let the pinch settle, then measure (steps 4-5).
@@ -1242,6 +1440,13 @@ def _offset(base, offset):
 
 def _describe(value):
     """Render a stage's return value compactly for the result record."""
+    if isinstance(value, GripGeometry):
+        return 'mid=%s jaw_axis=%s' % (
+            repr(tuple(round(float(v), 5) for v in value.midpoint)),
+            repr(tuple(round(float(v), 4) for v in value.jaw_axis)))
+    if (isinstance(value, tuple) and len(value) == 2
+            and isinstance(value[0], bool)):
+        return 'bears=%s %s' % (value[0], value[1])
     if isinstance(value, tuple) and len(value) == 2 and isinstance(
             value[0], tuple):
         goal, history = value

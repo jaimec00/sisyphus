@@ -270,6 +270,19 @@ def test_grasp_holds_through_lift_and_carry(observation):
         'the jaws never stalled on %r -- they closed on air (contact=%r):\n%s'
         % (gs.OBJECT_ID, result.close, _stage_report(result)))
 
+    # ... and the stall has to be *on the part's faces*, measured from the sim:
+    # a close that rode over the part's top face stalls on something and reads
+    # exactly like a grasp in every other number, while the lift leaves the part
+    # where it was. Both plates, on opposite faces, overlapping the 0.02 m face
+    # vertically -- see `grasp_sequence.pad_bearing`.
+    bearing = result.pad_bearing
+    assert bearing is not None, (
+        'the pre-lift pad-bearing check never ran:\n%s' % _stage_report(result))
+    assert bearing[0], (
+        'both pads were not on %r before the lift (%s); the close is not a '
+        'pinch:\n%s'
+        % (gs.OBJECT_ID, bearing[1], _stage_report(result)))
+
     after_close = result.relative_after_close
     after_carry = result.relative_after_carry
     assert after_close is not None and after_carry is not None, (
@@ -460,6 +473,100 @@ def test_pad_midpoint_stays_on_the_grip_plane_as_the_jaws_open():
         expected_x = (0.05 + 0.0962 * math.cos(jaw_angle)
                       - 0.045 * math.sin(jaw_angle))
         assert midpoint[0] == pytest.approx(expected_x, abs=1e-9)
+
+
+def test_grip_yaw_puts_the_part_axis_on_the_measured_jaw_axis():
+    """The fixture yaw is derived from the *measured* jaw axis (R5).
+
+    The part lies flat, so the only freedom left is its yaw, and the whole point
+    of measuring the jaw axis (rather than trusting the FK's nominal one) is
+    that the part's 0.05 m axis has to land on the axis the jaws actually close
+    along. ``yaw`` is the angle that does it, and it round-trips: the part's
+    local ``+y``, rotated by the yaw, is the axis' horizontal projection.
+    """
+    for axis in ((0.0, 1.0, 0.0), (1.0, 0.0, 0.0),
+                 (0.1798, 0.9578, -0.2241), (-0.3, 0.9, 0.2)):
+        yaw = gs.grip_yaw(axis)
+        part_y = (-math.sin(yaw), math.cos(yaw), 0.0)
+        horizontal = math.hypot(axis[0], axis[1])
+        expected = (axis[0] / horizontal, axis[1] / horizontal, 0.0)
+        assert part_y == pytest.approx(expected, abs=1e-9)
+
+
+def test_grip_geometry_fixture_pose_is_flat_and_centred_on_the_pads():
+    """The fixture pose the measurement implies: flat, on the pads, on the axis.
+
+    This is the fix the pinch actually needs -- the part is placed where the
+    gripper measurably *is*, not where the FK search claims it will be -- so the
+    derivation is pinned here without a robot: the centre is the measured pad
+    midpoint and the quaternion is yaw-only (the part keeps lying flat, which is
+    what lets its own derived support pad hold it at that height).
+    """
+    geometry = gs.GripGeometry(midpoint=(0.2576, -0.2477, 0.6688),
+                               jaw_axis=(0.1798, 0.9578, -0.2241),
+                               upper_pad=(0.28, -0.15, 0.68),
+                               lower_pad=(0.23, -0.34, 0.66))
+    (position, quaternion) = geometry.fixture_pose()
+    assert position == pytest.approx((0.2576, -0.2477, 0.6688))
+    assert quaternion[0] == pytest.approx(0.0)
+    assert quaternion[1] == pytest.approx(0.0)
+    yaw = gs.grip_yaw(geometry.jaw_axis)
+    assert quaternion[2] == pytest.approx(math.sin(yaw / 2.0))
+    assert quaternion[3] == pytest.approx(math.cos(yaw / 2.0))
+    assert geometry.as_dict()['midpoint'] == [0.2576, -0.2477, 0.6688]
+
+
+def test_pad_bearing_accepts_a_part_between_both_plates():
+    """Both plates on the part's two faces is the pinch the close is for.
+
+    The part is 0.18 x 0.05 x 0.02 m at the origin; a pad centre at y = +-0.03
+    (just outside its 0.025 m face, within a plate thickness) at z = 0 is
+    bearing, on both sides.
+    """
+    part = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    bears, report = gs.pad_bearing((0.0, 0.03, 0.0), (0.0, -0.03, 0.0), part)
+    assert bears, report
+    assert report['opposite_sides']
+    assert all(entry['over_face'] and entry['over_length']
+               and entry['on_its_side'] for entry in report['pads'])
+
+
+def test_pad_bearing_rejects_a_close_that_rode_over_the_top_face():
+    """A close 40 mm high presses the part's top, not its faces -- no pinch.
+
+    This is the measured failure this check exists for: the pads sit above the
+    part's 20 mm faces, contact its top corners, and the lift leaves it on its
+    support while every other number (jaw lag, contact detection) still reads
+    like a grasp.
+    """
+    part = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    bears, report = gs.pad_bearing((0.0, 0.03, 0.04), (0.0, -0.03, 0.04), part)
+    assert not bears
+    assert all(not entry['over_face'] for entry in report['pads'])
+
+
+def test_pad_bearing_rejects_a_close_that_only_caught_one_side():
+    """Both pads on the same side of the part is not a straddle.
+
+    The two plates are mirror images, so a mis-alignment that puts them on one
+    side cannot pinch at all -- and, read from the sim, it looks like a close
+    that stalled on something.
+    """
+    part = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    bears, report = gs.pad_bearing((0.0, 0.03, 0.0), (0.0, 0.05, 0.0), part)
+    assert not bears
+    assert not report['opposite_sides']
+
+
+def test_pad_bearing_rejects_a_pad_past_the_end_of_the_part():
+    """A plate beyond the part's 0.18 m length is on air, not on the part.
+
+    The part is 0.18 m long, so an alignment error along *that* axis is
+    harmless -- until the plate runs off the end entirely, which this rejects.
+    """
+    part = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    bears, _ = gs.pad_bearing((0.2, 0.03, 0.0), (0.2, -0.03, 0.0), part)
+    assert not bears
 
 
 def test_pad_midpoint_jaw_delta_matches_the_poses_it_predicts():
