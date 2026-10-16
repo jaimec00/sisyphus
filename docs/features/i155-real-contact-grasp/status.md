@@ -518,3 +518,59 @@ copyright green (`16 passed`). `scripts/test_baseline.json` unchanged. No
 attach-on-close; no PR opened; no out-of-scope file touched. The full
 `pixi run test` gate was **not** re-run (the acceptance test is not green, and a
 20-minute run is not reproducible in this worktree right now).
+
+---
+
+## MANAGER ESCALATION 2 + DECISION (2026-10-16) — ESCALATING (contact mechanics, out of scope)
+
+After the jaw fix (#157) the loop was resumed. Net progress across implementer rounds r2-r6:
+**real contact is now achieved**, and the manager's earlier falsification of the "unheld base"
+claim held up — r6's direct experiment also **killed the "URDF vs MJCF mismatch" claim** (same
+joint vector, URDF-chain FK via `/compute_fk` vs the sim's `GetBodyState`: **0.0-2.1 mm** on the
+wrist/jaw links, i.e. no mismatch; the real faults were three in-scope `cartesian_goal.py` bugs —
+`refine_seed` parsed by `_as_offset` and silently discarded for a 5-joint seed; the continuous
+polish gated behind the grid's 0.02 m gate; a seed required to pass the strict grid gate).
+
+**Current measured state** (r6, `acceptance` module, 1 failed / 17 passed):
+- Close stalls at **0.0495 m around a 0.050 m part**; both pads bear (`pad_bearing` passes);
+  part within **(-3.5, +1.3, -3.4) mm** of the pads' midpoint; base yaw -2.9 deg (was -15 deg);
+  **translation drift 0.0130 m — PASSES** (limit 0.015 m).
+- **Remaining failure: the part is not lifted** — `after_lift` leaves it at rest height
+  (0.6676 vs fixture 0.66773) after the pads climb 10 mm up its faces; **rotation 20.5 deg**
+  (limit 15) and **world displacement 0.0332 m** (need >= 0.10 m).
+
+**Why this is out of scope (measured, not inferred):** the two levers oppose each other —
+0.05 rad of press straddles cleanly but yields too little normal force; 0.09 rad drives the pads
+**15 mm inside** the 0.050 m part (gap 0.0349 m) instead of squeezing it. That is the **soft
+pad/part contact** from the derived MJCF (`<default><geom solref="0.01 1.0"/>`) turning extra jaw
+travel into penetration rather than force, combined with `remote_1`'s **friction triple
+`1 0.005 0.0001`** (spin/roll ~0 => the free 20.5 deg rotation). Both live in
+`src/robot_description/` (`world_bodies.DEFAULT_FRICTION` / the geom default), which R2/R9 keep
+closed and the issue body forbids. `robot_world.WorldObject` has **no friction field**, so the
+`robot_moveit` fixture cannot raise the object's friction either.
+
+**Untried in-scope option (for the record):** change the GRIP GEOMETRY by re-orienting the
+fixture (e.g. pinch across a different part axis, or stand the part up) so the pads engage a
+taller face — untested; it cannot fix the contact softness, only the mechanics.
+
+**ENV WARNING (durable, for the test-runner):** `_reap_orphans()` in
+`test_moveit_execution.py` SIGKILLs *every* process whose cmdline names this worktree, so ANY
+concurrent probe/launch in `worktrees/i155-real-contact-grasp` kills a live run (r6 lost three
+runs to this: all seven nodes `exit code -9` in the same second). **Run the suite alone in this
+worktree; no concurrent probes.**
+
+**Ask (Sisyphus):** either (i) a bounded scope re-open on the object's contact/friction in
+`src/robot_description` (`DEFAULT_FRICTION` spin/roll; the geom `solref`) — the classical track
+cannot hold a part by friction without it, so PR-C needs it too; or (ii) authorise one more
+in-scope round on the grip-orientation option above before any scope change.
+
+## Loop (final)
+
+- [x] prerequisite check
+- [x] context-explorer
+- [x] rulings (R1-R10)
+- [x] implementer r1 (committed; blocked on the jaw) -> blocker fixed upstream (#157)
+- [x] implementer r2-r6 (real contact achieved; drift now passes; search bugs fixed)
+- [ ] red-team / test-runner — not run: the acceptance test is red
+- [ ] PR — not opened: the branch cannot be green
+- [x] **ESCALATED #2 to Sisyphus (contact mechanics / scope)**
