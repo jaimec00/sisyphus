@@ -170,8 +170,16 @@ REFINE_ITERATIONS = 12
 #: joint held only by velocity servos, so every arm move leaves a small
 #: residual drift that has to settle before it is measured.
 ALIGN_TOLERANCE_M = 0.005
-ALIGN_MAX_ITERATIONS = 6
+ALIGN_MAX_ITERATIONS = 10
 ALIGN_SETTLE_S = 1.5
+
+#: Correction gain of the pad-alignment servo. The goal is nudged by this
+#: fraction of the measured error rather than by all of it: the FK search's
+#: achieved point has a millimetre-scale residual of its own, so a full step can
+#: overshoot inside a reachable set that is only centimetres wide (measured: a
+#: full-step run wandered 11 -> 17 mm and never settled, while the jaw travels are
+#: centimetres -- see ``implementation.md`` §10.4).
+ALIGN_GAIN = 0.6
 
 #: How far the alignment is allowed to walk from the goal it was handed. The
 #: corrected goals have to stay inside the constrained search's FK-reachable set,
@@ -973,7 +981,7 @@ class GraspSequencer:
                 best = (norm, goal)
             if norm <= tolerance:
                 return goal, history
-            goal = tuple(goal[i] + error[i] for i in range(3))
+            goal = tuple(goal[i] + ALIGN_GAIN * error[i] for i in range(3))
             # Keep the walk near the point the caller verified as reachable
             # (see ALIGN_MAX_CORRECTION_M).
             goal = tuple(

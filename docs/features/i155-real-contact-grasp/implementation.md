@@ -368,3 +368,21 @@ more iterations, or an aim point that is reachable by construction.
 `<equality>`, the part is free-jointed, `held_by` is never written — the three
 tests that assert it pass). The full `pixi run test` gate was run once at the end
 (§10.6).
+
+### 10.6 The full gate (`pixi run test`, run once at the end)
+
+`Summary: 1092 tests, 0 errors, 2 failures, 3 skipped` (20 min 16 s, all 16 packages):
+
+* `robot_bringup.test.test_pr3_navigate test_navigate_to_location_drives_the_base_and_updates_the_world`
+  -- a nav-goal timeout (`dx=1.744 dy=0.037 xy_err=0.258`), present in the
+  pre-existing gate run (`/tmp/i155-fulltest.log`: the same 2 failures, 1086
+  tests), untouched by this PR;
+* `robot_moveit.test.test_grasp_sequence test_grasp_holds_through_lift_and_carry`
+  -- this PR's known failure: **0.0708 m** in the gripper frame (limit 0.015 m),
+  i.e. the damped alignment (`ALIGN_GAIN = 0.6`, `ALIGN_MAX_ITERATIONS = 10`)
+  measured in the gate run.
+
+The count ratchet did **not** move: `scripts/test_baseline.json` is unchanged
+(the audit's per-package `vs-base` is `+0` everywhere except `robot_moveit`'s
+`+14`, which is this PR's own new tests, and the audit's own note says "not
+updating the test-count baseline: this run is not otherwise green").
