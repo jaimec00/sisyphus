@@ -471,6 +471,29 @@ def _as_offset(value):
     return tuple(numbers)
 
 
+def _as_seed(value):
+    """Return ``value`` as a joint vector (any length), or ``None`` when unset.
+
+    A seed is one number per arm joint, so unlike :func:`_as_offset` -- a
+    *point on the tool*, which must be exactly three numbers -- its length is
+    the joint group's. Routing it through ``_as_offset`` was a real bug (found
+    by probe, issue #155 resume-6): a five-joint seed came back ``None``, so the
+    seeded continuous path never ran and *every* goal silently fell back to the
+    quantised FK grid. An unset or malformed value means "no seed" -- the
+    caller asked for the grid -- so a bad value can only fall back, never
+    mis-aim. Pure, so it is unit-testable without a robot model.
+    """
+    if value is None:
+        return None
+    try:
+        numbers = [float(component) for component in value]
+    except (TypeError, ValueError):
+        return None
+    if not numbers:
+        return None
+    return tuple(numbers)
+
+
 def _axes_match(rotation, approach_axis, grasp_axis, min_dot):
     """Return True iff ``rotation`` puts the gripper's axes where asked.
 
@@ -1185,7 +1208,7 @@ class CartesianGoalNode(Node):
         # vector the robot is actually at gets a *local* descent from it instead
         # of the global grid's quantised winner -- which is what makes a
         # measured alignment loop converge (see DEFAULT_REFINE_SEED).
-        seed = _as_offset(_parameter_or_none(self, 'refine_seed'))
+        seed = _as_seed(_parameter_or_none(self, 'refine_seed'))
         if seed is not None and len(seed) == len(names):
             trial = [min(max(float(value), low), high)
                      for value, (low, high) in zip(seed, bounds)]

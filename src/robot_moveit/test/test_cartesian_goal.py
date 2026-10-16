@@ -208,6 +208,29 @@ def test_as_axis_normalises_and_treats_junk_as_disabled():
     assert scaled == (1.0, 0.0, 0.0)
 
 
+def test_as_seed_accepts_the_joint_vector_length_not_three():
+    """A seed is one number per arm joint -- five, not the offset's three.
+
+    Regression guard for a real bug (issue #155 resume-6): ``refine_seed`` was
+    parsed with :func:`_as_offset`, which returns ``None`` for anything that is
+    not exactly three numbers, so a five-joint seed was silently discarded and
+    every goal fell back to the quantised FK grid. The seeded continuous path
+    never ran at all -- the parameter looked set (the ``set_parameters`` call
+    succeeded) and the search simply ignored it.
+    """
+    from robot_moveit.cartesian_goal import _as_offset, _as_seed
+
+    seed = [0.1, 1.3, 2.2, -1.1, -0.2]
+    assert _as_seed(seed) == tuple(seed)
+    assert _as_seed([0.0]) == (0.0,)
+    assert _as_seed(None) is None
+    assert _as_seed([]) is None
+    assert _as_seed(['nope']) is None
+    # ... and the offset parser still means "a point on the tool": exactly 3.
+    assert _as_offset(seed) is None
+    assert _as_offset([0.15, 0.03, 0.0]) == (0.15, 0.03, 0.0)
+
+
 def test_axes_match_is_signed_for_approach_and_absolute_for_grasp():
     """A gripper pointing *up* is not a top-down approach; the jaws are symmetric.
 
