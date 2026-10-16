@@ -173,6 +173,13 @@ ALIGN_TOLERANCE_M = 0.005
 ALIGN_MAX_ITERATIONS = 10
 ALIGN_SETTLE_S = 1.5
 
+#: The arm's joints, in the order the goal node's ``<side>_arm`` joint group
+#: reports them -- which is the order ``refine_seed`` has to be in. Kept here as
+#: a constant because the seed is a *positional* vector: a silent reorder would
+#: be a silent mis-aim.
+ARM_JOINT_NAMES = ('shoulder_pan', 'shoulder_lift', 'elbow_flex',
+                   'wrist_flex', 'wrist_roll')
+
 #: Correction gain of the pad-alignment servo. The goal is nudged by this
 #: fraction of the measured error rather than by all of it: the FK search's
 #: achieved point has a millimetre-scale residual of its own, so a full step can
@@ -779,6 +786,10 @@ class GraspSequencer:
             # tilt is centimetres of error.
             'goal_offset': (ParameterType.PARAMETER_DOUBLE_ARRAY,
                             PAD_MID_OFFSET),
+            # The grid, not a seed: every stage before the alignment aims from
+            # far away, and a local descent seeded far from the answer would
+            # stop short (see `align_pads_to_object`).
+            'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             # The grid alone lands the tip up to a tolerance away from the
             # request (and flips cell-to-cell); the pinch needs millimetres.
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER,
@@ -792,6 +803,7 @@ class GraspSequencer:
             'grasp_axis': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'prefer_orientation': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'goal_offset': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+            'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER, 0),
         })
 
@@ -1027,6 +1039,38 @@ class GraspSequencer:
         return pad_bearing(geometry.upper_pad, geometry.lower_pad,
                            self.object_world_pose())
 
+    def achieved_arm_joints(self):
+        """Return the arm's *measured* joint vector (``/joint_states``).
+
+        In :data:`ARM_JOINT_NAMES` order -- the order ``cartesian_goal``'s joint
+        group uses, and therefore what a seed has to be in. This is the vector
+        the sim is actually holding, which is *not* the vector it was commanded
+        (the position servos stand a few hundredths of a radian off it under
+        gravity); a local refinement seeded with it corrects the pinches' few
+        millimetres without re-running the global grid, whose winner is
+        quantised to ~2 cm.
+        """
+        snapshot = self.joint_state_snapshot()
+        values = []
+        for joint in ARM_JOINT_NAMES:
+            name = '%s_%s' % (self._side, joint)
+            if name not in snapshot:
+                raise SequenceError('no /joint_states sample carrying %s' % name)
+            values.append(float(snapshot[name]))
+        return values
+
+    def set_refine_seed(self, values):
+        """Seed ``cartesian_goal``'s next search with ``values`` (``[]`` = grid).
+
+        The seeded search is a *local* descent, so it only means anything when
+        the seed is already near the answer; `[]` restores the global FK grid,
+        which is what every far-away goal needs. The goal node itself falls back
+        to the grid if a seed violates the approach/grasp axes.
+        """
+        self._set_parameters(CARTESIAN_GOAL_NODE, {
+            'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY,
+                            [float(v) for v in (values or [])])})
+
     def pad_midpoint_world(self, jaw_angle=None):
         """Return the fingertip pads' midpoint in the world, from the sim.
 
@@ -1135,6 +1179,19 @@ class GraspSequencer:
         best = None
         for index in range(iterations):
             try:
+                if index:
+                    # Every correction after the first is seeded with the joint
+                    # vector the sim is *actually* holding. That is the fix for
+                    # the oscillating servo: the global grid's winner is
+                    # quantised, so a few millimetres of change in the request
+                    # could flip it ~2 cm the other way (measured), while a
+                    # local descent from reality moves with the request.
+                    try:
+                        self.set_refine_seed(self.achieved_arm_joints())
+                    except SequenceError as exc:
+                        self._log('no arm joint vector to seed the alignment '
+                                  'with (%s); using the global grid' % exc)
+                        self.set_refine_seed([])
                 self.move_to_world(goal)
             except SequenceError as exc:
                 # The base can drift far enough that the next correction leaves
@@ -1179,6 +1236,10 @@ class GraspSequencer:
             except SequenceError as exc:
                 self._log('could not return to the best alignment %s (%s)'
                           % (tuple(round(v, 4) for v in best[1]), exc))
+        # Hand the search back to the global grid: the caller's lift/carry goals
+        # are tens of centimetres away, and a local descent seeded here would
+        # stop short of them.
+        self.set_refine_seed([])
         return goal, history
 
     def relative_to_gripper(self):

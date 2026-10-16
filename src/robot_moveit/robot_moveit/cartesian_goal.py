@@ -254,6 +254,24 @@ DEFAULT_IK_REFINE_ITERATIONS = 0
 #: second-order instead of the dominant positioning error.
 DEFAULT_GOAL_OFFSET = None
 
+#: ``refine_seed``: a joint vector (the arm's active joints, in group order) to
+#: refine *from*, instead of walking the global FK grid. Empty means the grid.
+#: This is what turns the search into a **continuous** local solver: the grid's
+#: winner is quantised, so a few millimetres of change in the request can flip
+#: it to a neighbouring cell and move the achieved point by ~2 cm the other way
+#: (measured, issue #155). A caller that can supply the joint vector the robot is
+#: *actually* at -- read from `/joint_states` -- gets a local descent whose
+#: answer moves smoothly with the request, which is what makes a measured
+#: alignment loop converge instead of oscillating.
+DEFAULT_REFINE_SEED = None
+
+#: Initial pattern-search step (rad) for a seeded refinement, and the number of
+#: halving rounds used when the caller leaves ``ik_refine_iterations`` at 0.
+#: 0.05 rad is ~15 mm at a 0.3 m arm -- a step big enough to cover the few
+#: millimetres a correction asks for, small enough to stay local.
+SEED_REFINE_STEP_RAD = 0.05
+SEED_REFINE_ROUNDS = 12
+
 #: Lever arm (m) converting an orientation error into metres of misplacement of
 #: the grasped object (it hangs ~0.15 m past the goal link), used as the mild
 #: tie-break between two candidates that are equally close to the request.
@@ -556,6 +574,7 @@ class CartesianGoalNode(Node):
         # empty-list default would be inferred as BYTE_ARRAY and then refuse
         # the DOUBLE_ARRAY a grasp caller sets.
         self.declare_parameter('goal_offset', Parameter.Type.DOUBLE_ARRAY)
+        self.declare_parameter('refine_seed', Parameter.Type.DOUBLE_ARRAY)
         self.declare_parameter('start_tolerance_rad',
                                DEFAULT_START_TOLERANCE_RAD)
         # Issue #155 / R5: optional orientation constraints (empty = disabled,
@@ -1023,21 +1042,28 @@ class CartesianGoalNode(Node):
                 score += ORIENTATION_GATE_PENALTY_M
             return score
 
-        def _refine(seed, seed_distance, seed_score, steps):
+        def _refine(seed, seed_distance, seed_score, steps, tolerance=None,
+                    rounds=None):
             """Pattern-search ``seed``: try +-step per joint, halve steps, repeat.
 
             Coordinate descent with a shrinking step, run for
             ``refine_iterations`` rounds. A candidate is kept only while it
-            still satisfies every axis constraint and the position tolerance,
-            so refining can never trade a valid goal for an invalid one; the
-            score is the same one the grid ranked on. Returns
-            ``(positions, distance, score)``. Pure apart from ``_pose_for``.
+            still satisfies every axis constraint and the position tolerance
+            (``tolerance``, default :attr:`_goal_tolerance_m`), so refining can
+            never trade a valid goal for an invalid one; the score is the same
+            one the grid ranked on. A **seeded** refinement passes an unbounded
+            tolerance instead: its seed is the robot's real configuration, so it
+            starts wherever that is and has to be free to descend from there.
+            Returns ``(positions, distance, score)``. Pure apart from
+            ``_pose_for``.
             """
+            limit = self._goal_tolerance_m if tolerance is None else tolerance
+            count = refine_iterations if rounds is None else rounds
             best_positions = list(seed)
             best_d = seed_distance
             best_s = (seed_score if seed_score is not None
                       else _score(seed_distance, _pose_for(seed)[1]))
-            for _ in range(refine_iterations):
+            for _ in range(count):
                 progressed = True
                 while progressed:
                     progressed = False
@@ -1049,8 +1075,7 @@ class CartesianGoalNode(Node):
                             if trial[i] < low or trial[i] > high:
                                 continue
                             distance, rotation, axes_ok = _pose_for(trial)
-                            if (not axes_ok
-                                    or distance > self._goal_tolerance_m):
+                            if (not axes_ok or distance > limit):
                                 continue
                             score = _score(distance, rotation)
                             if score < best_s - 1e-9:
@@ -1071,6 +1096,34 @@ class CartesianGoalNode(Node):
         # `_score` (position first, orientation as the tie-break) instead of the
         # bare lowest-position-residual rule. Without a preference the
         # behaviour is byte-for-byte what it always was.
+        # Seeded refinement (opt-in, issue #155): a caller that knows the joint
+        # vector the robot is actually at gets a *local* descent from it instead
+        # of the global grid's quantised winner -- which is what makes a
+        # measured alignment loop converge (see DEFAULT_REFINE_SEED).
+        seed = _as_offset(_parameter_or_none(self, 'refine_seed'))
+        if seed is not None and len(seed) == len(names):
+            trial = [min(max(float(value), low), high)
+                     for value, (low, high) in zip(seed, bounds)]
+            distance, rotation, axes_ok = _pose_for(trial)
+            if axes_ok:
+                refined, best_distance, best_score = _refine(
+                    trial, distance, None,
+                    [SEED_REFINE_STEP_RAD] * len(names),
+                    tolerance=float('inf'),
+                    rounds=refine_iterations or SEED_REFINE_ROUNDS)
+                self.get_logger().info(
+                    '%s seeded joint goal -> residual %.4f m %s'
+                    % (side, best_distance,
+                       {name: round(float(value), 4)
+                        for name, value in zip(names, refined)}))
+                state.set_joint_group_positions(group_name, refined)
+                state.update()
+                return state
+            self.get_logger().warn(
+                '%s: seeded joint vector %s violates the approach/grasp axes; '
+                'falling back to the global FK grid'
+                % (side, [round(float(v), 4) for v in trial]))
+
         best = None
         best_distance = None
         best_score = None

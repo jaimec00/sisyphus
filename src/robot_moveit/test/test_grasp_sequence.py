@@ -475,6 +475,24 @@ def test_pad_midpoint_stays_on_the_grip_plane_as_the_jaws_open():
         assert midpoint[0] == pytest.approx(expected_x, abs=1e-9)
 
 
+def test_describe_renders_the_measured_geometry_and_the_bearing_verdict():
+    """The audit trail has to carry the new stages' values, not a repr.
+
+    ``_stage`` records every stage's return value through ``_describe``, and
+    the measured geometry and the bearing verdict are what the acceptance test
+    and the red-team read: a bare ``repr`` (or, worse, a ``float()`` on a dict)
+    would either hide them or fail the stage that produced them.
+    """
+    geometry = gs.GripGeometry(midpoint=(0.25, -0.25, 0.66),
+                               jaw_axis=(0.2, 0.96, -0.18),
+                               upper_pad=(0, 0, 0), lower_pad=(0, 0, 0))
+    described = gs._describe(geometry)
+    assert 'mid=' in described and 'jaw_axis=' in described
+    bearing = gs._describe((False, {'pads': [], 'opposite_sides': False}))
+    assert 'bears=False' in bearing
+    assert gs._describe((0.004, 1.5)) == 'relative 0.0040 m / 1.5 deg'
+
+
 def test_grip_yaw_puts_the_part_axis_on_the_measured_jaw_axis():
     """The fixture yaw is derived from the *measured* jaw axis (R5).
 

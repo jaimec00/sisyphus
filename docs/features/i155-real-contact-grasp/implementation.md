@@ -386,3 +386,86 @@ The count ratchet did **not** move: `scripts/test_baseline.json` is unchanged
 (the audit's per-package `vs-base` is `+0` everywhere except `robot_moveit`'s
 `+14`, which is this PR's own new tests, and the audit's own note says "not
 updating the test-count baseline: this run is not otherwise green").
+
+## 11. RESUME-5 (2026-10-16): the alignment error is a model error, measured
+
+Resumed with the pads settling ~9 mm above the part's centre. The task's
+remediation is to stop aiming the gripper at a pre-chosen part pose and instead
+choose the fixture pose from the gripper's **measured** geometry; that is what
+this run implements. Measuring first also turned the remaining failure into a
+number instead of a hypothesis, and the number says the gripper's *model* is not
+the sim.
+
+### 11.1 What was changed (all `src/robot_moveit/**`, all measured)
+
+| Change | Why |
+|---|---|
+| `GripGeometry` / `GraspSequencer.grip_geometry()` | the pads' midpoint **and** jaw axis read from the sim's own jaw bodies *at the pinch angle* (the pads travel ~5 cm along the approach as the jaws close, which is the shove that was fixed in resume-4) |
+| `grip_yaw()` / `GripGeometry.fixture_pose()` | turn that measurement into a fixture pose: part's 0.05 m axis on the measured jaw axis, still lying flat so its derived support pad holds it at that height (R4/R5) |
+| `pad_bearing()` + the `pad_bearing` stage + a test assertion | the pre-lift gate: *both* plates on the part's faces, overlapping the 0.02 m face vertically. A close that rode over the part's top face stalls on something and otherwise reads exactly like a grasp |
+| shipped fixture re-derived from the measurement | it was authored from the **nominal FK** (the previous `make_fixture` used the FK table's pad midpoint); that is the pose the sim does not reach |
+| `cartesian_goal.refine_seed` (a joint vector; empty = the old grid) | a **local** refinement seeded with the joints the sim is actually holding, so a correction moves the achieved point *with* the request instead of flipping to another grid cell |
+| the alignment servo seeds each correction with `achieved_arm_joints()` | the fix for the measured oscillation (11 -> 17 -> 16 mm) |
+| `ARM_JOINT_NAMES` (positional order) | `refine_seed` is positional: a silent reorder would be a silent mis-aim |
+
+### 11.2 The measured facts this rests on
+
+Worktree probes (`/tmp/i155-t/probe{A..I}.py`, unique ROS domains,
+`_GraspStack` reused from the acceptance suite):
+
+1. **The FK search is not reproducible where it matters.** Three identical
+   `GRASP_TARGET` goals in one launch gave pad midpoints 1.1 mm apart, but the
+   *same* goal in another launch gave one 9-13 mm away (the base's yaw differs
+   by a couple of degrees, which rotates the base-frame target by ~4 mm and
+   flips the winning grid cell). `/tmp/i155-t/probeA.log`.
+2. **The node's model is not the sim.** The goal node reports
+   `residual 0.0000 m` for a goal whose *measured* pad midpoint is **20 mm**
+   away in z (`/tmp/i155-t/probeI3.log`: `part/at mid_z=0.67896` for a target
+   z of 0.65888). The offset is reproducible to ~0.5 mm across runs with the
+   same fixture.
+3. **It is not the part.** With `remote_1` teleported to `(0.6, 0.5, 0.9)` via
+   the sim's `SetBodyPose`, the pads still land at `z = 0.67898` -- the same
+   20 mm. So it is the arm's *model* of where its pads are, not the part and not
+   the part's support, that floors the descent.
+4. **It is not the pinch axis.** The measured jaw axis is ~1.5 deg off the
+   part's 0.05 m axis, and the close stalls at a gap of ~0.049 m against the
+   0.05 m part -- i.e. the plates *do* straddle the part's faces laterally.
+5. **A seeded local search does not have z authority either.** With the seed
+   set to the achieved joints, requesting z from `GRASP_TARGET` down to
+   `-25 mm` moved the arm's joints (elbow 2.28 -> 2.10 rad) but left the
+   measured pad z at 0.679 for every request (`/tmp/i155-t/probeF.log`): the
+   model's correction and the sim's response cancel.
+
+### 11.3 Where that leaves the acceptance
+
+The fixture is now derived from a measurement (`mid = (0.25267, -0.25578,
+0.66773)`, `jaw_axis = (0.2268, 0.9579, -0.1763)`), the sequence measures the
+grip geometry per run, the servo is seeded, and the lift is gated on both pads
+bearing. Two acceptance runs of the fixture chosen this way (one with the part
+at the measured geometry, one with its z moved to the *achievable* pad height,
+`/tmp/i155-t/fix1.log`, `fix3.log`) both fail, and they fail the same way:
+
+| run | fixture z | pads' achieved mid (z) | pads - part | outcome |
+|---|---|---|---|---|
+| `f083a9a`+seed (`fix3.log`, 654 s) | 0.67900 | 0.68894 | +11.7 mm | `pad_bearing` **ok** (both plates on the faces, 1.1 mm low), `carry` goal unreachable -> `1 failed, 17 passed` |
+| resume-4 (`f75f07f`) | 0.65891 | 0.6668 | +8.2 mm | `1 failed, 10 passed`, drift 0.0750 m / 0.6 deg |
+
+Three things are now measured rather than inferred:
+
+* the pads' *achieved* z follows the **part** (`.66773 + 11.4 mm` and
+  `.67900 + 11.6 mm` in the two runs), not the goal: moving the fixture up 11 mm
+  moved the pads up 11.6 mm and left the relative error unchanged;
+* it is not the part's geometry or the pinch axis: the plates straddle the
+  faces (the close stalls at a 0.049-0.0504 m gap against the 0.05 m part) and
+  the bearing gate passes;
+* it is not the part *blocking* the descent either: with `remote_1` teleported
+  to `(0.6, 0.5, 0.9)` the pads still land at `z = 0.67898` for a 0.65888
+  target, i.e. the same 20 mm.
+
+So the goal interface cannot place the pads on a requested *world* point to
+better than ~10-20 mm in z, with a run-to-run spread of ~10 mm (the base yaw
+moves the base-frame request by ~4 mm, which flips the FK grid's winning cell),
+while the pinch's vertical budget is +/-5 mm. The node reports
+`residual 0.0000 m` for goals that miss by 20 mm, which puts the disagreement
+between the goal node's forward kinematics (the URDF chain) and the sim (the
+derived MJCF) -- i.e. outside `src/robot_moveit/**`.
