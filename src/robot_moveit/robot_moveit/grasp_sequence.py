@@ -1010,13 +1010,19 @@ class GraspSequencer:
         aim = CLOSE_AIM_ANGLE if jaw_angle is None else float(jaw_angle)
         upper = self._sim_body_pose(UPPER_JAW_BODY % self._side)
         lower = self._sim_body_pose(LOWER_JAW_BODY % self._side)
+        # The pads are read where they will be when they *pinch*, not where the
+        # jaws are now: the jaws are pre-closed above the part, and the plates
+        # travel ~5 cm along the jaw over the last of the travel, so the pinch
+        # angle is the geometry the fixture and the bearing check are about.
         delta = aim - self.jaw_angle()
         upper_matrix = _quaternion_matrix(upper[1])
         lower_matrix = _quaternion_matrix(lower[1])
         upper_pad = (np.asarray(upper[0], dtype=float)
-                     + upper_matrix @ np.asarray(PAD_UPPER_LOCAL))
+                     + upper_matrix
+                     @ np.asarray(_rotate_local_y(PAD_UPPER_LOCAL, delta)))
         lower_pad = (np.asarray(lower[0], dtype=float)
-                     + lower_matrix @ np.asarray(PAD_LOWER_LOCAL))
+                     + lower_matrix
+                     @ np.asarray(_rotate_local_y(PAD_LOWER_LOCAL, -delta)))
         separation = upper_pad - lower_pad
         norm = float(np.linalg.norm(separation))
         if norm < 1e-9:

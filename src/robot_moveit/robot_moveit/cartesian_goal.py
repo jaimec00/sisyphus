@@ -265,12 +265,18 @@ DEFAULT_GOAL_OFFSET = None
 #: alignment loop converge instead of oscillating.
 DEFAULT_REFINE_SEED = None
 
-#: Initial pattern-search step (rad) for a seeded refinement, and the number of
-#: halving rounds used when the caller leaves ``ik_refine_iterations`` at 0.
-#: 0.05 rad is ~15 mm at a 0.3 m arm -- a step big enough to cover the few
-#: millimetres a correction asks for, small enough to stay local.
-SEED_REFINE_STEP_RAD = 0.05
-SEED_REFINE_ROUNDS = 12
+#: Damped-least-squares settings for the continuous local solve (see
+#: ``_joint_goal_for_position._solve``). ``DLS_POSITION_TOL_M`` is the point
+#: accuracy the descent aims for -- 0.1 mm, two orders below the ~5 mm the
+#: pinch's +/-5 mm budget allows, so the *search* is no longer what limits the
+#: grasp. The damping starts small (a good seed is already close) and follows
+#: the usual accept-halve / reject-double schedule.
+DLS_ITERATIONS = 200
+DLS_STEP_EPS_RAD = 1e-5
+DLS_DAMPING0 = 1e-3
+DLS_DAMPING_MIN = 1e-7
+DLS_DAMPING_MAX = 1e3
+DLS_POSITION_TOL_M = 1e-4
 
 #: Lever arm (m) converting an orientation error into metres of misplacement of
 #: the grasped object (it hangs ~0.15 m past the goal link), used as the mild
@@ -988,19 +994,16 @@ class CartesianGoalNode(Node):
         state.set_to_default_values()
         state.update()
 
-        def _pose_for(positions):
-            """Return ``(distance, rotation, axes_ok)`` for ``positions``.
+        def _offset_point(positions):
+            """Return ``(point, rotation)`` for ``positions`` (see `goal_offset`).
 
             `get_global_link_transform` returns a 4x4 numpy matrix (verified),
             not a pose object -- the translation is its last column and the
             first three columns of the top-left 3x3 are the link's local x/y/z
             axes in the base frame (what the optional axis constraints read).
-            The distance is measured at ``goal_offset`` when one is set (see
-            that parameter), so a goal can name a point on the tool rather than
-            the link origin.
-            The tolerance is deliberately *not* baked in here: the grid walk
-            wants the raw distance, and the refiner needs to see a candidate
-            that has stepped back out of tolerance rather than a bare 'False'.
+            When ``goal_offset`` is set the point is measured *on the tool*
+            rather than at the link origin, so a goal can name the fingertip
+            pads' midpoint (issue #155) instead of the wrist.
             """
             state.set_joint_group_positions(group_name, positions)
             state.update()
@@ -1010,14 +1013,96 @@ class CartesianGoalNode(Node):
             rotation = [[float(transform[i][j]) for j in range(3)]
                         for i in range(3)]
             if goal_offset is None:
-                point = tip
-            else:
-                point = tuple(
-                    tip[i] + sum(rotation[i][j] * goal_offset[j]
-                                 for j in range(3))
-                    for i in range(3))
+                return tip, rotation
+            point = tuple(
+                tip[i] + sum(rotation[i][j] * goal_offset[j]
+                             for j in range(3))
+                for i in range(3))
+            return point, rotation
+
+        def _pose_for(positions):
+            """Return ``(distance, rotation, axes_ok)`` for ``positions``.
+
+            The distance is measured at ``goal_offset`` when one is set (see
+            that parameter), so a goal can name a point on the tool rather than
+            the link origin.
+            The tolerance is deliberately *not* baked in here: the grid walk
+            wants the raw distance, and the refiners need to see a candidate
+            that has stepped back out of tolerance rather than a bare 'False'.
+            """
+            point, rotation = _offset_point(positions)
             return (_distance(point, target_xyz), rotation,
                     _axes_match(rotation, approach_axis, grasp_axis, min_dot))
+
+        def _solve(seed):
+            """Damped-least-squares descent on the offset point from ``seed``.
+
+            The same algorithm `robot_backends`' IK uses on this arm (a
+            forward-difference numeric Jacobian of the position error, solved
+            with Levenberg-Marquardt damping and joint-limit clamping), and the
+            reason it is needed here: the FK grid samples the whole URDF range
+            at 14 points/joint, so under the grasp's axis constraints -- the
+            feasible set is a *thin* manifold (approach axis down, jaws across
+            the part) -- its nearest cell can sit centimetres from a plainly
+            reachable point. Measured (issue #155 resume-6): the base-frame
+            goals the alignment servo asks for came back "no arm configuration
+            within 0.02 m" while the point was reachable, and the servo's
+            corrections then walked out of the search's reachable set. A
+            Jacobian step converges to the exact point instead of quantising
+            it, and the achieved point then moves *with* the request.
+
+            The axis constraints are honoured as a hard accept test on every
+            step and the seed is itself a candidate, so the descent can never
+            return a worse or wrong-axis configuration than where it started:
+            a stalled descent returns the seed unchanged. Returns
+            ``(positions, distance)``.
+            """
+            import numpy as np
+
+            count = len(names)
+            q = [min(max(float(value), low), high)
+                 for value, (low, high) in zip(seed, bounds)]
+            point, _ = _offset_point(q)
+            error = np.asarray(target_xyz, dtype=float) - np.asarray(point, dtype=float)
+            best = (list(q), float(np.linalg.norm(error)))
+            damping = DLS_DAMPING0
+            for _ in range(DLS_ITERATIONS):
+                step_length = float(np.linalg.norm(error))
+                if step_length <= DLS_POSITION_TOL_M:
+                    break
+                jacobian = np.zeros((3, count))
+                for column in range(count):
+                    low, high = bounds[column]
+                    delta = DLS_STEP_EPS_RAD
+                    trial = list(q)
+                    trial[column] += delta
+                    if trial[column] > high:
+                        trial[column] = q[column] - delta
+                        delta = -delta
+                        if trial[column] < low:
+                            continue
+                    moved, _ = _offset_point(trial)
+                    jacobian[:, column] = (
+                        np.asarray(moved, dtype=float)
+                        - np.asarray(point, dtype=float)) / delta
+                step = jacobian.T @ np.linalg.solve(
+                    jacobian @ jacobian.T + (damping * damping) * np.eye(3),
+                    error)
+                candidate = [min(max(q[i] + float(step[i]), low), high)
+                             for i, (low, high) in enumerate(bounds)]
+                moved, rotation = _offset_point(candidate)
+                candidate_error = (np.asarray(target_xyz, dtype=float)
+                                   - np.asarray(moved, dtype=float))
+                if (float(np.linalg.norm(candidate_error)) < step_length
+                        and _axes_match(rotation, approach_axis, grasp_axis,
+                                        min_dot)):
+                    q, point, error = candidate, moved, candidate_error
+                    damping = max(damping / 2.0, DLS_DAMPING_MIN)
+                    if float(np.linalg.norm(error)) < best[1]:
+                        best = (list(q), float(np.linalg.norm(error)))
+                else:
+                    damping = min(damping * 2.0, DLS_DAMPING_MAX)
+            return best
 
         def _score(distance, rotation):
             """Rank a candidate: position first, orientation as a family gate.
@@ -1106,11 +1191,16 @@ class CartesianGoalNode(Node):
                      for value, (low, high) in zip(seed, bounds)]
             distance, rotation, axes_ok = _pose_for(trial)
             if axes_ok:
-                refined, best_distance, best_score = _refine(
-                    trial, distance, None,
-                    [SEED_REFINE_STEP_RAD] * len(names),
-                    tolerance=float('inf'),
-                    rounds=refine_iterations or SEED_REFINE_ROUNDS)
+                # Continuous local solve, not a coordinate descent: the seed is
+                # the joint vector the robot is *actually* at, and the DLS
+                # converges to the exact offset point from there (see `_solve`).
+                # This is what makes a corrected goal land where it was asked
+                # to instead of quantising onto the grid's neighbouring cell --
+                # measured: without it, a base-frame goal 5 mm away came back
+                # "no arm configuration within 0.02 m" while the point was
+                # reachable, because the constrained grid's nearest sample was
+                # ~2-5 cm off.
+                refined, best_distance = _solve(trial)
                 self.get_logger().info(
                     '%s seeded joint goal -> residual %.4f m %s'
                     % (side, best_distance,
@@ -1163,14 +1253,18 @@ class CartesianGoalNode(Node):
                     break
 
         # Local refinement (opt-in): polish the winning grid cell with a
-        # shrinking pattern search so the achieved tip lands within ~1 mm of the
-        # request instead of wherever the grid happened to sample. See
-        # `ik_refine_iterations`.
+        # shrinking pattern search and then a continuous damped-least-squares
+        # solve, so the achieved point lands within ~1 mm of the request instead
+        # of wherever the grid happened to sample. See `ik_refine_iterations`;
+        # the DLS is what makes the result move smoothly with the request.
         if (refine_iterations > 0 and best is not None
                 and best_distance <= self._goal_tolerance_m):
             steps = [(high - low) / float(samples) for low, high in bounds]
             best, best_distance, best_score = _refine(
                 best, best_distance, best_score, steps)
+            solved, solved_distance = _solve(best)
+            if solved_distance < best_distance:
+                best, best_distance = solved, solved_distance
 
         if best is None or best_distance > self._goal_tolerance_m:
             self.get_logger().warn(
