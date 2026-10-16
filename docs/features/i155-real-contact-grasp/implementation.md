@@ -469,3 +469,164 @@ while the pinch's vertical budget is +/-5 mm. The node reports
 `residual 0.0000 m` for goals that miss by 20 mm, which puts the disagreement
 between the goal node's forward kinematics (the URDF chain) and the sim (the
 derived MJCF) -- i.e. outside `src/robot_moveit/**`.
+
+---
+
+## 12. RESUME-6 (2026-10-16): no model mismatch; the search was the fault, and it is fixed
+
+Resumed to settle the URDF-vs-MJCF question with one direct experiment, then to
+make the search converge. Both were done. The model is **not** the problem; the
+search had three concrete defects (all in `cartesian_goal.py`, all fixed), and
+the remaining failure is in the *contact physics*, with numbers.
+
+### 12.1 Experiment 1 -- URDF FK vs the sim, same joint vector (NOT a mismatch)
+
+Probe `/tmp/i155x/probeFK.py` (+ `/tmp/i155x/probe1b.py` for the per-pad form),
+log `/tmp/i155-FK2.log` / `/tmp/i155-1b.log`. Method: bring up the real stack,
+put the arm at a known joint vector, then for that **same** vector print, side by
+side, the URDF chain's FK of the wrist/jaw links -- `/compute_fk` on move_group,
+which loads the same `robot_description` the goal node's `MoveItPy` does -- and
+the sim's `GetBodyState` world pose of the same bodies, expressed in `base_link`
+with the sim's own measured base pose:
+
+| joint vector (right arm, sim `/joint_states`) | link | URDF FK (base_link) | sim (base_link) | d_pos | d_rot |
+|---|---|---|---|---|---|
+| rest, all ~0 (0.0000, 0.0634, -0.0181, -0.0019, 0.0016) | `right_wrist_roll_link` | (0.38384, -0.17900, 0.81406) | (0.38408, -0.17957, 0.81412) | 0.6 mm | 0.12 deg |
+| | `right_gripper_upper_jaw_link` | (0.35459, -0.12901, 0.76153) | (0.35520, -0.13003, 0.76167) | 1.2 mm | 0.21 deg |
+| | `right_gripper_lower_jaw_link` | (0.35490, -0.22901, 0.76137) | (0.35595, -0.23023, 0.76126) | 1.6 mm | 0.19 deg |
+| grasp-like (0.12556, 1.27852, 2.24604, -1.17800, -0.19471) | `right_wrist_roll_link` | (0.27283, -0.20873, 0.81775) | (0.27282, -0.20874, 0.81775) | **0.0 mm** | 0.00 deg |
+| | `right_gripper_upper_jaw_link` | (0.25756, -0.16711, 0.75335) | (0.25755, -0.16713, 0.75335) | **0.0 mm** | 0.00 deg |
+| | `right_gripper_lower_jaw_link` | (0.24126, -0.26394, 0.77227) | (0.24124, -0.26396, 0.77227) | **0.0 mm** | 0.00 deg |
+| grasp-like + jaws at the pinch angle (-0.27381 / mirror 0.28001) | the three links | as above | as above | 0.6-1.3 mm | 0.16-0.24 deg |
+
+Per-pad (the numbers the pinch actually lives on, computed the same way in both
+chains from the two jaw link frames + `PAD_*_LOCAL`), same vector, in the world:
+
+| jaws | pad | sim | URDF (world) | delta |
+|---|---|---|---|---|
+| ~0 | upper | (0.34403, -0.18136, 0.66808) | (0.34272, -0.18025, 0.66797) | 1.71 mm |
+| | lower | (0.34402, -0.19142, 0.66820) | (0.34245, -0.19008, 0.66806) | 2.07 mm |
+| -0.28 | upper | (0.35238, -0.16416, 0.66930) | (0.35238, -0.16415, 0.66930) | **0.01 mm** |
+| | lower | (0.34976, -0.23052, 0.66937) | (0.34975, -0.23051, 0.66937) | **0.01 mm** |
+
+**Verdict: the URDF chain and the derived MJCF agree to <= 2.1 mm on every link
+and pad, at every configuration tested, and the jaw kinematics reproduces to
+0.01 mm at the pinch angle.** There is no model mismatch. `src/robot_description`
+is not implicated by this. (The `right_gripper_base_link` body does not exist in
+the MJCF -- it is baked away as an identity child of `right_wrist_roll_link` --
+which is exactly why the sequence reads the gripper via its wrist-roll body.)
+
+### 12.2 The search was the fault: three defects, all measured, all fixed
+
+**D1 -- `refine_seed` was parsed as a 3-vector (`67930af`).** `refine_seed` went
+through `_as_offset`, which returns `None` unless the array is exactly three
+numbers. A seed is one number per arm joint (**five**), so it was discarded on
+every call: the seeded "continuous local solve" resume-5 believed it had **never
+ran at all** -- every goal silently fell back to the quantised FK grid (visible
+in the logs as an absent `seeded joint goal` line). New `_as_seed` (any length,
+empty/garbage = no seed); `goal_offset` keeps `_as_offset` (a point on the tool).
+Unit test pins both.
+
+**D2 -- the local solve was gated on the grid already being in tolerance
+(`0aedf9e`).** The pattern-search polish ran only `if best_distance <= 0.02 m`.
+The failing case is precisely the one where the constrained grid's nearest sample
+is *outside* it: measured, the base-compensated goal the alignment asks for came
+back `best residual 0.0232 m (tolerance 0.02)` -> `status 3` -> `move_to_world`
+fell back to the **nominal base frame**, silently reintroducing the base's own
+pose (~1-2.6 cm) into every goal. The DLS now runs on the grid winner
+unconditionally.
+
+**D3 -- a seed's axis gate was the strict grid gate (`ab9cb83`).** The seed *is*
+the sim's `/joint_states`. Under gravity the position servos settle a few degrees
+off the commanded pose, so the strict gate can be just outside at the seed --
+measured: `seeded joint vector [0.1001, 1.2645, 2.0981, -1.1146, -0.2139]
+violates the approach/grasp axes` with quality 0.93 against a 0.95 gate. Refusing
+it handed every correction back to the grid (a full 537k-candidate sweep *per
+iteration*). Now a seed is accepted down to `SEED_AXIS_MIN_DOT = 0.85` and the
+descent is held to **no worse than the seed's own axis quality**, so a real
+configuration can never be made worse; the strict gate still applies to every
+grid-resolved goal.
+
+**The continuous solve itself (`2bf54ad`).** `_solve` is a damped-least-squares
+descent on the `goal_offset` point (the pads' midpoint) -- the same algorithm
+`robot_backends`' IK uses on this arm: a forward-difference numeric Jacobian of
+the position error, Levenberg-Marquardt damping, joint-bound clamping, the seed
+as a candidate (so it can never return something worse). It replaces the
+quantised pattern search in the seeded path and polishes the grid winner too.
+
+**Also fixed: `GripGeometry` ignored its own jaw delta** (the flake8 `F841`
+surfaced it). The pads were measured at the current jaw angle instead of the
+pinch angle the class documents.
+
+### 12.3 Measured effect (all from the real stack, acceptance module)
+
+| run | configuration | align pads vs part | drift (limit 0.015 m / 15 deg) | world displacement (need >= 0.10 m) | module |
+|---|---|---|---|---|---|
+| acc4 (`0aedf9e`) | D1+D2 | 9.6 -> 7.7 mm over 10 iterations, still closing | (not reached) | (not reached) | killed externally |
+| acc7 (`ab9cb83`+`5c863e2`) | +D3, 16 iterations | 16.2 -> **7.7 mm** over 16, plateau | **0.0130 m** / 20.5 deg | 0.0332 m | 1 failed, 17 passed (161 s) |
+| acc8 (`b01f5b7`) | harder press (0.09 rad) | pads closed *through* the part (gap 0.0349 vs 0.050) | 0.0156 m / 17.9 deg | 0.0260 m | 1 failed, 17 passed (175 s) |
+
+In acc7 the sequence ran to completion for the first time with a *real* contact:
+the close stalls at a **0.0495 m gap around a 0.050 m part**, both pads bear on
+the faces (`pad_bearing` passes), the object sits **(-3.5, +1.3, -3.4) mm** from
+the pads' midpoint, and the jaw holds a 0.031 rad standing error (a real
+squeeze, not air). The base -- the thing that ruined every earlier run -- stays
+at yaw -2.9 deg (was -15 deg).
+
+### 12.4 The remaining failure, with its measured signature
+
+The part is **not lifted**. At `after_lift` the pads have climbed **10 mm up the
+part's faces** (pads 13.6 mm above the part's centre, was 3.4 mm at the close)
+while the part is **still at its resting height** (`z = 0.6676` vs the fixture
+0.66773), and it has been dragged 33 mm and rotated 20.5 deg. So the pads are on
+the right faces, on the part, and still cannot hold it.
+
+Two measured levers behave in opposite directions, which names the mechanism:
+
+* **0.05 rad of press** (`CLOSE_OVERTRAVEL_RAD`) -> the pads straddle the part
+  cleanly (gap 0.0495) but the normal force is too small to lift 0.15 kg;
+* **0.09 rad** -> the pads close *through* the part's faces (measured gap
+  0.0349, i.e. **15 mm inside** a 0.050 m part) and shove it out sideways
+  (obj-pads goes to (-1.6, -15.9, -17.8) mm).
+
+That is the signature of the **soft pad/part contact** the derived MJCF gives:
+`<default><geom friction="1.0 0.4 0.02" solref="0.01 1.0" priority="1"/>`.
+The pads answer extra jaw travel with *penetration*, not with squeezing, so the
+hold force cannot be set by the jaw angle -- the one command-side lever R2 gave
+this PR. The rotation adds a second, independent cause: the `remote_1` geom's
+friction triple is **`1 0.005 0.0001`** (slide / spin / roll), i.e. torsional
+friction ~0, so the part rotates 20.5 deg between the plates essentially freely
+(that is `robot_description`'s `DEFAULT_FRICTION = (1.0, 0.005, 0.0001)`, whose
+own comment calls it ESTIMATED, and which this branch does not touch).
+
+**Where a fix belongs (still outside #155's owned paths):**
+`src/robot_description/` (the pad/part contact `solref`/`condim`, and the
+`DEFAULT_FRICTION` spin+roll terms) and/or the friction of the object, which
+`robot_world`'s `WorldObject` cannot express (it has no friction field -- checked:
+`document.py` carries only `object_id`, `label`, `pose`, `graspable`, `held_by`),
+so the fixture this PR ships cannot set it either.
+
+### 12.5 Environment note (cost three runs)
+
+Three of this session's acceptance runs were **SIGKILLed mid-sequence**: all
+seven launched nodes die with `exit code -9` within the same second (launch log:
+`~/.ros/log/2026-10-16-04-13-11-*/launch.log`, and again at 04:24:14 and
+04:35:15), while nothing in this worktree was doing it. That is the signature of
+the harness's own orphan reaper: `_reap_orphans()`
+(`test/test_moveit_execution.py`) scans **every** process and SIGKILLs any whose
+cmdline names this worktree -- so *any* other probe or launch in
+`/home/sisyphus/worktrees/i155-real-contact-grasp` (a manager probe, a
+concurrent suite) kills a live run. It is not a defect this PR introduces; it is
+why a `pixi run test`-class run in this worktree is not currently reproducible
+unless nothing else touches it for ~10 minutes.
+
+### 12.6 State
+
+`test/test_grasp_sequence.py` -> `1 failed, 17 passed`; the failure is
+`test_grasp_holds_through_lift_and_carry` on the **rotation** drift
+(0.0130 m / 20.5 deg against 0.015 m / 15 deg; translation drift now *passes*)
+and on the world displacement (0.0332 m vs the required 0.10 m). Unweakened. No
+attach-on-close anywhere (the three acceptance-3 tests pass). The full
+`pixi run test` gate was **not** re-run: the acceptance test is not green, and a
+20-minute gate run is not reproducible in this worktree while another process
+can reap it (see 12.5). `scripts/test_baseline.json` unchanged.

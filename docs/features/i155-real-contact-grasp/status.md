@@ -436,3 +436,85 @@ correction left the FK search's reachable set ("no arm configuration puts the
 gripper within 0.02 m"). Next step is the alignment, not the close: a damped
 correction and/or an aim point reachable by construction. Rulings unchanged; no
 attach-on-close; `scripts/test_baseline.json` unchanged; no PR opened.
+
+---
+
+## IMPLEMENTER RESUME-6 (2026-10-16) — the model is clean; the search was the fault, and the grip now touches
+
+Resumed to settle the URDF-vs-MJCF question with one direct experiment and then
+make the search converge. Full numbers in `implementation.md` §12.
+
+**Experiment 1 (the falsifiable one) — PASS, i.e. NOT a model mismatch.**
+The arm is put at a known joint vector; for that *same* vector, the URDF chain's
+FK of the wrist/jaw links (`/compute_fk`, the same `robot_description` the goal
+node's `MoveItPy` loads) is printed beside the sim's `GetBodyState` world pose of
+the same bodies, expressed in `base_link` with the sim's own measured base pose
+(`/tmp/i155x/probeFK.py`, `probe1b.py`; logs `/tmp/i155-FK2.log`,
+`/tmp/i155-1b.log`). Per-link deltas: **0.6-1.6 mm at rest, 0.0 mm at a
+grasp-like configuration, 0.6-1.3 mm with the jaws at the pinch angle**; per-pad
+deltas **1.7-2.1 mm with the jaws open and 0.01 mm at the pinch angle**. The
+model question is closed: `src/robot_description` is not implicated.
+
+**So the fault was the search — three concrete defects, all in
+`cartesian_goal.py`, all fixed and measured:**
+
+1. `67930af` — **`refine_seed` was parsed with `_as_offset`, which returns
+   `None` for anything but exactly three numbers.** A seed is five joints, so it
+   was discarded on every call: the seeded continuous path resume-5 believed it
+   had **never ran at all** — every goal silently fell back to the quantised FK
+   grid (why no `seeded joint goal` line ever appeared in a log).
+2. `0aedf9e` — **the local solve was gated on the grid already being in
+   tolerance.** The failing case is exactly where it is not: measured, the
+   base-compensated goal the alignment asks for came back `best residual
+   0.0232 m (tolerance 0.02)` -> `status 3` -> `move_to_world` fell back to the
+   **nominal base frame**, silently reintroducing the base's own pose
+   (~1-2.6 cm) into every goal. The DLS now runs unconditionally.
+3. `ab9cb83` — **a seed's axis gate was the strict grid gate.** The seed is the
+   sim's real `/joint_states`; the servos settle a few degrees off the commanded
+   pose, so the gate was just outside at the seed (measured quality **0.93** vs
+   the 0.95 gate) and every correction was thrown back to a 537k-candidate grid
+   sweep. A seed is now accepted down to 0.85 and the descent is held to no worse
+   than the seed's own axis quality.
+4. `2bf54ad` — the **continuous damped-least-squares solve** itself (the pattern
+   the task named: DLS on the pads' midpoint, LM damping, bounds clamped, the
+   seed as a candidate).
+5. `5c863e2` — alignment budget 10 -> 16 iterations (it was still converging at
+   the cap). Plus `GripGeometry` ignoring its own jaw delta (flake8 `F841`), so
+   the pads were measured at the wrong jaw angle.
+
+**Measured effect (acceptance module, real stack):** for the first time the
+sequence runs to completion with a *real* contact — the close stalls at a
+**0.0495 m gap around a 0.050 m part**, both pads bear (`pad_bearing` passes), the
+part sits **(-3.5, +1.3, -3.4) mm** from the pads' midpoint, the base stays at
+yaw **-2.9 deg** (was -15), and the **translation drift passes: 0.0130 m** (was
+0.0750 m). Module: **`1 failed, 17 passed`**.
+
+**What still fails, with numbers:** the part is not lifted — `after_lift` leaves
+it at its resting height (z 0.6676 vs the fixture 0.66773) after the pads climb
+10 mm up its faces; drift rotation **20.5 deg** (limit 15) and world displacement
+**0.0332 m** (need 0.10). Two measured levers oppose each other: 0.05 rad of
+close press straddles the part cleanly but the normal force is too small; 0.09 rad
+drives the pads *through* the faces (measured gap 0.0349 — 15 mm inside a 0.050 m
+part) and shoves it out. That is the signature of the **soft pad/part contact**
+the derived MJCF configures (`<default><geom solref="0.01 1.0"/>`), where extra
+jaw travel becomes penetration instead of squeeze, **plus** the `remote_1` geom's
+friction triple `1 0.005 0.0001` (spin/roll ~0, so the part rotates freely — the
+20.5 deg). Both live in `src/robot_description/` (`DEFAULT_FRICTION`, solref) and
+`robot_world`'s `WorldObject` has no friction field, so neither is reachable from
+#155's owned paths.
+
+**Environment (cost three runs, worth knowing):** three acceptance runs were
+SIGKILLed mid-sequence — all seven launched nodes `exit code -9` in the same
+second (launch logs 04:13, 04:24, 04:35) with nothing in this worktree doing it.
+That is `_reap_orphans()` in `test_moveit_execution.py`: it SIGKILLs *every*
+process whose cmdline names this worktree, so any other probe/launch in
+`worktrees/i155-real-contact-grasp` kills a live run. Not introduced by this PR,
+but it makes long runs here non-reproducible while anything else touches the
+worktree.
+
+**State:** committed on `feat/i155-real-contact-grasp` — `2bf54ad`, `67930af`,
+`0aedf9e`, `5c863e2`, `ab9cb83`, plus docs. Unit tests + flake8 + pep257 +
+copyright green (`16 passed`). `scripts/test_baseline.json` unchanged. No
+attach-on-close; no PR opened; no out-of-scope file touched. The full
+`pixi run test` gate was **not** re-run (the acceptance test is not green, and a
+20-minute run is not reproducible in this worktree right now).

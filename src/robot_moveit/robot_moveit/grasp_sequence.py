@@ -292,7 +292,18 @@ CLOSE_TRACK_ERROR_RAD = 0.006
 #: That is ~20x the weight of the 0.15 kg remote, and it is safe on the *arm*
 #: because a symmetric pinch's reaction on the gripper is a couple, not a net
 #: force: the two pads press inward on opposite faces and cancel.
-CLOSE_OVERTRAVEL_RAD = 0.09
+#: How far **past first contact** the close drives the jaw (R2(a)): friction
+#: needs *normal force*, and stopping at the instant the jaw first lags applies
+#: almost none. Measured window (issue #155 resume-6, two runs): 0.05 rad of
+#: standing error straddles the part cleanly (the pads' faces 0.0495 m apart
+#: around a 0.050 m part, both pads bearing) but the normal force is still too
+#: small to lift it, while 0.09 rad drives the pads *through* the part's faces
+#: (a measured 0.0349 m gap, i.e. 15 mm inside a 0.050 m part) and shoves it out
+#: sideways. That opposition is the signature of the soft pad/part contact the
+#: derived MJCF gives (``<default><geom solref="0.01 1.0">``): the pads answer
+#: extra jaw travel with penetration, not with squeezing, so the hold force
+#: cannot be set by the jaw angle. 0.05 rad is kept as the least-bad setting.
+CLOSE_OVERTRAVEL_RAD = 0.05
 
 #: Never command the jaw further closed than this. The pads close to a 0.02 m
 #: gap here, so the servo can never be told to drive the fingers *through* the
@@ -309,10 +320,8 @@ CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 DWELL_S = 2.0
 
 #: Extra settle between the settled measurement and the lift, so the pinch has
-#: stopped creeping before the arm takes the load. 2 s: measured, the pinch's
-#: 0.03 rad standing error takes ~1 s to build after the press step, and the
-#: lift then takes the load before the pads have finished bedding in.
-PRE_LIFT_SETTLE_S = 2.0
+#: stopped creeping before the arm takes the load.
+PRE_LIFT_SETTLE_S = 1.0
 
 #: MoveIt velocity/acceleration scaling for the lift and carry (R2(d)). A tenth
 #: of the node's 0.5 default: the friction hold has margin, but the inertial
