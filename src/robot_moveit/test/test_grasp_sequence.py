@@ -384,6 +384,25 @@ def test_planning_scene_is_restored_after_the_grasp(observation):
 # what gets driven onto the object, so an error here is an error in the grip
 # itself -- and it is checkable without a robot.
 
+def test_jaw_gap_matches_the_part_axes_the_close_is_tuned_for():
+    """``_jaw_gap`` pins the pad opening the close's angles are chosen against.
+
+    The close's constants are only meaningful if the gap they produce is the
+    part they claim to grip: 0 when the jaws are shut, ~0.02 m at
+    ``CLOSE_MAX_CLOSE_RAD`` (the thinnest part this should grip, and the floor
+    the overtravel is clamped to) and ~0.05 m at the remote's 50 mm axis. A gap
+    that disagreed with the part would make the overtravel drive the pads
+    through it.
+    """
+    assert gs._jaw_gap(0.0) == pytest.approx(0.0, abs=1e-12)
+    assert gs._jaw_gap(gs.CLOSE_MAX_CLOSE_RAD) == pytest.approx(0.0197, abs=5e-4)
+    assert gs._jaw_gap(-0.25) == pytest.approx(0.0506, abs=5e-4)
+    # Opening is monotone in |q|: a gap that turned round would make "still
+    # clear of the part" and "already through it" the same sign.
+    gaps = [gs._jaw_gap(a) for a in (0.0, -0.1, -0.2, -0.3, -0.5, -0.75, -1.5)]
+    assert gaps == sorted(gaps)
+
+
 def test_rotate_local_y_leaves_a_zero_rotation_alone():
     """A jaw at its measured angle has its pad exactly where it was measured."""
     assert gs._rotate_local_y(gs.PAD_UPPER_LOCAL, 0.0) == gs.PAD_UPPER_LOCAL

@@ -249,16 +249,41 @@ CLOSE_FINE_STEP_RAD = 0.006
 CLOSE_PRECONTACT_RAD = -0.30
 CLOSE_STEP_SETTLE_S = 0.12
 CLOSE_TRACK_ERROR_RAD = 0.006
-CLOSE_PRELOAD_RAD = 0.006
+
+#: How far **past first contact** the close drives the jaw (R2(a)): friction
+#: needs *normal force*, and stopping at the instant the jaw first lags applies
+#: almost none. ``CLOSE_OVERTRAVEL_RAD`` is the standing position error the
+#: position servo is then asked to hold, so the pads keep pressing:
+#: ``kp = 100`` N*m/rad over the 0.0962 m pad lever is ~1 kN/rad, i.e. a 0.05 rad
+#: overtravel asks for ~52 N -- clamped by the actuator's 3 N*m (``~31 N``) stop.
+#: That is ~20x the weight of the 0.15 kg remote, and it is safe on the *arm*
+#: because a symmetric pinch's reaction on the gripper is a couple, not a net
+#: force: the two pads press inward on opposite faces and cancel.
+CLOSE_OVERTRAVEL_RAD = 0.05
+
+#: Never command the jaw further closed than this. The pads close to a 0.02 m
+#: gap here, so the servo can never be told to drive the fingers *through* the
+#: thinnest part this capability should grip; the overtravel is what sets the
+#: force, this is only a floor.
+CLOSE_MAX_CLOSE_RAD = -0.10
+
+#: Fraction of the overtravel applied per build-up step (a two-step ramp: press,
+#: then press to the target). A single jump to the target is what the earlier
+#: fixed-angle close did -- it lands the whole standing error at once.
+CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 
 #: How long the pinch settles before the arm moves (R2(b)).
 DWELL_S = 2.0
 
-#: MoveIt velocity/acceleration scaling for the lift and carry (R2(d)). A quarter
-#: of the node's 0.5 default: the friction hold has margin, but the transient at
-#: the start of a fast carry is exactly what breaks it.
-LIFT_VELOCITY_SCALING = 0.25
-LIFT_ACCELERATION_SCALING = 0.25
+#: Extra settle between the settled measurement and the lift, so the pinch has
+#: stopped creeping before the arm takes the load.
+PRE_LIFT_SETTLE_S = 1.0
+
+#: MoveIt velocity/acceleration scaling for the lift and carry (R2(d)). A tenth
+#: of the node's 0.5 default: the friction hold has margin, but the inertial
+#: transient at the start of a carry is exactly what breaks it.
+LIFT_VELOCITY_SCALING = 0.1
+LIFT_ACCELERATION_SCALING = 0.1
 
 #: Names of the stack's standard nodes/endpoints this capability drives. Every
 #: one is fixed by the composed launch; none is invented here.
@@ -296,6 +321,29 @@ def _quaternion_matrix(quaternion):
         [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw),
          1 - 2 * (qx * qx + qy * qy)],
     ])
+
+
+#: The jaw pivot's local z offset and the pad's own reach along the jaw, derived
+#: from the URDF ``gripper.xacro`` pivots ``(pivot_x, tuck, +-pivot_z)`` and the
+#: fingertip boxes ``(pivot_x + 0.0962, 0, +-0.045)``. Used for the diagnostic
+#: report of the pad opening at a given jaw angle (see :func:`_jaw_gap`).
+PAD_PIVOT_Z = 0.05
+PAD_REACH_LOCAL = PAD_UPPER_LOCAL[0]
+
+
+def _jaw_gap(jaw_angle):
+    """Return the pads' inner-face separation, metres, at ``jaw_angle``. Pure.
+
+    Each jaw's pad is a lever: the inner face sits ``PAD_REACH_LOCAL`` along the
+    jaw from its pivot, so the separation is
+    ``2*(PAD_PIVOT_Z - PAD_REACH_LOCAL*sin(q) - PAD_PIVOT_Z*cos(q))`` -- 0 when
+    closed, ~0.02 m at -0.10 rad (the thinnest part this should grip) and
+    ~0.05 m at -0.25 rad (the remote's 50 mm axis). Reported so a close that
+    never met the part (a gap still open), or one driven through it (a gap
+    smaller than the part), is visible in the log.
+    """
+    return 2.0 * (PAD_PIVOT_Z - PAD_REACH_LOCAL * math.sin(jaw_angle)
+                  - PAD_PIVOT_Z * math.cos(jaw_angle))
 
 
 def _rotate_local_y(offset, angle):
@@ -968,10 +1016,13 @@ class GraspSequencer:
                 result, 'measure_after_close', self._measure_close)
             result.object_pose_after_close = self.object_pose_after_close
             result.close = (self.contact_angle, self.contact_detected)
+            self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
             self._stage(result, 'lift', lambda: self.move_to_world(
                 _offset(base, LIFT_OFFSET),
                 velocity_scaling=LIFT_VELOCITY_SCALING,
                 acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            self._stage(result, 'trace_after_lift',
+                        lambda: self._trace('after_lift'))
             self._stage(result, 'carry', lambda: self.move_to_world(
                 _offset(base, CARRY_OFFSET),
                 velocity_scaling=LIFT_VELOCITY_SCALING,
@@ -993,21 +1044,24 @@ class GraspSequencer:
         return result
 
     def close_on_object(self, start_angle=None):
-        """Close the jaws until they stall on the object, then hold a preload.
+        """Close the jaws until they stall on the object, then press past it.
 
-        A pinch is a *force*, not an angle: the pads have to press hard enough
-        that friction holds the part, and no harder. Commanding the jaw servos
-        straight to near-closed applies the actuator's full effort (its 3 N*m
-        limit is ~30 N at the pad) -- ten times what a 0.15 kg part needs, and
-        on this sim's unheld base the reaction shoves the robot away from the
-        object before the grip forms (measured: 5-7 cm of base travel during a
-        single fixed-angle close).
+        A pinch is a *force*, not an angle. The walk below finds contact by
+        stepping the command toward closed and watching the joint track it: when
+        the joint **stops** tracking, the pads have met the part, and the lag
+        *is* the force (``kp=100`` N*m/rad over a 0.0962 m lever, so 0.006 rad is
+        ~6 N).
 
-        So the close is walked in: step the command toward closed, watch the
-        joint track it, and stop when it *stops* tracking -- that is contact.
-        Then command a small further step, whose standing error sets the
-        preload (~6 N). Both jaws are driven (the lower is a ``-1`` mimic), so
-        the preload is symmetric.
+        Contact alone is not a grip, though -- it is the point where the normal
+        force is still ~0, and friction is proportional to it. So the close then
+        drives **past** contact toward the closed limit (:data:`CLOSE_OVERTRAVEL_RAD`,
+        in :data:`CLOSE_OVERTRAVEL_RAMP` steps) and *holds* that standing error,
+        which is what keeps the pads pressing on the part through lift and carry.
+        The reaction on the arm is a couple (equal inward presses on opposite
+        faces), not a net force.
+
+        Both jaws are driven (the lower is a ``-1`` mimic), so the pinch is
+        symmetric.
 
         Returns ``(commanded, contact_angle, detected)``: the angle last
         commanded, the angle the jaw stalled at (``None`` when it never did,
@@ -1028,14 +1082,46 @@ class GraspSequencer:
                 if angle - actual >= CLOSE_TRACK_ERROR_RAD:
                     contact = actual
                     break
-        target = angle if contact is None else contact + CLOSE_PRELOAD_RAD
-        self.set_jaw(target)
+        if contact is None:
+            target = angle
+        else:
+            # Press *past* first contact: hold a standing position error so the
+            # pads bear on the part with a sustained normal force.
+            target = min(contact + CLOSE_OVERTRAVEL_RAD, CLOSE_MAX_CLOSE_RAD)
+            for fraction in CLOSE_OVERTRAVEL_RAMP:
+                self.set_jaw(contact + (target - contact) * fraction)
+                self._spin(CLOSE_STEP_SETTLE_S)
         self._spin(DWELL_S)
         self._log('jaw close: commanded %s, contact %s, held %.4f -> %.4f'
                   % (round(angle, 4),
                      None if contact is None else round(contact, 4),
                      target, self.jaw_angle()))
+        self._trace('close')
         return target, contact, contact is not None
+
+    def _trace(self, label):
+        """Log the sim's pads/object/base at one moment (diagnostics, R7).
+
+        Acceptance 1/2 are read from the sim, so the mechanisms that break them
+        -- the pads not straddling the part, the part sliding between the pads,
+        the base being pushed by the grasp reaction -- have to be visible in the
+        same channel. Each line is one ``GetBodyState`` snapshot, so a failing
+        run carries its own evidence instead of a hypothesis.
+        """
+        try:
+            pads = self.pad_midpoint_world()
+            object_point = self.object_world_point()
+            base = self.base_world_pose()[0]
+            jaw = self.jaw_angle()
+        except SequenceError as exc:
+            self._log('trace %s unavailable (%s)' % (label, exc))
+            return
+        self._log('trace %s: pads=%s object=%s base=%s jaw=%.4f gap=%.4f'
+                  % (label,
+                     tuple(round(float(v), 4) for v in pads),
+                     tuple(round(float(v), 4) for v in object_point),
+                     tuple(round(float(v), 4) for v in base),
+                     jaw, _jaw_gap(jaw)))
 
     def _measure_close(self):
         """Close the jaws, let the pinch settle, then measure (steps 4-5).
