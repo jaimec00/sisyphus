@@ -259,6 +259,13 @@ no goal-time correction survives to the close. Anchoring the base from
 `/base_velocity_controller/commands`; probes 6/10) and does **not** hold it —
 the base still jumped 3 cm / 12° at the close.
 
+The alignment budget is tight: the fingertip contact boxes are 0.02 x 0.02 m, so
+the object's centre must sit within ~1 cm of the pads' grip point (measured
+component-wise in the gripper frame, probe 14: after the close the remote was
+`+1.8 cm` along the approach and `-1.9 cm` along the jaw axis from the grip
+point — the z offset alone leaves only *one* pad in contact). The base's
+centimetre/degree motion is larger than that budget.
+
 **(f) Where the fix belongs (all outside #155's owned paths).** The base needs
 a hold the sim's `kv=10` omni-wheel velocity actuators do not give it: a fixed
 base (or a stiff base pose hold) during manipulation, i.e.
