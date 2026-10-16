@@ -59,6 +59,21 @@ The sequence, and why each step is what it is
 7. **Restore** the search parameters and the planning scene, so the stack is left
    exactly as it was found.
 
+Why every goal is re-expressed in the base frame
+------------------------------------------------
+``cartesian_goal`` resolves a goal through the ``world -> base_link`` transform,
+which the execution launch publishes as a **static identity** ("the robot sits at
+the world origin"). The sim's base is a **free joint**: it settles a centimetre
+or two off the origin and drifts further under the arm's reaction, so a
+world-frame point handed over as-is lands the gripper wherever the base happens
+to be -- several centimetres off a 5 cm-wide object, enough to close on air. The
+sequencer therefore reads the base's *actual* world pose back from the sim
+(``GetBodyState``, the same R7 channel acceptance 2 uses) and expresses every
+goal in that base frame, so the pads reach the intended *world* point. For the
+same reason the acceptance-2 measurement reads the gripper's pose from the sim
+(its wrist-roll body -- the MJCF bakes the identity ``gripper_base_link`` away)
+rather than from the static-TF frame, which would carry the base's error.
+
 The measured geometry (what makes this deterministic)
 -----------------------------------------------------
 The grasp configuration, the pick pose in the shipped world fixture and the
@@ -88,6 +103,14 @@ from tf2_ros import Buffer, TransformException, TransformListener
 #: The arm this capability uses (#149 R11: the right arm).
 SIDE = 'right'
 
+#: The sim body that carries the robot's base pose. The derived MJCF gives the
+#: mobile base a **free joint** (``base_free``), so its actual world pose is
+#: whatever the physics settled it to -- while the launch publishes a *static
+#: identity* ``world -> base_link`` (the "robot at the origin" statement).
+#: Every world-frame arm goal is therefore mis-aligned by the base's actual
+#: pose unless the sequence reads it back (see :meth:`GraspSequencer._goal_in_base`).
+BASE_BODY = 'base_link'
+
 #: The world object this capability grasps. It is not in the frozen seed (#152
 #: froze `robot_world`); it arrives through the shipped world fixture, which the
 #: launch passes as ``world_state_path`` (R4).
@@ -102,6 +125,13 @@ GOAL_LINK = '%s_gripper_base_link' % SIDE
 #: the grip direction is local ``+x``).
 APPROACH_AXIS = (0.0, 0.0, -1.0)
 GRASP_AXIS = (0.0, 1.0, 0.0)
+
+#: The gripper's reference link in the sim. The URDF's
+#: ``<side>_gripper_base_link`` is a fixed, identity-mounted child of
+#: ``<side>_wrist_roll_link`` -- and the derived MJCF bakes it away -- so the
+#: wrist-roll body *is* the gripper base frame, and its pose can be read from
+#: the sim (rather than from a TF that assumes a static base).
+GRIPPER_SIM_BODY = '%s_wrist_roll_link'
 
 #: Minimum axis alignment the FK search must satisfy (cosine; 0.95 is ~18 deg).
 AXIS_MIN_DOT = 0.95
@@ -529,29 +559,99 @@ class GraspSequencer:
         raise SequenceError('no world -> %s transform after %.0fs (%s)'
                             % (frame, TF_TIMEOUT_S, last))
 
-    def object_world_pose(self):
-        """Return the ``remote``'s world pose from the *sim* (R7).
+    def _sim_body_pose(self, name):
+        """Return ``((x, y, z), (qx, qy, qz, qw))`` of a sim body in the world.
 
-        The sim's ``GetBodyState`` service reports the MuJoCo body's world pose,
-        which is the only honest source: the MoveIt planning scene is exactly
-        what this path manipulates, and the world document would only echo the
-        fixture back.
+        The sim's ``GetBodyState`` service reports a MuJoCo body's world pose,
+        which is the only honest source for anything physical: the MoveIt
+        planning scene is exactly what this path manipulates, and the world
+        document would only echo the fixture back.
         """
-        request = _get_body_state_request(self._object_id)
+        request = _get_body_state_request(name)
         client = self._client(_get_body_state_type(), SIM_GET_BODY_STATE)
         response = self._call(client, request, timeout=BODY_STATE_TIMEOUT_S)
         if not response.success:
             raise SequenceError('GetBodyState(%r) failed: %s'
-                                % (self._object_id, response.message))
+                                % (name, response.message))
         position = response.pose.position
         orientation = response.pose.orientation
         return ((position.x, position.y, position.z),
                 (orientation.x, orientation.y, orientation.z,
                  orientation.w))
 
+    def object_world_pose(self):
+        """Return the ``remote``'s world pose from the *sim* (R7)."""
+        return self._sim_body_pose(self._object_id)
+
+    def base_world_pose(self):
+        """Return the robot base's world pose from the sim (see ``BASE_BODY``)."""
+        return self._sim_body_pose(BASE_BODY)
+
+    def _goal_in_base(self, world_point):
+        """Return ``world_point`` expressed in the sim's *actual* base frame.
+
+        The launch publishes a **static identity** ``world -> base_link`` (the
+        "the robot sits at the world origin" statement -- correct only while the
+        base does not move). The sim's base is a *free joint*, so it settles a
+        centimetre or two off the origin (and drifts further under the arm's
+        reaction), and a world-frame point handed to ``cartesian_goal`` -- which
+        resolves it through that identity TF -- then lands the gripper wherever
+        the base happens to be. Reading the base back from the sim and
+        expressing the goal in the base frame is what puts the gripper on the
+        *world* point the sequence means.
+        """
+        import numpy as np
+
+        (bx, by, bz), (qx, qy, qz, qw) = self.base_world_pose()
+        norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+        rotation = np.array([
+            [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw),
+             2 * (qx * qz + qy * qw)],
+            [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz),
+             2 * (qy * qz - qx * qw)],
+            [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw),
+             1 - 2 * (qx * qx + qy * qy)],
+        ])
+        offset = np.asarray(world_point, dtype=float) - np.array([bx, by, bz])
+        return tuple(float(v) for v in (rotation.T @ offset))
+
+    def _goal_point(self, world_point):
+        """Map a world-frame goal point into the sim's base frame (R7/R5)."""
+        return self._goal_in_base(world_point)
+
+    def move_to_world(self, world_point, velocity_scaling=None,
+                      acceleration_scaling=None):
+        """Plan/execute an arm goal at a *world* point, base-compensated (R5).
+
+        The goal is re-expressed in the sim's actual base frame (see
+        :meth:`_goal_in_base`). The base's free joint can drift far enough
+        (centimetres and several degrees) that the world point is simply not
+        reachable *in the base frame* -- the planner then has no candidate at
+        all. That is a property of the base, not of the goal, so it falls back
+        to the nominal frame (the launch's static identity) and lets the goal
+        stand or fail on its own merits; the fallback is logged, never silent.
+        """
+        scaling = {'velocity_scaling': velocity_scaling,
+                   'acceleration_scaling': acceleration_scaling}
+        try:
+            return self.move_to(self._goal_point(world_point), **scaling)
+        except SequenceError as exc:
+            self._log('base-compensated goal %s failed (%s); retrying in the '
+                      'nominal base frame'
+                      % (tuple(round(float(v), 4) for v in world_point), exc))
+            return self.move_to(tuple(world_point), **scaling)
+
     def relative_to_gripper(self):
-        """Return ``(translation_m, rotation_deg)`` of the object in the eef."""
-        return _relative_pose(self._lookup(self._goal_link),
+        """Return ``(translation_m, rotation_deg)`` of the object in the eef.
+
+        Both poses come from the **sim** (R7): the object via ``GetBodyState``
+        and the gripper via its wrist-roll body. Reading the gripper's TF frame
+        instead would be wrong by the base's actual pose (the static
+        ``world -> base_link`` above), which is exactly the error this class
+        compensates for when commanding goals.
+        """
+        return _relative_pose(self._sim_body_pose(GRIPPER_SIM_BODY % self._side),
                               self.object_world_pose())
 
     # -- the sequence -------------------------------------------------------
@@ -572,7 +672,7 @@ class GraspSequencer:
                         self.set_goal_constraints)
             self._stage(result, 'exclude_from_scene',
                         self.exclude_from_planning_scene)
-            self._stage(result, 'pre_grasp', lambda: self.move_to(
+            self._stage(result, 'pre_grasp', lambda: self.move_to_world(
                 _offset(base, PRE_GRASP_OFFSET)))
             # The jaws open *after* the arm is clear of the body, not before:
             # the sim starts them closed, and wide-open jaws swinging past the
@@ -580,16 +680,17 @@ class GraspSequencer:
             # route around (or refuse). From the pre-grasp there is nothing to
             # hit.
             self._stage(result, 'open_jaws', lambda: self.set_jaw(OPEN_ANGLE))
-            self._stage(result, 'grasp', lambda: self.move_to(base))
+            self._stage(result, 'grasp', lambda: self.move_to_world(
+                tuple(base)))
             self._stage(result, 'dwell', lambda: self._spin(DWELL_S))
             result.relative_after_close = self._stage(
                 result, 'measure_after_close', self._measure_close)
             result.object_pose_after_close = self.object_pose_after_close
-            self._stage(result, 'lift', lambda: self.move_to(
+            self._stage(result, 'lift', lambda: self.move_to_world(
                 _offset(base, LIFT_OFFSET),
                 velocity_scaling=LIFT_VELOCITY_SCALING,
                 acceleration_scaling=LIFT_ACCELERATION_SCALING))
-            self._stage(result, 'carry', lambda: self.move_to(
+            self._stage(result, 'carry', lambda: self.move_to_world(
                 _offset(base, CARRY_OFFSET),
                 velocity_scaling=LIFT_VELOCITY_SCALING,
                 acceleration_scaling=LIFT_ACCELERATION_SCALING))
