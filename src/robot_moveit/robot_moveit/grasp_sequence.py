@@ -292,7 +292,7 @@ CLOSE_TRACK_ERROR_RAD = 0.006
 #: That is ~20x the weight of the 0.15 kg remote, and it is safe on the *arm*
 #: because a symmetric pinch's reaction on the gripper is a couple, not a net
 #: force: the two pads press inward on opposite faces and cancel.
-CLOSE_OVERTRAVEL_RAD = 0.05
+CLOSE_OVERTRAVEL_RAD = 0.09
 
 #: Never command the jaw further closed than this. The pads close to a 0.02 m
 #: gap here, so the servo can never be told to drive the fingers *through* the
@@ -309,8 +309,10 @@ CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 DWELL_S = 2.0
 
 #: Extra settle between the settled measurement and the lift, so the pinch has
-#: stopped creeping before the arm takes the load.
-PRE_LIFT_SETTLE_S = 1.0
+#: stopped creeping before the arm takes the load. 2 s: measured, the pinch's
+#: 0.03 rad standing error takes ~1 s to build after the press step, and the
+#: lift then takes the load before the pads have finished bedding in.
+PRE_LIFT_SETTLE_S = 2.0
 
 #: MoveIt velocity/acceleration scaling for the lift and carry (R2(d)). A tenth
 #: of the node's 0.5 default: the friction hold has margin, but the inertial
