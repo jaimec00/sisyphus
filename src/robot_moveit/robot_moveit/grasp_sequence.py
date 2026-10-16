@@ -170,7 +170,12 @@ REFINE_ITERATIONS = 12
 #: joint held only by velocity servos, so every arm move leaves a small
 #: residual drift that has to settle before it is measured.
 ALIGN_TOLERANCE_M = 0.005
-ALIGN_MAX_ITERATIONS = 10
+#: Measured: 10 iterations were not enough this run (the pads' settled z error
+#: went 9.6 -> 7.7 mm over the last four steps, i.e. it was still converging at
+#: the cap). Each iteration costs one constrained goal (~12 s), so the budget is
+#: widened rather than the gain raised -- the history shows the *response* to a
+#: correction is the slow part (the position servos sag), not the correction.
+ALIGN_MAX_ITERATIONS = 16
 ALIGN_SETTLE_S = 1.5
 
 #: The arm's joints, in the order the goal node's ``<side>_arm`` joint group
