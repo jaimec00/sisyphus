@@ -233,6 +233,19 @@ CARRY_OFFSET = (-0.10, 0.0, 0.06)
 #: the object before a grip forms.
 OPEN_ANGLE = -1.5
 
+#: The jaw angle the gripper is closed to *before* it descends onto the part.
+#: The pads' midpoint slides ~5 cm along the approach axis as the jaws travel
+#: from fully open to closed, and on this stack the approach axis is ~15 deg off
+#: vertical (the FK search's axis gate is 0.95), so opening the jaws wide and
+#: closing them *at* the part sweeps the fingertips across the part's
+#: neighbourhood -- measured: the part is shoved 5-9 cm out of the fingers before
+#: the pads ever touch it, which is what the whole grasp then fails on. Closing
+#: to the pre-contact angle *above* the part moves that traverse into free space;
+#: only the last ~7 mm of jaw travel happens at the part. The gap here is
+#: ~0.071 m, i.e. ~1 cm of clearance per side around the 0.05 m part, which is
+#: wider than the alignment servo's 5 mm tolerance.
+PRE_CLOSE_RAD = -0.35
+
 #: Incremental close (see :meth:`GraspSequencer.close_on_object`). The jaws
 #: walk in from fully open to :data:`CLOSE_PRECONTACT_RAD` in coarse steps, then
 #: approach contact in fine ones, and stop when the joint lags the command by
@@ -329,6 +342,19 @@ def _quaternion_matrix(quaternion):
 #: report of the pad opening at a given jaw angle (see :func:`_jaw_gap`).
 PAD_PIVOT_Z = 0.05
 PAD_REACH_LOCAL = PAD_UPPER_LOCAL[0]
+
+
+def _yaw_deg(quaternion):
+    """Return the yaw (deg) of ``(qx, qy, qz, qw)`` -- the base's heading. Pure.
+
+    The base is a free joint held only by wheel-velocity servos, and it is the
+    *yaw* that matters: everything mounted on it swings about the vertical by
+    that angle, which at the arm's ~0.3 m is centimetres of fingertip motion per
+    degree.
+    """
+    qx, qy, qz, qw = quaternion
+    return math.degrees(math.atan2(2.0 * (qw * qz + qx * qy),
+                                   1.0 - 2.0 * (qy * qy + qz * qz)))
 
 
 def _jaw_gap(jaw_angle):
@@ -1005,6 +1031,12 @@ class GraspSequencer:
             # route around (or refuse). From the pre-grasp there is nothing to
             # hit.
             self._stage(result, 'open_jaws', lambda: self.set_jaw(OPEN_ANGLE))
+            # ... and close them back down *before* the descent, so the jaw
+            # travel that sweeps the fingertips ~5 cm along the approach axis
+            # happens in free space rather than across the part (see
+            # PRE_CLOSE_RAD).
+            self._stage(result, 'pre_close',
+                        lambda: self.set_jaw(PRE_CLOSE_RAD))
             # The grasp goal is *servoed*, not commanded once: the pads are
             # driven onto the object's measured centre (see
             # :meth:`align_pads_to_object`). The goal the loop settles on is
@@ -1115,18 +1147,19 @@ class GraspSequencer:
         try:
             pads = self.pad_midpoint_world()
             object_point = self.object_world_point()
-            base = self.base_world_pose()[0]
+            base = self.base_world_pose()
         except SequenceError as exc:
             self._log('close step cmd=%.4f jaw=%.4f unavailable (%s)'
                       % (commanded, actual, exc))
             return
         offset = tuple(float(object_point[i] - pads[i]) for i in range(3))
         self._log('close step cmd=%.4f jaw=%.4f lag=%.4f pads=%s obj-pads=%s '
-                  'base=%s'
+                  'base=%s yaw=%.2f'
                   % (commanded, actual, commanded - actual,
                      tuple(round(float(v), 4) for v in pads),
                      tuple(round(float(v), 4) for v in offset),
-                     tuple(round(float(v), 4) for v in base)))
+                     tuple(round(float(v), 4) for v in base[0]),
+                     _yaw_deg(base[1])))
 
     def _trace(self, label):
         """Log the sim's pads/object/base at one moment (diagnostics, R7).
@@ -1140,16 +1173,18 @@ class GraspSequencer:
         try:
             pads = self.pad_midpoint_world()
             object_point = self.object_world_point()
-            base = self.base_world_pose()[0]
+            base = self.base_world_pose()
             jaw = self.jaw_angle()
         except SequenceError as exc:
             self._log('trace %s unavailable (%s)' % (label, exc))
             return
-        self._log('trace %s: pads=%s object=%s base=%s jaw=%.4f gap=%.4f'
+        self._log('trace %s: pads=%s object=%s base=%s yaw=%.2f jaw=%.4f '
+                  'gap=%.4f'
                   % (label,
                      tuple(round(float(v), 4) for v in pads),
                      tuple(round(float(v), 4) for v in object_point),
-                     tuple(round(float(v), 4) for v in base),
+                     tuple(round(float(v), 4) for v in base[0]),
+                     _yaw_deg(base[1]),
                      jaw, _jaw_gap(jaw)))
 
     def _measure_close(self):
