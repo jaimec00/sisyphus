@@ -353,3 +353,53 @@ as its own small PR before PR-B can be green (this also affects PR-C, which must
 move the base). No attach-on-close anywhere; no fake acceptance; the test fails
 **unweakened**. `scripts/test_baseline.json` unchanged (the suite's test count
 did not change).
+
+---
+
+## IMPLEMENTER RE-RUN 3 (2026-10-15) — re-diagnosed by measurement; new, narrower blocker
+
+Resumed after the manager falsified "the base drifts by itself". **The manager's
+falsification holds, and its cause was elsewhere**: the 17 cm was a *planning*
+error (the FK grid + a goal measured at the wrist instead of the pads), now fixed
+and measured. The blocker that remains is different, and it comes with the
+control the previous claim lacked.
+
+**Fixed this run (all in `src/robot_moveit`, all measured):** local refinement of
+the FK grid winner (+ position-first ranking under `prefer_orientation`); goals
+measured at the **pads** (`goal_offset`) instead of the wrist tip; a pad
+alignment **servo** against the object's measured sim pose (20–60 mm wandering →
+**3.9 mm, first iteration**); a **contact-detecting walk-in close** (stop when the
+jaw lags the command by 0.006 rad ≈ 6 N, then hold that preload) replacing the
+fixed near-closed command that applied ~30 N; the carry offset re-probed for
+reachability (−0.12 m in x is NOT reachable, −0.10 m is).
+
+**New blocker (VERIFIED by execution, with a no-contact control).** With the pads
+aligned to 3.9 mm and the arm holding its pose to 0.0005 rad, the *walk-in close*
+moves the base **2.9 cm and yaws it ~15°**, sweeping the arm-mounted pads
+**9.4 cm** across the object; the object is dragged 9.2 cm and is 48 mm out of the
+grip before the jaws settle, then slips out during the lift (it is back at its
+resting height after the lift and never moves again). **Control:** the *same*
+close — same pose, same jaw travel (−1.5 → 0 rad, ~60 steps), same duration — run
+6 cm above the object (jaws close on air) moves the base **0.00000 m and 0.000°**
+(`/tmp/i155-probe30c.log`, probe 30 phase A). So the displacement is the reaction
+of the grasp contact, not this PR's commands, not the jaw's motion, and not the
+arm's pose.
+
+**Mechanism (out-of-scope files, read not executed):** the derived MJCF gives the
+base `<freejoint name="base_free"/>` on a 6 kg body (yaw inertia 0.1 kg·m²), and
+its only actuation is `base_velocity_controller` — a
+`JointGroupVelocityController` over the 3 omni wheels
+(`src/robot_bringup/params/controllers.yaml:95-101`), i.e. a MuJoCo `<velocity
+kv=10>` **damping**, with no pose hold and passive roller DOFs. A sustained
+contact force therefore integrates into a permanent translation + yaw.
+
+**Where the fix belongs:** `src/robot_description/` (a base-pose hold / the
+`base_free` joint + the wheel actuators in `mjcf/overlay.xml`) and/or
+`src/robot_bringup/` (the base controller needs a *pose* hold for manipulation).
+R2 keeps both closed and R9 keeps `robot_moveit_config` closed.
+
+**Acceptance:** `test_grasp_sequence.py` → `1 failed, 9 passed`; the failure is
+`test_grasp_holds_through_lift_and_carry` on drift **0.0968 m / 8.6°** (limit
+0.015 m / 15°) and world displacement **0.0174 m** (need ≥ 0.10 m) — unweakened.
+No attach-on-close anywhere. Full evidence, the per-stage in-sim trace table and
+the candidate-by-candidate measurements are in `implementation.md` §§3–8.

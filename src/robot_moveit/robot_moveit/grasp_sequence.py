@@ -31,27 +31,38 @@ The sequence, and why each step is what it is
    guaranteed slip. The sequencer therefore sets, for the duration of the grasp,
    ``approach_axis`` (down), ``grasp_axis`` (the jaw separation direction),
    ``axis_min_dot`` and ``prefer_orientation`` (the measured orientation of the
-   verified grasp configuration). All four are ordinary ``cartesian_goal`` node
+   verified grasp configuration), plus a local FK refinement pass
+   (``ik_refine_iterations``). All five are ordinary ``cartesian_goal`` node
    parameters; with them unset the node behaves exactly as it did in PR2.
-   ``prefer_orientation`` is what keeps every stage in one wrist-roll family.
+   ``prefer_orientation`` is what keeps every stage in one wrist-roll family,
+   and the refinement is what makes the tip land *where it was asked to* -- the
+   bare grid quantises it by up to a tolerance-width, which is the whole width
+   of the pads.
 2. **Exclude the grasped object from the planning scene** (R3). While the gripper
    holds the remote, the *static* scene copy of it would make the lift/carry plan
    collide with the very object the arm is obliged to touch. The exclusion is
    planning-only bookkeeping -- the object is **not** attached and **not** welded
    (R4): the sim body stays a free joint and the world's ``held_by`` is never
    written by this path.
-3. **Open the jaws, then move to the pre-grasp and the grasp** through
-   ``cartesian_goal`` (a MoveIt plan executed as a ``FollowJointTrajectory`` --
-   R5). The jaws open before the approach because the sim starts them closed, and
-   closed pads would strike the object on the way in.
+3. **Open the jaws, then move to the pre-grasp and align the pads.** The jaws
+   open before the approach because the sim starts them closed, and closed pads
+   would strike the object on the way in. The grasp itself is *servoed*: the
+   pads' and the object's actual world points are read back from the sim after
+   each goal and the difference is fed into the next one until the two agree to
+   a few millimetres (:meth:`GraspSequencer.align_pads_to_object`). Two measured
+   errors make an open-loop grasp impossible here -- the FK grid quantises the
+   tip by up to ~2 cm, and the sim's free-jointed base drifts a centimetre or so
+   per arm move -- and closing the loop on the sim removes both without
+   constraining anything.
 4. **Close the jaws by direct topic publish** of a ``std_msgs/Float64MultiArray``
    ``[column_lift, left_gripper, right_gripper]`` to
    ``/arm_gripper_position_controller/commands`` (R8; no ``GripperCommand``
    action, no gripper planning group). ``column_lift`` is held at its current
-   value, so the pinch happens without moving the column. The close target is
-   driven *past* first contact: the remote is 0.05 m across and the pads first
-   touch at about -0.25 rad, so commanding further toward closed leaves a
-   standing position error and therefore a sustained normal force (R2(a)).
+   value, so the pinch happens without moving the column. The close *walks the
+   jaws in* and stops when they stall on the part, then holds a small preload
+   (:meth:`GraspSequencer.close_on_object`) -- a fixed near-closed command would
+   apply the actuator's whole effort, which is far more force than a friction
+   grip needs and enough to push this sim's unheld base away from the object.
 5. **Dwell**, so the pinch settles before the arm moves (R2(b)).
 6. **Lift, then carry**, again through ``cartesian_goal``, at a reduced
    velocity/acceleration scaling (R2(d)) so the inertial transient cannot break
@@ -133,6 +144,42 @@ GRASP_AXIS = (0.0, 1.0, 0.0)
 #: the sim (rather than from a TF that assumes a static base).
 GRIPPER_SIM_BODY = '%s_wrist_roll_link'
 
+#: The two jaw bodies in the sim, whose poses carry the fingertip pads.
+UPPER_JAW_BODY = '%s_gripper_upper_jaw_link'
+LOWER_JAW_BODY = '%s_gripper_lower_jaw_link'
+
+#: The fingertip pad's centre in its own jaw body frame, metres -- the box the
+#: URDF's ``gripper.xacro`` places at ``(grip_reach - pivot_x, 0, +-tip_z/2)``
+#: (0.1462-0.05, 0, -0.05+0.005) and the derived MJCF emits as a ``<geom>`` at
+#: exactly this offset. Its inner face lands on the gripper's grip plane when
+#: the jaws are closed, which is what makes the pads' midpoint the grip point.
+PAD_UPPER_LOCAL = (0.0962, 0.0, -0.045)
+PAD_LOWER_LOCAL = (0.0962, 0.0, 0.045)
+
+#: Local-refinement passes handed to ``cartesian_goal`` for every goal this
+#: sequence plans (see ``cartesian_goal.DEFAULT_IK_REFINE_ITERATIONS``). The
+#: bare FK grid quantises the tip by up to ~2 cm, which is wider than the pads
+#: are -- a pinch needs millimetres.
+REFINE_ITERATIONS = 12
+
+#: Pad-alignment servo (see :meth:`GraspSequencer.align_pads_to_object`).
+#: ``ALIGN_TOLERANCE_M`` is the accepted pad-to-object-centre error: the pads
+#: are 20 mm boxes on a 50 mm part, so ~5 mm leaves both faces in contact.
+#: ``ALIGN_SETTLE_S`` is how long the base is given to stop moving between a
+#: goal and the measurement that judges it -- the sim's mobile base is a free
+#: joint held only by velocity servos, so every arm move leaves a small
+#: residual drift that has to settle before it is measured.
+ALIGN_TOLERANCE_M = 0.005
+ALIGN_MAX_ITERATIONS = 6
+ALIGN_SETTLE_S = 1.5
+
+#: How far the alignment is allowed to walk from the goal it was handed. The
+#: corrected goals have to stay inside the constrained search's FK-reachable set,
+#: which is thin near the grasp (a 2 cm nudge can fall outside it), so the
+#: correction is clamped rather than followed anywhere: a servo that chases an
+#: unreachable point turns a 4 mm error into an aborted stage.
+ALIGN_MAX_CORRECTION_M = 0.04
+
 #: Minimum axis alignment the FK search must satisfy (cosine; 0.95 is ~18 deg).
 AXIS_MIN_DOT = 0.95
 
@@ -143,25 +190,66 @@ AXIS_MIN_DOT = 0.95
 #: the object being spun mid-carry.
 PREFER_ORIENTATION = (-0.542888, 0.561565, 0.362414, 0.508501)
 
-#: Goal-link target of the grasp itself, base frame. The shipped fixture places
-#: the remote so that its grip centre is where this configuration's pads close
-#: (measured from the jaw geometry at the ~-0.25 rad first-contact angle).
-GRASP_TARGET = (0.26636, -0.21343, 0.8118)
+#: Goal-link target of the grasp itself, base frame -- expressed at the
+#: **pads' midpoint**, not the link origin (the sequence sets `goal_offset` to
+#: :data:`PAD_MID_OFFSET`, so every point it asks for is measured where the
+#: fingers are). It is the `remote`'s centre: the part has to end up between the
+#: pads, so the pads go to the part.
+GRASP_TARGET = (0.25156, -0.24619, 0.65888)
+
+#: The jaw angle the alignment aims the pads at. The pads only *contact* the
+#: part at the walk-in's stop angle (~-0.27 for a 50 mm part), and the pad
+#: midpoint slides ~4.7 mm along the grip axis between -0.1 and -0.28, so aiming
+#: at a nominal "close angle" instead would leave a few millimetres of vertical
+#: bias exactly where the pinch has to be symmetric.
+CLOSE_AIM_ANGLE = -0.28
+
+#: The pads' midpoint in the goal-link frame at :data:`CLOSE_AIM_ANGLE` (i.e.
+#: where the fingers will be when they contact). Derived from the URDF's gripper
+#: geometry: the jaw pivots sit at ``(pivot_x, tuck, +-pivot_z)`` and each
+#: fingertip box ``(grip_reach - pivot_x, 0, +-tip_z/2)`` out along the jaw, so
+#: the midpoint is ``(pivot_x + 0.0962*cos(q) - 0.045*sin(q), tuck, 0)``.
+#: ``pad_midpoint``'s unit test pins exactly this against the URDF's closed-jaw
+#: reference (0.1462, 0.03337, 0).
+PAD_MID_OFFSET = (0.154897, 0.03337, 0.0)
 
 #: Offsets from ``GRASP_TARGET`` for the other stages. Every one is inside the
 #: constrained search's feasible set with the measured orientation preserved to
-#: within a few degrees, and ``CARRY_OFFSET`` moves the object 0.135 m from where
-#: it was picked -- comfortably past acceptance 2's 0.10 m.
+#: within a few degrees (probed offset by offset: -0.12 m in x is NOT reachable
+#: at this height, -0.10 m is), and ``CARRY_OFFSET`` moves the object
+#: ~0.117 m from where it was picked -- past acceptance 2's 0.10 m.
 PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
 LIFT_OFFSET = (0.0, 0.0, 0.06)
-CARRY_OFFSET = (-0.12, 0.0, 0.06)
+CARRY_OFFSET = (-0.10, 0.0, 0.06)
 
-#: Jaw angles. Fully open is the joint's lower limit; first contact with the
-#: 0.05 m remote is at about -0.25 rad (derived from the URDF jaw geometry), so
-#: the close target sits well inside that to build normal force without leaning
-#: on the joint limit for it.
+#: Jaw angles. Fully open is the joint's lower limit; the remote is 0.05 m
+#: across, so the pads first touch it at about -0.25 rad. The close is *not* a
+#: single command to a fixed angle -- see :meth:`GraspSequencer.close_on_object`,
+#: which walks the jaws in until they stall on the object and then holds a
+#: bounded preload. Commanding straight to a near-closed angle instead leaves a
+#: standing position error the size of the part (the actuator saturates at its
+#: 3 N*m limit, ~30 N at the pads), and on a mobile base that is only held by
+#: wheel-velocity servos that shove is enough to push the whole robot away from
+#: the object before a grip forms.
 OPEN_ANGLE = -1.5
-CLOSE_ANGLE = -0.10
+
+#: Incremental close (see :meth:`GraspSequencer.close_on_object`). The jaws
+#: walk in from fully open to :data:`CLOSE_PRECONTACT_RAD` in coarse steps, then
+#: approach contact in fine ones, and stop when the joint lags the command by
+#: :data:`CLOSE_TRACK_ERROR_RAD` -- that lag *is* the force the pads are
+#: applying (``kp=100`` N*m/rad, over a 0.0962 m lever), so a 0.006 rad lag is
+#: ~6 N, a few times what the 0.15 kg remote needs and far below the 30 N a
+#: fixed near-closed command applies. ``CLOSE_PRECONTACT_RAD`` is placed where
+#: the pads are still ~1 cm clear of a 50 mm part (the jaw faces open to
+#: ``2*(0.05 - 0.0962*sin(q) - 0.05*cos(q))``, which is 0.061 m at -0.30 rad),
+#: so the fine walk has room to *find* contact rather than slam into it -- and
+#: it costs ~30 coarse steps instead of ~200 fine ones.
+CLOSE_COARSE_STEP_RAD = 0.04
+CLOSE_FINE_STEP_RAD = 0.006
+CLOSE_PRECONTACT_RAD = -0.30
+CLOSE_STEP_SETTLE_S = 0.12
+CLOSE_TRACK_ERROR_RAD = 0.006
+CLOSE_PRELOAD_RAD = 0.006
 
 #: How long the pinch settles before the arm moves (R2(b)).
 DWELL_S = 2.0
@@ -191,6 +279,60 @@ BODY_STATE_TIMEOUT_S = 30.0
 
 class SequenceError(RuntimeError):
     """A stage of the grasp could not be completed."""
+
+
+def _quaternion_matrix(quaternion):
+    """Return the 3x3 rotation matrix of ``(qx, qy, qz, qw)``. Pure."""
+    import numpy as np
+
+    qx, qy, qz, qw = quaternion
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    return np.array([
+        [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw),
+         2 * (qx * qz + qy * qw)],
+        [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz),
+         2 * (qy * qz - qx * qw)],
+        [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw),
+         1 - 2 * (qx * qx + qy * qy)],
+    ])
+
+
+def _rotate_local_y(offset, angle):
+    """Return ``offset`` rotated about its frame's local ``+y`` by ``angle``.
+
+    The jaws hinge about their body's ``+y`` (URDF ``<axis xyz="0 1 0">``), so
+    this is how a fingertip offset moves as the jaw opens: a rotation about y is
+    ``(c*x + s*z, y, -s*x + c*z)``. Pure.
+    """
+    x, y, z = offset
+    cosine, sine = math.cos(angle), math.sin(angle)
+    return (cosine * x + sine * z, y, -sine * x + cosine * z)
+
+
+def pad_midpoint(upper_pose, lower_pose, jaw_delta=0.0):
+    """Return the world point midway between the two fingertip pads. Pure.
+
+    ``upper_pose``/``lower_pose`` are the two jaw bodies' world poses as
+    ``((x, y, z), (qx, qy, qz, qw))`` -- exactly what the sim's ``GetBodyState``
+    reports -- and ``jaw_delta`` is how far the *driven* jaw has moved from the
+    angle those poses were read at, so the pads can be evaluated where they
+    *will* be (at the close angle) while the jaws are still open.
+
+    This is the sequence's contact reference: the closed pads meet on the grip
+    plane through this point (``gripper.xacro`` places each pad half a pad away
+    from it), so driving this point onto the object's centre is what makes the
+    jaws straddle it.
+    """
+    import numpy as np
+
+    upper_offset = _rotate_local_y(PAD_UPPER_LOCAL, jaw_delta)
+    lower_offset = _rotate_local_y(PAD_LOWER_LOCAL, -jaw_delta)
+    upper = (np.asarray(upper_pose[0], dtype=float)
+             + _quaternion_matrix(upper_pose[1]) @ np.asarray(upper_offset))
+    lower = (np.asarray(lower_pose[0], dtype=float)
+             + _quaternion_matrix(lower_pose[1]) @ np.asarray(lower_offset))
+    return (upper + lower) / 2.0
 
 
 def _pose_matrix(pose):
@@ -246,6 +388,10 @@ class GraspResult:
         self.relative_after_carry = None
         self.object_pose_after_close = None
         self.object_pose_after_carry = None
+        #: The pad-alignment servo's trail: ``(goal, [(index, error_m), ...])``.
+        self.alignment = None
+        #: ``(commanded, contact_angle, detected)`` of the jaw close.
+        self.close = None
 
     @property
     def failures(self):
@@ -297,6 +443,9 @@ class GraspSequencer:
         self._last_joint_state = {}
         self.object_pose_after_close = None
         self.object_pose_after_carry = None
+        #: Where the jaws stalled on the object (``None`` = closed on air).
+        self.contact_angle = None
+        self.contact_detected = None
         self._joint_sub = node.create_subscription(
             JointState, '/joint_states', self._on_joint_state, 50)
         self._command_pub = node.create_publisher(
@@ -352,6 +501,8 @@ class GraspSequencer:
                 parameter.value.double_array_value = [float(v) for v in value]
             elif kind == ParameterType.PARAMETER_DOUBLE:
                 parameter.value.double_value = float(value)
+            elif kind == ParameterType.PARAMETER_INTEGER:
+                parameter.value.integer_value = int(value)
             elif kind == ParameterType.PARAMETER_STRING_ARRAY:
                 parameter.value.string_array_value = [str(v) for v in value]
             else:
@@ -404,6 +555,16 @@ class GraspSequencer:
             'axis_min_dot': (ParameterType.PARAMETER_DOUBLE, AXIS_MIN_DOT),
             'prefer_orientation': (ParameterType.PARAMETER_DOUBLE_ARRAY,
                                    PREFER_ORIENTATION),
+            # Every goal this sequence sends is a *pad* position, not a wrist
+            # position: the pads are what has to close on the part, and they
+            # hang ~0.15 m past the goal link, where a couple of degrees of
+            # tilt is centimetres of error.
+            'goal_offset': (ParameterType.PARAMETER_DOUBLE_ARRAY,
+                            PAD_MID_OFFSET),
+            # The grid alone lands the tip up to a tolerance away from the
+            # request (and flips cell-to-cell); the pinch needs millimetres.
+            'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER,
+                                     REFINE_ITERATIONS),
         })
 
     def clear_goal_constraints(self):
@@ -412,6 +573,8 @@ class GraspSequencer:
             'approach_axis': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'grasp_axis': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'prefer_orientation': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+            'goal_offset': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+            'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER, 0),
         })
 
     def exclude_from_planning_scene(self, object_id=None):
@@ -583,6 +746,39 @@ class GraspSequencer:
         """Return the ``remote``'s world pose from the *sim* (R7)."""
         return self._sim_body_pose(self._object_id)
 
+    def object_world_point(self):
+        """Return the ``remote``'s centre in the world, from the sim (R7).
+
+        The body's origin *is* the collision box's centre (the MJCF's box geom
+        is centred on it), so this is the point the pads have to straddle.
+        """
+        return self._sim_body_pose(self._object_id)[0]
+
+    def jaw_angle(self):
+        """Return the sim's ``<side>_gripper`` joint value from ``/joint_states``."""
+        self._wait_for_column_lift()
+        name = '%s_gripper' % self._side
+        value = self._last_joint_state.get(name)
+        if value is None:
+            raise SequenceError(
+                'no /joint_states sample carrying %s (seen: %s)'
+                % (name, sorted(self._last_joint_state)))
+        return float(value)
+
+    def pad_midpoint_world(self, jaw_angle=None):
+        """Return the fingertip pads' midpoint in the world, from the sim.
+
+        ``jaw_angle`` asks for the pads where they *would* be at that angle
+        (the close angle, typically) while the jaws currently sit at another
+        one -- the approach is planned with the jaws open, and the geometry the
+        grip depends on is where they will be when they close. ``None``
+        measures the pads where they are now.
+        """
+        upper = self._sim_body_pose(UPPER_JAW_BODY % self._side)
+        lower = self._sim_body_pose(LOWER_JAW_BODY % self._side)
+        delta = 0.0 if jaw_angle is None else float(jaw_angle) - self.jaw_angle()
+        return pad_midpoint(upper, lower, delta)
+
     def base_world_pose(self):
         """Return the robot base's world pose from the sim (see ``BASE_BODY``)."""
         return self._sim_body_pose(BASE_BODY)
@@ -642,6 +838,87 @@ class GraspSequencer:
                       % (tuple(round(float(v), 4) for v in world_point), exc))
             return self.move_to(tuple(world_point), **scaling)
 
+    def align_pads_to_object(self, base_goal, jaw_angle=None, *, object_id=None,
+                             tolerance_m=None, max_iterations=None,
+                             settle_s=None):
+        """Servo the pads onto the object's centre, measured from the sim (R5).
+
+        A friction pinch needs the two 20 mm pads centred on a 50 mm part to a
+        few millimetres, and no *open-loop* goal can deliver that here:
+
+        * the FK search the goal node runs is a grid, so the tip lands wherever
+          the nearest grid cell is (up to a couple of centimetres), and
+        * the sim's mobile base is a free joint held only by wheel-velocity
+          servos, so every arm move leaves a centimetre-ish of drift behind it
+          (measured), which no goal-time transform can predict.
+
+        Closing the loop on the sim is what fixes both: after each goal the
+        pads' and the object's *actual* world points are read back, the
+        difference is added to the next goal, and the loop stops once the two
+        agree. It is servoing, not an attach: every iteration still moves the
+        arm with a real plan, and nothing constrains the object.
+
+        Returns ``(goal, history)``: the goal the loop settled on (the caller
+        must aim its later stages from *this* point, not the one it passed in)
+        and ``[(index, error_norm), ...]`` for the audit trail.
+        """
+        target_id = object_id or self._object_id
+        tolerance = ALIGN_TOLERANCE_M if tolerance_m is None else tolerance_m
+        iterations = (ALIGN_MAX_ITERATIONS if max_iterations is None
+                      else max_iterations)
+        settle = ALIGN_SETTLE_S if settle_s is None else settle_s
+        aim_angle = CLOSE_AIM_ANGLE if jaw_angle is None else jaw_angle
+        goal = tuple(float(v) for v in base_goal)
+        history = []
+        best = None
+        for index in range(iterations):
+            try:
+                self.move_to_world(goal)
+            except SequenceError as exc:
+                # The base can drift far enough that the next correction leaves
+                # the arm's FK-reachable set. That is the base, not the pose:
+                # keep the best alignment measured so far and let the caller
+                # decide (the grip is still worth attempting).
+                self._log('alignment goal %s failed (%s); keeping the best '
+                          'alignment so far'
+                          % (tuple(round(v, 4) for v in goal), exc))
+                break
+            self._spin(settle)
+            pads = self.pad_midpoint_world(aim_angle)
+            target = self._sim_body_pose(target_id)[0]
+            error = (float(target[0] - pads[0]),
+                     float(target[1] - pads[1]),
+                     float(target[2] - pads[2]))
+            norm = math.sqrt(sum(component * component for component in error))
+            history.append((index, round(norm, 5)))
+            self._log('alignment %d: pads=%s object=%s error=%.4f m'
+                      % (index,
+                         tuple(round(float(v), 4) for v in pads),
+                         tuple(round(float(v), 4) for v in target), norm))
+            if best is None or norm < best[0]:
+                best = (norm, goal)
+            if norm <= tolerance:
+                return goal, history
+            goal = tuple(goal[i] + error[i] for i in range(3))
+            # Keep the walk near the point the caller verified as reachable
+            # (see ALIGN_MAX_CORRECTION_M).
+            goal = tuple(
+                base_goal[i] + max(-ALIGN_MAX_CORRECTION_M,
+                                   min(ALIGN_MAX_CORRECTION_M,
+                                       goal[i] - base_goal[i]))
+                for i in range(3))
+
+        if best is not None and best[1] != goal:
+            # Leave the arm at the best alignment measured, so the caller's
+            # close happens where the audit trail says it did.
+            try:
+                self.move_to_world(best[1])
+                goal = best[1]
+            except SequenceError as exc:
+                self._log('could not return to the best alignment %s (%s)'
+                          % (tuple(round(v, 4) for v in best[1]), exc))
+        return goal, history
+
     def relative_to_gripper(self):
         """Return ``(translation_m, rotation_deg)`` of the object in the eef.
 
@@ -680,12 +957,17 @@ class GraspSequencer:
             # route around (or refuse). From the pre-grasp there is nothing to
             # hit.
             self._stage(result, 'open_jaws', lambda: self.set_jaw(OPEN_ANGLE))
-            self._stage(result, 'grasp', lambda: self.move_to_world(
-                tuple(base)))
+            # The grasp goal is *servoed*, not commanded once: the pads are
+            # driven onto the object's measured centre (see
+            # :meth:`align_pads_to_object`). The goal the loop settles on is
+            # what every later stage is measured from.
+            base, result.alignment = self._stage(
+                result, 'align', lambda: self.align_pads_to_object(base))
             self._stage(result, 'dwell', lambda: self._spin(DWELL_S))
             result.relative_after_close = self._stage(
                 result, 'measure_after_close', self._measure_close)
             result.object_pose_after_close = self.object_pose_after_close
+            result.close = (self.contact_angle, self.contact_detected)
             self._stage(result, 'lift', lambda: self.move_to_world(
                 _offset(base, LIFT_OFFSET),
                 velocity_scaling=LIFT_VELOCITY_SCALING,
@@ -710,25 +992,72 @@ class GraspSequencer:
                 result.stages.append(('cleanup', False, str(exc)))
         return result
 
+    def close_on_object(self, start_angle=None):
+        """Close the jaws until they stall on the object, then hold a preload.
+
+        A pinch is a *force*, not an angle: the pads have to press hard enough
+        that friction holds the part, and no harder. Commanding the jaw servos
+        straight to near-closed applies the actuator's full effort (its 3 N*m
+        limit is ~30 N at the pad) -- ten times what a 0.15 kg part needs, and
+        on this sim's unheld base the reaction shoves the robot away from the
+        object before the grip forms (measured: 5-7 cm of base travel during a
+        single fixed-angle close).
+
+        So the close is walked in: step the command toward closed, watch the
+        joint track it, and stop when it *stops* tracking -- that is contact.
+        Then command a small further step, whose standing error sets the
+        preload (~6 N). Both jaws are driven (the lower is a ``-1`` mimic), so
+        the preload is symmetric.
+
+        Returns ``(commanded, contact_angle, detected)``: the angle last
+        commanded, the angle the jaw stalled at (``None`` when it never did,
+        i.e. the pads closed on air).
+        """
+        angle = (self.jaw_angle() if start_angle is None
+                 else float(start_angle))
+        contact = None
+        for step, limit in ((CLOSE_COARSE_STEP_RAD, CLOSE_PRECONTACT_RAD),
+                            (CLOSE_FINE_STEP_RAD, 0.0)):
+            if contact is not None or angle >= limit:
+                continue
+            while angle < limit:
+                angle = min(limit, angle + step)
+                self.set_jaw(angle)
+                self._spin(CLOSE_STEP_SETTLE_S)
+                actual = self.jaw_angle()
+                if angle - actual >= CLOSE_TRACK_ERROR_RAD:
+                    contact = actual
+                    break
+        target = angle if contact is None else contact + CLOSE_PRELOAD_RAD
+        self.set_jaw(target)
+        self._spin(DWELL_S)
+        self._log('jaw close: commanded %s, contact %s, held %.4f -> %.4f'
+                  % (round(angle, 4),
+                     None if contact is None else round(contact, 4),
+                     target, self.jaw_angle()))
+        return target, contact, contact is not None
+
     def _measure_close(self):
         """Close the jaws, let the pinch settle, then measure (steps 4-5).
 
         Split out of :meth:`grasp_and_carry` so the ordering constraint that
         matters is visible: the measurement happens *after* the dwell, so it
-        records a settled grip rather than the close transient. The close itself
-        holds the column (R8).
+        records a settled grip rather than the close transient. The close
+        itself holds the column (R8), and the measurement is taken from the
+        **sim** (:meth:`relative_to_gripper`), because the
+        ``world -> base_link`` TF is a static identity that does not follow the
+        sim's free-jointed base.
         """
-        self.set_jaw(CLOSE_ANGLE)
-        self._spin(DWELL_S)
+        _, contact, detected = self.close_on_object()
+        self.contact_angle = contact
+        self.contact_detected = detected
         self.object_pose_after_close = self.object_world_pose()
-        return _relative_pose(self._lookup(self._goal_link),
-                              self.object_pose_after_close)
+        return self.relative_to_gripper()
 
     def _measure_carry(self):
         """Measure the object's relative pose (and world pose) after the carry."""
         self.object_pose_after_carry = self.object_world_pose()
-        return _relative_pose(self._lookup(self._goal_link),
-                              self.object_pose_after_carry)
+        return self.relative_to_gripper()
 
     def _stage(self, result, name, action):
         """Run one stage, recording ``(name, ok, detail)`` and its value."""
@@ -755,6 +1084,11 @@ def _offset(base, offset):
 
 def _describe(value):
     """Render a stage's return value compactly for the result record."""
+    if isinstance(value, tuple) and len(value) == 2 and isinstance(
+            value[0], tuple):
+        goal, history = value
+        return 'goal=%s align=%s' % (
+            repr(tuple(round(float(v), 5) for v in goal)), history)
     if isinstance(value, tuple) and len(value) == 3:
         return 'jaw=[%.4f, %.3f, %.3f]' % value
     if isinstance(value, tuple) and len(value) == 2 and not isinstance(

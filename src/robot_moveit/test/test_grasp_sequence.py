@@ -50,6 +50,7 @@ the scene is exactly what the grasp path edits (R3's exclusion), and the world
 document would only echo the fixture back.
 """
 import json
+import math
 import os
 import time
 
@@ -261,6 +262,14 @@ def test_grasp_holds_through_lift_and_carry(observation):
     assert result.success, (
         'the grasp sequence did not complete:\n%s' % _stage_report(result))
 
+    # The jaws must have *stalled on the object*: a close that never stalls
+    # means the pads shut on air, and every later "the object tracked the
+    # gripper" claim would be meaningless. This is read from the sim (the jaw
+    # joint lagged the walk-in command), not asserted from intent.
+    assert result.close is not None and result.close[1] is not None, (
+        'the jaws never stalled on %r -- they closed on air (contact=%r):\n%s'
+        % (gs.OBJECT_ID, result.close, _stage_report(result)))
+
     after_close = result.relative_after_close
     after_carry = result.relative_after_carry
     assert after_close is not None and after_carry is not None, (
@@ -367,3 +376,94 @@ def test_planning_scene_is_restored_after_the_grasp(observation):
         'the planning scene never got %r back after the grasp; the exclusion was '
         'left in place (scene: %r)'
         % (gs.OBJECT_ID, sorted(observation['scene_ids_after'])))
+
+
+# -- the pure geometry the servo is built on ------------------------------
+#
+# These are the contact maths the alignment loop trusts: the pads' midpoint is
+# what gets driven onto the object, so an error here is an error in the grip
+# itself -- and it is checkable without a robot.
+
+def test_rotate_local_y_leaves_a_zero_rotation_alone():
+    """A jaw at its measured angle has its pad exactly where it was measured."""
+    assert gs._rotate_local_y(gs.PAD_UPPER_LOCAL, 0.0) == gs.PAD_UPPER_LOCAL
+
+
+def test_rotate_local_y_is_a_rotation_about_the_jaw_hinge_axis():
+    """+90 deg about the jaw's +y maps a pad offset (0, 0, -d) to (-d, 0, 0).
+
+    The jaws hinge about their body's ``+y`` (``gripper.xacro``'s
+    ``<axis xyz="0 1 0">``), so this pins the rotation's axis *and* its sense.
+    """
+    x, y, z = gs._rotate_local_y((0.0, 0.0, -0.045), math.pi / 2.0)
+    assert x == pytest.approx(-0.045)
+    assert y == pytest.approx(0.0)
+    assert z == pytest.approx(0.0, abs=1e-12)
+
+
+def test_pad_midpoint_at_the_closed_jaw_is_the_documented_grasp_reference():
+    """Closed jaws put the pads' midpoint on ``gripper.xacro``'s grip reference.
+
+    The URDF states the grasp point at ``(grip_reach, tuck, 0)`` =
+    ``(0.1462, 0.03337, 0)`` in the gripper base frame for the *closed* jaws;
+    the jaw bodies sit at the pivots ``(pivot_x, tuck, +-pivot_z)``. If the pad
+    offsets and the pivots do not compose to that number, the sequence is aiming
+    at a point the gripper does not actually pinch at.
+    """
+    upper = ((0.05, 0.03337, 0.05), (0.0, 0.0, 0.0, 1.0))
+    lower = ((0.05, 0.03337, -0.05), (0.0, 0.0, 0.0, 1.0))
+    midpoint = gs.pad_midpoint(upper, lower)
+    assert tuple(midpoint) == pytest.approx((0.1462, 0.03337, 0.0), abs=1e-9)
+
+
+def test_pad_midpoint_stays_on_the_grip_plane_as_the_jaws_open():
+    """Opening the jaws slides the midpoint back along the grip axis only.
+
+    The two jaws are mirror images (``multiplier="-1"``), so their contributions
+    to the *perpendicular* axes cancel exactly: the midpoint's y is always the
+    tuck and its z is always 0 (the grip plane). Along +x the pivot-to-pad
+    offset ``(0.0962, 0, -0.045)`` rotates about the hinge, giving
+    ``pivot_x + 0.0962*cos(q) - 0.045*sin(q)`` -- which must reproduce the URDF's
+    own grasp reference (0.1462) at q=0 and the ~0.1543 the closed pads were
+    measured at for a 50 mm part. A midpoint that drifted off the grip plane
+    would make "close the pads on the object's centre" wrong by the drift.
+    """
+    for jaw_angle in (-1.5, -0.75, -0.25, 0.0):
+        upper = ((0.05, 0.03337, 0.05),
+                 (0.0, math.sin(jaw_angle / 2.0), 0.0,
+                  math.cos(jaw_angle / 2.0)))
+        lower = ((0.05, 0.03337, -0.05),
+                 (0.0, math.sin(-jaw_angle / 2.0), 0.0,
+                  math.cos(-jaw_angle / 2.0)))
+        midpoint = gs.pad_midpoint(upper, lower)
+        assert midpoint[1] == pytest.approx(0.03337, abs=1e-9)
+        assert midpoint[2] == pytest.approx(0.0, abs=1e-9)
+        expected_x = (0.05 + 0.0962 * math.cos(jaw_angle)
+                      - 0.045 * math.sin(jaw_angle))
+        assert midpoint[0] == pytest.approx(expected_x, abs=1e-9)
+
+
+def test_pad_midpoint_jaw_delta_matches_the_poses_it_predicts():
+    """``jaw_delta`` predicts the pads at another angle from the measured poses.
+
+    The approach is planned with the jaws *open*, but the grip depends on where
+    the pads will be when they *close*: feeding the rotation the mimic will
+    apply (``+q`` upper, ``-q`` lower) has to reproduce the pads the sim would
+    report after that motion, or the alignment would aim at the wrong place.
+    """
+    for jaw_angle, delta in ((-1.5, 1.4), (-1.5, 1.5), (-1.0, 0.75)):
+        rotation = (0.0, math.sin(jaw_angle / 2.0), 0.0,
+                    math.cos(jaw_angle / 2.0))
+        moved_upper = ((0.05, 0.03337, 0.05),
+                       (0.0, math.sin((jaw_angle + delta) / 2.0), 0.0,
+                        math.cos((jaw_angle + delta) / 2.0)))
+        moved_lower = ((0.05, 0.03337, -0.05),
+                       (0.0, math.sin(-(jaw_angle + delta) / 2.0), 0.0,
+                        math.cos(-(jaw_angle + delta) / 2.0)))
+        predicted = gs.pad_midpoint(
+            ((0.05, 0.03337, 0.05), rotation),
+            ((0.05, 0.03337, -0.05),
+             (0.0, -rotation[1], 0.0, rotation[3])),
+            delta)
+        actual = gs.pad_midpoint(moved_upper, moved_lower)
+        assert tuple(predicted) == pytest.approx(tuple(actual), abs=1e-9)
