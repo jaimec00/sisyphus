@@ -278,6 +278,19 @@ DLS_DAMPING_MIN = 1e-7
 DLS_DAMPING_MAX = 1e3
 DLS_POSITION_TOL_M = 1e-4
 
+#: Axis quality (worst requested axis cosine) a *seed* may have before it is
+#: refused. 0.85 is ~32 deg. A seed is the robot's real configuration -- read
+#: from ``/joint_states`` -- and the sim's position servos settle a few degrees
+#: away from the commanded pose under gravity, so the strict gate the grid must
+#: satisfy can be just outside at the seed. Refusing it then hands the
+#: correction to the quantised FK grid, which is precisely what made the pad
+#: alignment fail to converge (measured, issue #155 resume-6: seed at 0.93 vs
+#: the 0.95 gate -> grid fallback -> a correction that moved the pads the wrong
+#: way). The descent is still held to *no worse than the seed's own* axis
+#: quality, so a real configuration can never be made worse; the strict gate
+#: continues to apply to every grid-resolved goal.
+SEED_AXIS_MIN_DOT = 0.85
+
 #: Lever arm (m) converting an orientation error into metres of misplacement of
 #: the grasped object (it hangs ~0.15 m past the goal link), used as the mild
 #: tie-break between two candidates that are equally close to the request.
@@ -494,29 +507,46 @@ def _as_seed(value):
     return tuple(numbers)
 
 
-def _axes_match(rotation, approach_axis, grasp_axis, min_dot):
-    """Return True iff ``rotation`` puts the gripper's axes where asked.
+def _axis_dots(rotation, approach_axis, grasp_axis):
+    """Return the candidate's alignment with each requested axis (cosines).
 
     ``rotation`` is the goal link's 3x3 rotation (column 0 = the link's local
     ``+x`` in the base frame, column 2 = its local ``+z``). The approach axis is
     the link's local ``+x`` (the direction the jaws point) and the
     jaw-separation axis its local ``+z``; the gripper is symmetric about the
-    grasp plane, so ``grasp_axis`` is compared by absolute value while
-    ``approach_axis`` is signed (a gripper pointing *up* is not a top-down
-    approach). With both constraints absent this is always True -- the caller's
-    unconstrained path. Pure, so it is unit-testable without a robot model.
+    grasp plane, so the grasp axis is compared by absolute value while the
+    approach axis is signed (a gripper pointing *up* is not a top-down
+    approach). Only the constrained axes are reported. Pure.
+    """
+    dots = []
+    if approach_axis is not None:
+        dots.append(sum(rotation[i][0] * approach_axis[i] for i in range(3)))
+    if grasp_axis is not None:
+        dots.append(abs(sum(rotation[i][2] * grasp_axis[i] for i in range(3))))
+    return dots
+
+
+def _axis_quality(rotation, approach_axis, grasp_axis):
+    """Return the candidate's worst requested-axis cosine (``inf`` = none).
+
+    One number for "how aligned is this configuration", which is what both the
+    hard gate (:func:`_axes_match`) and the seeded solve's relaxed floor need.
+    Pure.
+    """
+    dots = _axis_dots(rotation, approach_axis, grasp_axis)
+    return float('inf') if not dots else min(dots)
+
+
+def _axes_match(rotation, approach_axis, grasp_axis, min_dot):
+    """Return True iff ``rotation`` puts the gripper's axes where asked.
+
+    See :func:`_axis_dots` for the convention. With both constraints absent
+    this is always True -- the caller's unconstrained path. Pure, so it is
+    unit-testable without a robot model.
     """
     if approach_axis is None and grasp_axis is None:
         return True
-    if approach_axis is not None:
-        dot = sum(rotation[i][0] * approach_axis[i] for i in range(3))
-        if dot < min_dot:
-            return False
-    if grasp_axis is not None:
-        dot = sum(rotation[i][2] * grasp_axis[i] for i in range(3))
-        if abs(dot) < min_dot:
-            return False
-    return True
+    return _axis_quality(rotation, approach_axis, grasp_axis) >= min_dot
 
 
 #: A goal is *identified* either by a world object id or by an explicit pose.
@@ -1057,7 +1087,7 @@ class CartesianGoalNode(Node):
             return (_distance(point, target_xyz), rotation,
                     _axes_match(rotation, approach_axis, grasp_axis, min_dot))
 
-        def _solve(seed):
+        def _solve(seed, axis_floor=None):
             """Damped-least-squares descent on the offset point from ``seed``.
 
             The same algorithm `robot_backends`' IK uses on this arm (a
@@ -1074,14 +1104,16 @@ class CartesianGoalNode(Node):
             Jacobian step converges to the exact point instead of quantising
             it, and the achieved point then moves *with* the request.
 
-            The axis constraints are honoured as a hard accept test on every
-            step and the seed is itself a candidate, so the descent can never
-            return a worse or wrong-axis configuration than where it started:
-            a stalled descent returns the seed unchanged. Returns
+            ``axis_floor`` is the minimum axis quality (see
+            :func:`_axis_quality`) a step must keep; ``None`` means the strict
+            :data:`min_dot` gate. It is itself a candidate, so the descent can
+            never return a worse or wrong-axis configuration than where it
+            started: a stalled descent returns the seed unchanged. Returns
             ``(positions, distance)``.
             """
             import numpy as np
 
+            floor = min_dot if axis_floor is None else float(axis_floor)
             count = len(names)
             q = [min(max(float(value), low), high)
                  for value, (low, high) in zip(seed, bounds)]
@@ -1117,8 +1149,8 @@ class CartesianGoalNode(Node):
                 candidate_error = (np.asarray(target_xyz, dtype=float)
                                    - np.asarray(moved, dtype=float))
                 if (float(np.linalg.norm(candidate_error)) < step_length
-                        and _axes_match(rotation, approach_axis, grasp_axis,
-                                        min_dot)):
+                        and _axis_quality(rotation, approach_axis,
+                                          grasp_axis) >= floor):
                     q, point, error = candidate, moved, candidate_error
                     damping = max(damping / 2.0, DLS_DAMPING_MIN)
                     if float(np.linalg.norm(error)) < best[1]:
@@ -1213,29 +1245,44 @@ class CartesianGoalNode(Node):
             trial = [min(max(float(value), low), high)
                      for value, (low, high) in zip(seed, bounds)]
             distance, rotation, axes_ok = _pose_for(trial)
-            if axes_ok:
+            # A seed is the robot's REAL configuration (the sim's own
+            # `/joint_states`), not a grid candidate: the strict axis gate below
+            # is what keeps the *search* from returning a wrong-axis approach,
+            # but refusing the real configuration and falling back to the
+            # quantised grid is how the measured alignment loop failed to
+            # converge (see SEED_AXIS_MIN_DOT). Accept the seed down to that
+            # floor and hold the descent to no worse than the seed's own axis
+            # quality -- so the robot's real configuration can never be made
+            # worse, and cannot be silently replaced by a grid cell centimetres
+            # away.
+            quality = _axis_quality(rotation, approach_axis, grasp_axis)
+            if axes_ok or quality >= SEED_AXIS_MIN_DOT:
+                if not axes_ok:
+                    self.get_logger().warn(
+                        '%s: seeded joint vector %s is at axis quality %.3f '
+                        '(gate %.2f); descending from that real configuration '
+                        'and holding its own axis quality as the floor'
+                        % (side, [round(float(v), 4) for v in trial],
+                           quality, min_dot))
                 # Continuous local solve, not a coordinate descent: the seed is
                 # the joint vector the robot is *actually* at, and the DLS
                 # converges to the exact offset point from there (see `_solve`).
-                # This is what makes a corrected goal land where it was asked
-                # to instead of quantising onto the grid's neighbouring cell --
-                # measured: without it, a base-frame goal 5 mm away came back
-                # "no arm configuration within 0.02 m" while the point was
-                # reachable, because the constrained grid's nearest sample was
-                # ~2-5 cm off.
-                refined, best_distance = _solve(trial)
+                refined, best_distance = _solve(trial, axis_floor=quality)
                 self.get_logger().info(
-                    '%s seeded joint goal -> residual %.4f m %s'
-                    % (side, best_distance,
+                    '%s seeded joint goal -> residual %.4f m (axis %.3f) %s'
+                    % (side, best_distance, _axis_quality(
+                        _pose_for(refined)[1], approach_axis, grasp_axis),
                        {name: round(float(value), 4)
                         for name, value in zip(names, refined)}))
                 state.set_joint_group_positions(group_name, refined)
                 state.update()
                 return state
             self.get_logger().warn(
-                '%s: seeded joint vector %s violates the approach/grasp axes; '
-                'falling back to the global FK grid'
-                % (side, [round(float(v), 4) for v in trial]))
+                '%s: seeded joint vector %s violates the approach/grasp axes '
+                '(quality %.3f, seed floor %.2f); falling back to the global '
+                'FK grid'
+                % (side, [round(float(v), 4) for v in trial], quality,
+                   SEED_AXIS_MIN_DOT))
 
         best = None
         best_distance = None
