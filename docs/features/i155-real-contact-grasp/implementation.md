@@ -848,3 +848,113 @@ module is red (1 failed, 17 passed). The full `pixi run test` gate was **not**
 run (it is the green-path gate; the acceptance test is red). `scripts/test_baseline.json`
 unchanged; on a green gate it would rise `robot_description` 96 -> 97 from the
 pad-contact test.
+
+## 15. Resume-9 (2026-10-19) — RULING M19: M18 reverted, pad raised along the lift axis; bounded attempt exhausted, the part still does not lift
+
+### 15.1 The M18 revert (RULING M19 item 1)
+
+The per-pad `solref = (0.002, 1.0)` is removed; the four pad boxes again
+inherit the overlay default `(0.01, 1.0)` (`mjcf/overlay.xml:55`). The M17
+friction is untouched: the derived pad geom reads
+
+```
+<geom size="0.015 0.01 0.005" pos="0.0962 0 ±0.045" type="box"
+      condim="6" friction="1.1 0.05 0.002"/>
+```
+
+`_set_gripper_pad_contact` is back to `_set_gripper_pad_friction`
+(`mjcf_model.py:333`, called at `:603`); it stamps friction + condim and
+nothing else, so the pad keeps whatever `solref` its default gives. The
+module docstring records why M18 was reverted (7.09 mm penetration on a
+10 mm pad = 70 % compression, and rotation worse at 18.5 deg).
+
+### 15.2 The pad geometry (RULING M19 item 2)
+
+**One edit: `src/robot_description/urdf/gripper.xacro:128`** —
+`fingertip_x 0.02 -> 0.03` (the fingertip box is 30 x 20 x 10 mm). Nothing
+else: `fingertip_y` (20 mm width), `fingertip_z` (10 mm thickness), the jaw
+shell meshes, the arm, the mount, the joint limits and the grip aperture are
+unchanged. Derived MJCF pad boxes: `size="0.015 0.01 0.005"`, x span
+0.0812-0.1112 m.
+
+**Which axis, determined from the derived MJCF, not assumed.** At the verified
+grasp configuration (the M17/M18 replay pose: base + arm + jaws), the pad
+box's world axes are:
+
+| pad local axis | half-extent | world direction | |up| |
+|---|---|---|---|
+| x (along the finger) | 0.01 -> **0.015** | (0.43, 0.11, -0.90) | **0.896** |
+| y (width/tuck) | 0.01 | (-0.88, 0.27, -0.39) | 0.387 |
+| z (thickness/pinch) | 0.005 | (0.20, 0.96, 0.22) | 0.217 |
+
+So the lift/vertical axis is the pad's **local x** — the finger's long axis —
+and the 20 mm pad face that the part's 20 mm-tall faces bear on is the x-y
+plane. The M19 ruling's "10 mm tall" is the pad's *thickness* (local z, the
+pinch axis), not its lift-axis extent; the lift-axis extent was already
+20 mm. Growing z was not an option: z is the closed-gap axis, so 5 mm more
+thickness would shift each pad's inner face 5 mm inward and silently change
+the **grip aperture**. The one dimension that adds engagement along the lift
+axis without touching the aperture is x. This grows the contact face from
+20 x 20 mm to 30 x 20 mm — the "keep the 20x20 mm footprint unless justified"
+clause is used, and the justification is the same one that makes the change
+physical at all: the pad lies along the *finger*, and a real SO-101 finger's
+pad band is most of its inner face (the jaw is ~0.1 m long; the pad sits
+0.046 m from the pivot). **ESTIMATED**, like every other sim constant; D26
+makes the fingertip a swappable link (fin-ray upgrade path), so pad geometry
+is a designed degree of freedom.
+
+**No new collision.** `mj_geomDistance` on the derived scene against every
+other right-gripper geom, at jaw angles -1.5 / -0.35 / -0.28 / -0.2454 / 0:
+no negative distance anywhere. The closest pad-to-anything at the closed
+angle is 42 mm (pad-to-opposite-pad) and 42 mm (pad-to-wrist box); at fully
+closed (q=0) the two pads touch at exactly 0.0 (their faces are designed to
+meet) and the nearest other geom is the wrist box at 27.5 mm (was 29.8 mm at
+20 mm pads). The approach is unaffected (the pads are narrower, not wider,
+in the pinch direction).
+
+### 15.3 Measured outcome — the part still does not lift
+
+`test_grasp_sequence.py` (full module, this worktree, built): **1 failed, 17
+passed in 200.26 s**. The sequence completed; the pad-bearing check passed
+(the close still stalls on the part); the failure is
+`test_grasp_holds_through_lift_and_carry`, unweakened:
+
+```
+object in the gripper frame: after close 0.1681 m / 106.8 deg;
+after carry 0.2372 m / 124.3 deg; drift 0.0691 m / 17.5 deg;
+world displacement 0.0009 m; sequence 161.4 s
+```
+
+| | M17 | M18 | **M19** |
+|---|---|---|---|
+| drift translation | 0.0747 m | 0.0709 m | **0.0691 m** |
+| drift rotation | 4.5 deg | 18.5 deg | **17.5 deg** |
+| world displacement | 0.0050 m | 0.0031 m | **0.0009 m** |
+
+Limits: drift <= 0.015 m / 15 deg, displacement >= 0.10 m. The part is still
+left on its support (0.9 mm of displacement), so **the pad height did not
+change the outcome**. This is consistent with the M17 trace's mechanism: the
+pad/part contact runs at the friction cap (`ft/fn = 1.10`, i.e. sliding), and
+Coulomb friction does not depend on contact area, so a longer pad delays the
+geometric loss of contact but does not stop the part sliding down between the
+pads. Extra pad height can only help a contact that is *held* and running out
+of face; this one is sliding.
+
+### 15.4 Stop condition (RULING M19 item 5)
+
+**Bounded attempt used; the part does not lift.** Per M19: no iteration, no
+further scope widening, no assertion or tolerance changed, no
+attach-on-close. The branch is not green; the full `pixi run test` gate was
+**not** run (it is the green-path gate). `scripts/test_baseline.json` is
+unchanged; on a green gate `robot_description` would rise 96 -> 97 from the
+pad-contact test. Next step is the manager's: re-scope PR-B with the
+grasp/contact model as a documented follow-up (the friction constraint is
+sliding, which is not a geometry problem).
+
+### 15.5 State
+
+`pixi run build` green (19 packages). Pad unit test green
+(`test_mjcf_model.py`, 13 passed) asserting: pad friction/condim, the
+30x20x10 mm pad size, the pad's default `solref (0.01, 1.0)`, and the jaw
+shell's overlay defaults. Acceptance module red as above. Docs-only changes
+alongside it. No PR opened.

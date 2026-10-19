@@ -267,14 +267,22 @@ def test_jaw_joints_carry_the_stabilising_joint_damping():
 def test_gripper_pad_boxes_carry_explicit_rubber_contact():
     """The four fingertip pad boxes carry an explicit pad contact material.
 
-    Issue #155, RULINGS M17 (friction, condim) and M18 (solref). The pads are
-    the only geoms that can touch a grasped part (the jaw shell meshes sit
-    behind them: ``|z| >= 0.01 m`` off the grip plane, ``x <= 0.0114 m``),
-    and the grasp must hold by friction. The URDF has no such fields, so
-    ``mjcf_model._set_gripper_pad_contact`` stamps the pad box geoms -- and
+    Issue #155, RULINGS M17 (friction, condim) and M19 (pad height; the M18
+    per-pad ``solref`` is reverted). The pads are the only geoms that can
+    touch a grasped part (the jaw shell meshes sit behind them: ``|z| >=
+    0.01 m`` off the grip plane, ``x <= 0.0114 m``), and the grasp must hold
+    by friction. The URDF has no such fields, so
+    ``mjcf_model._set_gripper_pad_friction`` stamps the pad box geoms -- and
     only those: the jaw shell mesh beside each box must keep the overlay
     default, which is the proof the ``<default>`` (inherited by wheels, floor
     and objects) was not edited.
+
+    The pad geometry assertion is M19's: the pad boxes are 30 x 20 x 10 mm
+    (``gripper.xacro`` ``fingertip_x``), so the extent along the finger --
+    the near-vertical lift axis at the grasp -- exceeds the 20 mm contact
+    face of the part. The 20 mm width and the 10 mm closed-gap thickness
+    (which sets the grip aperture) are unchanged, and with the M18 revert the
+    pads carry the overlay's ``solref = (0.01, 1.0)`` like the jaw shell.
     """
     model = load_mjcf_model()
     for side in ('left', 'right'):
@@ -295,11 +303,14 @@ def test_gripper_pad_boxes_carry_explicit_rubber_contact():
                 model.geom_friction[pad], (1.1, 0.05, 0.002), atol=1e-12)
             # The rotational components only exist for a condim >= 4 contact.
             assert model.geom_condim[pad] == 6
-            # M18: the pad is a compliant rubber/TPU contact, 2 ms time
-            # constant; stiffer than (but the same class as) the overlay's
-            # 10 ms soft default.
+            # M19: 30 mm along the finger (the lift axis), 20 mm wide,
+            # 10 mm thick (the closed-gap / aperture axis, unchanged).
             np.testing.assert_allclose(
-                model.geom_solref[pad], (0.002, 1.0), atol=1e-12)
+                model.geom_size[pad], (0.015, 0.01, 0.005), atol=1e-12)
+            # M19 revert: the pad keeps the overlay's contact softness (10 ms
+            # time constant); the M18 2 ms override is gone.
+            np.testing.assert_allclose(
+                model.geom_solref[pad], (0.01, 1.0), atol=1e-12)
             # The jaw shell keeps the overlay default (0.4 / 0.02 / 10 ms).
             np.testing.assert_allclose(
                 model.geom_friction[shells[0]], (1.0, 0.4, 0.02), atol=1e-12)

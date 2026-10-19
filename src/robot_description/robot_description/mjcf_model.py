@@ -308,51 +308,38 @@ def _splice_overlay(base_mjcf: str, root_blocks: str, head_camera_block: str,
 _GRIPPER_PAD_FRICTION = (1.1, 0.05, 0.002)
 _GRIPPER_PAD_CONDIM = 6
 
-#: -- Gripper pad contact stiffness (issue #155, RULING M18) ----------------
-#: The pads are rubber/TPU moulded over the jaw's rigid plastic backing, so
-#: their contact with a hard-plastic part is a *compliant pad* contact, not a
-#: rigid-rigid one. The overlay default (``solref="0.01 1.0"``, inherited by
-#: every geom) gives a 10 ms constraint time constant -- the response of a
-#: soft foam/rubber block, and soft enough that the tangential (friction)
-#: constraint lets the part slide out of the pinch before it can transmit
-#: the part's weight (measured: the pads rise past the part's 20 mm faces
-#: with the contact still present and the part at rest).
-#:
-#: ESTIMATED value for the pad material: ``solref = (0.002, 1.0)`` -- a 2 ms
-#: time constant (~500 Hz contact resonance) with critical damping. For a
-#: pad of E ~ 3-10 MPa over a rigid backing and a ~0.1-0.2 kg effective
-#: mass, k = m / tc^2 ~ 2.5-5e4 N/m, i.e. a millimetre-class deflection at
-#: the tens-of-newtons pinch load -- the right order for rubber/TPU on rigid
-#: plastic. It is deliberately NOT an infinite-stiffness contact: if the
-#: grasp needed tc far below 1 ms to pass, the model (contact geometry /
-#: approach), not the material, would be wrong.
-#:
-#: Applied per-geom to the same four pad boxes as the friction/condim above,
-#: so the global ``<default>``, the object's geoms and every other contact in
-#: the sim keep the overlay value (asserted by the unit test).
-_GRIPPER_PAD_SOLREF = (0.002, 1.0)
+#: **Contact stiffness is NOT overridden** (issue #155, RULING M19 -- the M18
+#: per-pad ``solref = (0.002, 1.0)`` attempt is reverted). A 2 ms time
+#: constant made the pad/part pair stiffer than plausible rubber: it measured
+#: 7.09 mm of penetration on a 10 mm-thick pad (70 % compression under 69 N)
+#: and made the drift *worse* (18.5 deg vs 4.5 deg) while the part still did
+#: not lift. The pad boxes therefore keep the overlay default
+#: (``solref="0.01 1.0"``, ``mjcf/overlay.xml``), inherited exactly like every
+#: other geom; the unit test asserts that, and asserts the jaw shell beside
+#: each pad keeps the same default.
 
 #: The jaw bodies whose box geoms are the fingertip pads. The jaw *shell*
 #: (``Fixed_Jaw.stl`` / ``Moving_Jaw.stl``) stays on the overlay default: its
 #: AABB sits behind the pads (|z| >= 0.01 m off the grip plane, x <= 0.0114 m)
-#: while the pad boxes occupy x 0.086-0.106 m at the grip plane, so only the
-#: boxes can bear on a part held between the jaws.
+#: while the pad boxes occupy x 0.0812-0.1112 m at the grip plane (30 mm along
+#: the finger since RULING M19), so only the boxes can bear on a part held
+#: between the jaws.
 _GRIPPER_JAW_BODY_RE = re.compile(
     r'(<body name="(?:left|right)_gripper_(?:upper|lower)_jaw_link"[^>]*>)'
     r'(.*?)(</body>)', re.DOTALL)
 _GEOM_TAG_RE = re.compile(r'<geom\b[^>]*/>')
 
 
-def _set_gripper_pad_contact(merged: str) -> str:
-    """Give the four gripper pad boxes an explicit rubber-on-plastic contact.
+def _set_gripper_pad_friction(merged: str) -> str:
+    """Give the four gripper pad boxes explicit rubber-on-plastic friction.
 
-    Issue #155, RULINGS M17 (friction, condim) and M18 (contact stiffness):
-    the pads are the only geoms that touch a grasped part, and the grasp must
-    hold by friction through a compliant rubber pad. The URDF has no such
-    fields, so the derived MJCF is where the pad's material is expressed.
+    Issue #155, RULING M17. The pads are the only geoms that touch a grasped
+    part, and the grasp must hold by friction. The URDF has no friction
+    field, so the derived MJCF is where the pad's material is expressed.
     Only the ``type="box"`` geom inside each jaw body is rewritten; the jaw
-    shell mesh there keeps the overlay default. Every pad and its mirror get
-    the same values -- the two grippers are the same mechanism.
+    shell mesh there keeps the overlay default, and the pads keep its
+    ``solref`` too (RULING M19 reverted M18's stiffer contact). Every pad and
+    its mirror get the same values -- the two grippers are the same mechanism.
 
     Applied in :func:`_build_merged_mjcf` so **all** paths carry it: the
     in-process models (:func:`load_mjcf_model` /
@@ -360,7 +347,6 @@ def _set_gripper_pad_contact(merged: str) -> str:
     (:func:`write_mjcf_model`).
     """
     friction = ' '.join('%g' % value for value in _GRIPPER_PAD_FRICTION)
-    solref = ' '.join('%g' % value for value in _GRIPPER_PAD_SOLREF)
     rewritten = 0
 
     def _rewrite_geom(match: 're.Match') -> str:
@@ -369,9 +355,9 @@ def _set_gripper_pad_contact(merged: str) -> str:
         if 'type="box"' not in tag:
             return tag
         rewritten += 1
-        tag = re.sub(r'\s+(?:condim|friction|solref)="[^"]*"', '', tag)
-        return ('%s condim="%d" friction="%s" solref="%s"/>'
-                % (tag[:-2].rstrip(), _GRIPPER_PAD_CONDIM, friction, solref))
+        tag = re.sub(r'\s+(?:condim|friction)="[^"]*"', '', tag)
+        return ('%s condim="%d" friction="%s"/>'
+                % (tag[:-2].rstrip(), _GRIPPER_PAD_CONDIM, friction))
 
     def _rewrite_body(match: 're.Match') -> str:
         inner = _GEOM_TAG_RE.sub(_rewrite_geom, match.group(2))
@@ -381,7 +367,7 @@ def _set_gripper_pad_contact(merged: str) -> str:
     if rewritten != 4:
         raise RuntimeError(
             'expected 4 gripper pad box geoms in the derived MJCF, found %d '
-            '(the jaw-body/box naming changed; RULING M17/M18 contact not '
+            '(the jaw-body/box naming changed; RULING M17 friction not '
             'applied)'
             % rewritten)
     return out
@@ -614,7 +600,7 @@ def _build_merged_mjcf(pkg: Path, world_bodies: str = '',
     base_mjcf = _redirect_meshes(base_mjcf, pkg / 'meshes')
     merged = _splice_overlay(base_mjcf, root_blocks, head_camera_block,
                              _HEAD_CAMERA_PARENT_BODY)
-    merged = _set_gripper_pad_contact(merged)
+    merged = _set_gripper_pad_friction(merged)
     if base_free_joint:
         merged = _wrap_base_freejoint(merged)
     return _insert_world_bodies(merged, world_bodies)

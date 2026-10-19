@@ -104,12 +104,28 @@
   <xacro:property name="moving_jaw_H" value="0.048"/>
 
   <!-- ESTIMATED: the fingertip pad, a rigid box (R2's default), metres
-       (x=forward, y=width, z=thickness). The z thinness is the jaws' closed
-       gap: at q=0 the two pads' faces touch, so their centres sit +-half this
-       apart. Mass is a small estimate (no fingertip mass is recorded upstream
-       — the upstream tips are empty frames, which is exactly what R2 forbids
-       us to copy). -->
-  <xacro:property name="fingertip_x" value="0.02"/>
+       (x=forward/along the finger, y=width, z=thickness). The z thinness is
+       the jaws' closed gap: at q=0 the two pads' faces touch, so their centres
+       sit +-half this apart.
+
+       Issue #155 RULING M19: the *x* extent is the pad's height along the
+       finger, and the finger's long axis is what the grasp pose holds near
+       vertical (measured: the pad's local x has a 0.90 component along world
+       up at the verified grasp configuration, versus 0.39 for y and 0.22 for
+       z). A 20 mm pad against the remote's 20 mm-tall contact face gave the
+       part nowhere to stay: measured, the contact survived only ~18 mm of
+       the 59 mm lift before the part slid off the pad's lower edge. 30 mm of
+       pad along the finger leaves the 20 mm face engaged through the lift.
+       Real SO-101-class pads line most of the finger's inner face (the jaw
+       is ~0.1 m long and the pad sits 0.046 m from the pivot), and D26 makes
+       the fingertip a swappable link (the fin-ray upgrade path), so pad
+       geometry is a designed degree of freedom, not a tuning knob. The 20 mm
+       width (y) and the 10 mm thickness (z) are UNCHANGED: z is the
+       aperture/closed-gap axis, so growing it would silently change the grip
+       aperture. Mass is a small estimate (no fingertip mass is recorded
+       upstream — the upstream tips are empty frames, which is exactly what
+       R2 forbids us to copy). -->
+  <xacro:property name="fingertip_x" value="0.03"/>
   <xacro:property name="fingertip_y" value="0.02"/>
   <xacro:property name="fingertip_z" value="0.01"/>
   <xacro:property name="fingertip_mass" value="0.01"/>

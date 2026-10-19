@@ -820,3 +820,81 @@ re-scope PR-B with this as a documented follow-up.
 - [ ] red-team / test-runner — not run: the acceptance test is red
 - [ ] PR — not opened: the branch cannot be green
 - [x] **STOPPED per M18 item 3 (bounded one attempt exhausted) — reporting**
+
+---
+
+## RULING M19 (from Sisyphus; Jaime chose OPTION 1) — 2026-10-19 — RESUME
+
+**Pad GEOMETRY — taller pads. Revert M18 first.**
+
+1. **REVERT M18 first.** The `(0.002, 1.0)` pad `solref` failed its own plausibility gate
+   (7.09 mm penetration on a 10 mm pad) and made rotation **worse** (18.5 deg vs M17's 4.5 deg).
+   Return the pad boxes to the **overlay default `solref (0.01, 1.0)`** and **KEEP M17's pad
+   friction** (`1.1 0.05 0.002`, `condim=6`). Record the revert under M19.
+2. Then change **ONLY the pad box geometry** so the pads actually engage: they are **10 mm tall
+   against the part's 20 mm faces**. Raise the pad height so it **exceeds the face height**
+   (target **>= 25 mm along the lift axis**), keeping the **20x20 mm footprint** unless justified
+   otherwise. **Pad boxes only** — NOT the jaw shell meshes, NOT the arm or gripper mount, and
+   **do not change the grip aperture**.
+3. Justify physically: real SO-101-class pads are taller than the object's contact band, and D26
+   already treats the fingertip as a swappable link (fin-ray upgrade path), so pad geometry is a
+   designed degree of freedom. Mark dimensions **ESTIMATED** like the other sim constants.
+4. Do NOT weaken the lift/rotation assertions or any tolerance. Acceptance unchanged
+   (>= 0.10 m displacement, <= 15 deg).
+5. **BOUNDED: one attempt.** If the part still does not lift, **STOP and report** — no further
+   iteration. The next step would be re-scoping PR-B with a documented follow-up.
+6. Then finish: **red-team (must verify the pad size is plausible for an SO-101-class gripper,
+   that no new self-collision or approach collision is introduced, and that the lift is NOT
+   achieved by an unrealistic jam)** -> test-runner -> squash-merge PR -> report 'ready'.
+   **Do NOT merge.**
+
+---
+
+## IMPLEMENTER RESUME-9 (2026-10-19) — RULING M19 executed; bounded attempt exhausted, the part still does not lift — STOP
+
+**1. M18 reverted.** The pad boxes are back on the overlay's default
+`solref = (0.01, 1.0)`; M17's friction (`1.1 0.05 0.002`, `condim=6`) is kept.
+`_set_gripper_pad_contact` is back to `_set_gripper_pad_friction`; the unit
+test now asserts the pad's default `solref` (and the jaw shell's overlay
+defaults) instead of the M18 2 ms pair.
+
+**2. Pad raised along the lift axis — one edit, `gripper.xacro:128`
+(`fingertip_x 0.02 -> 0.03`, pad 30 x 20 x 10 mm).** Determined from the
+derived MJCF, not assumed: at the verified grasp pose the pad's **local x**
+(along the finger) has **0.896** of its direction along world up (y 0.387, z
+0.217), so x is the lift axis and its 20 mm extent (not the 10 mm thickness,
+which is the pinch/aperture axis) is what runs out against the part's 20 mm
+faces. Growing z would have changed the grip aperture; x does not. The
+contact face grows 20x20 -> 30x20 mm (the "unless justified" clause): real
+SO-101 pads line most of the finger's inner face, and D26 makes the fingertip
+a swappable link. ESTIMATED. The derived geom is
+`<geom size="0.015 0.01 0.005" pos="0.0962 0 ±0.045" type="box" condim="6"
+friction="1.1 0.05 0.002"/>`. No new collision: `mj_geomDistance` against all
+other right-gripper geoms at jaw -1.5/-0.35/-0.28/-0.2454/0 is non-negative
+everywhere (closest 27.5 mm at q=0, and the pads touch each other at 0.0
+there by design).
+
+**3. Measured, unweakened: `test_grasp_sequence.py` 1 failed, 17 passed
+(200.26 s).** The sequence completes, the pad-bearing check passes (the close
+still stalls on the part), and the failure is the lift:
+
+```
+after close 0.1681 m / 106.8 deg; after carry 0.2372 m / 124.3 deg;
+drift 0.0691 m / 17.5 deg; world displacement 0.0009 m; sequence 161.4 s
+```
+
+Limits 0.015 m / 15 deg and >= 0.10 m. The part is left on its support, i.e.
+**the taller pad did not change the outcome** (M17 0.0747/4.5/0.0050, M18
+0.0709/18.5/0.0031, M19 0.0691/17.5/0.0009). Consistent with the M17 trace:
+the contact runs at the friction cap (`ft/fn = 1.10`, sliding), and Coulomb
+friction is area-independent, so more pad length delays geometric loss of
+contact but cannot stop the part sliding between the pads.
+
+**4. STOP per M19 item 5.** No further iteration; no tolerance/assertion
+changed; no attach-on-close; no out-of-scope file beyond the three authorised
+`robot_description` edits. `pixi run build` green (19 packages); pad unit
+tests green (13 passed). Full `pixi run test` not run (red branch);
+`scripts/test_baseline.json` unchanged (on a green gate `robot_description`
+96 -> 97 from the pad-contact test). **No PR opened.** Next step is the
+manager's: re-scope PR-B with the sliding-friction/contact model as a
+documented follow-up.
