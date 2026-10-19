@@ -649,3 +649,45 @@ acceptance; no PR opened.
 - [x] drive the lift to execute as intended (4 in-scope fixes, measured)
 - [x] **STOPPED per M17 item 2**: contact compliance blocks the lift; reported
 - [ ] red-team / test-runner / PR -- acceptance still red (1 failed, 17 passed)
+
+---
+
+## M17 OUTCOME (2026-10-19) — implemented; STOPPED at M17 item 2 (contact compliance)
+
+Commit `71e7c28`. Worktree clean. The authorised change is exactly as M17 scoped it:
+
+- `src/robot_description/robot_description/mjcf_model.py:308-309` —
+  `_GRIPPER_PAD_FRICTION = (1.1, 0.05, 0.002)`, `_GRIPPER_PAD_CONDIM = 6`, applied by
+  `_set_gripper_pad_friction` (called from `_build_merged_mjcf`) on the **four box geoms only**
+  (`size="0.01 0.01 0.005" pos="0.0962 0 ±0.045"`), so the sim's derived file carries it.
+  `condim=6` is required for the torsional/rolling terms to exist (at the previous condim 3 they
+  were ignored). Reasoning is in the code and marked **ESTIMATED**: sliding 1.1 = rubber/TPU on
+  ABS/PC (~0.8-1.2); torsional 0.05 = 10x the part's 0.005 (rubber resists twist); rolling 0.002
+  = 20x the part's 0.0001.
+- **`<default>` untouched; the OBJECT's `DEFAULT_FRICTION` untouched; no `solref` changed.**
+  A new unit test asserts the jaw *shell* meshes still carry the default (only the pad boxes
+  changed). The rendered change: `<geom ... type="box" condim="6" friction="1.1 0.05 0.002"/>`.
+- Effect: the free 20.5 deg rotation is gone (final measured **4.5 deg**, limit 15); the pads'
+  alignment converges to 0.0000 m per iteration.
+
+**STOP CONDITION HIT (M17 item 2).** With the lift now executing exactly as commanded (pads
+**+59.2 mm**, pinch orientation preserved to **0.2 deg**), the part **stays at rest**. Replayed
+offline in the exact `~/.ros/sisyphus_derived_scene.xml`: pads 0.6723 -> 0.7279, object
+0.6677 -> 0.6677. Per-step contact trace: **3 pad-part contacts (41 N normal, 10.5 N tangential)
+at the start; 0 contacts after only +18 mm of rise** — the pads climb the part's 20 mm-tall faces
+and off it. The same happens at pad mu 1.0 or 1.1, so the binding limit is the **soft tangential
+constraint** (`overlay.xml:55` `solref="0.01 1.0"`), not the coefficient. Per M17 the implementer
+**stopped and did not change `solref`**.
+
+In-scope `robot_moveit` fixes kept with this run (each measured): a seeded descent no longer
+returns SUCCESS at a 60 mm residual; a backtracking line search in `_solve` (alignment converges
+to 0.0000 m instead of grid fall-back); opt-in `orientation_hold_rad` (5 deg) for lift/carry only;
+`grasp_sequence` anchors the lift on the **measured** pads midpoint and walks it in 3 short legs.
+
+**Gate:** full `pixi run test` NOT run (acceptance test still red). `scripts/test_baseline.json`
+unchanged today; it will bump `robot_description` 96->97 on the next green gate (the new
+pad-friction test). Acceptance unchanged and unweakened.
+
+**Ask (Sisyphus, M17 follow-up):** authorise changing the **geom `solref`** (the contact
+compliance that is now the binding constraint) — or a **pad-geometry** change (taller pads than
+the part's 20 mm faces) — or accept a documented follow-up. Nothing else is blocking.
