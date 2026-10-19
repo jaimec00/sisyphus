@@ -630,3 +630,131 @@ attach-on-close anywhere (the three acceptance-3 tests pass). The full
 `pixi run test` gate was **not** re-run: the acceptance test is not green, and a
 20-minute gate run is not reproducible in this worktree while another process
 can reap it (see 12.5). `scripts/test_baseline.json` unchanged.
+
+## 13. Resume-7 (2026-10-19) — RULING M17 pad friction; the lift is blocked by contact compliance
+
+### 13.1 The authorised change
+
+RULING M17 allowed exactly one out-of-scope edit: the **gripper pad** collision
+geoms' friction in `src/robot_description`. It is implemented in
+`robot_description/mjcf_model.py` (`_set_gripper_pad_friction`, called from
+`_build_merged_mjcf`, so **every** path carries it: `load_mjcf_model`,
+`load_mjcf_model_with_scene` and the file the sim loads via
+`write_mjcf_model`). The four pad box geoms under
+`<side>_gripper_upper_jaw_link` / `<side>_gripper_lower_jaw_link` are rewritten
+to:
+
+```
+<geom size="0.01 0.01 0.005" pos="0.0962 0 ±0.045" type="box"
+      condim="6" friction="1.1 0.05 0.002"/>
+```
+
+* **Which geoms bear.** From the derived MJCF: each jaw link carries a mesh
+  shell (`Fixed_Jaw`/`Moving_Jaw`; local AABB `|z| >= 0.01 m` off the grip
+  plane, `x <= 0.0114 m`) and the 20 x 20 x 10 mm pad box (`x 0.086-0.106 m`,
+  at the grip plane). Only the box can touch a part held between the jaws, so
+  only the four boxes are rewritten. The jaw *shell* keeps the overlay default
+  (asserted in `test_gripper_pad_boxes_carry_explicit_rubber_friction`), which
+  is the proof the `<default>` itself was not edited -- the default is
+  inherited by wheels, floor and objects.
+* **Values (ESTIMATED, in the code comment).** sliding `1.1` -- dry rubber/TPU
+  on ABS/PC is typically mu 0.8-1.2; the high but ordinary end for a compliant
+  pad, and above the part's own 1.0 so the contact maximum is the pad's.
+  torsional `0.05` (10x the part's 0.005) and rolling `0.002` (20x its 0.0001):
+  rubber resists twist/roll far more than plastic, and the observed 20.5 deg
+  free rotation of the part implicates exactly those dimensions.
+  `condim="6"` is **required** for the last two to exist: at the previous
+  `condim=3` MuJoCo ignores them whatever the triple says (measured with a
+  two-body probe: equal `priority` -> the contact takes the element-wise MAX of
+  the triples and the MAX condim).
+
+### 13.2 Measured effect
+
+The close is unchanged and clean: gap **0.0497-0.0498 m** around a 0.050 m
+part, both pads bear, part within (-9.4, +3.1, -3.5) mm of the pads' midpoint;
+translation drift **0.0069-0.0071 m** (passes). The lift still fails (13.4).
+
+### 13.3 In-scope fixes found while driving the lift (all kept)
+
+Driving the lift to the point where the friction could be judged exposed four
+`robot_moveit` defects; each is a real defect, each now has a test or a
+measured trace, and none weakens an assertion:
+
+1. **`cartesian_goal` returned SUCCESS for goals it did not reach.** The
+   seeded local solve returned whatever it found, *whatever the residual*. A
+   60 mm lift request executed as a **0.3 mm** move and reported success. It now
+   falls back to the global FK grid when the residual is outside
+   `goal_tolerance_m` (measured: the same lift then executes 57 mm).
+2. **A raw Gauss-Newton step can be right in position and 18.5 deg wrong in
+   orientation.** Added a backtracking line search in `_solve` (damping alone
+   does not shrink such a step: at these Jacobians the damping term is
+   negligible next to `J^T J`). The alignment now converges to residual
+   **0.0000 m on every iteration** (it used to stall and fall back to the
+   ~10-minute full grid).
+3. **`orientation_hold_rad` (opt-in)** caps how far a seeded descent may rotate
+   the tool from the seed's orientation. The grasp sequence turns it on (5 deg)
+   for the lift and carry only; the alignment leaves it off because it corrects
+   position and must re-orient.
+4. **`measure_lift_origin`.** The alignment's returned *goal* had walked 4 cm
+   away from the pads the arm actually achieved (the servo hit its correction
+   clamp), so "lift 0.06 m" from that goal was really a 7.8 mm rise. The
+   lift/carry are now anchored on the **measured** pads' midpoint. They also
+   walk in three short legs each (20 mm up; 33 mm left) so every goal stays
+   inside what the orientation-holding local solve can reach from the pose the
+   arm is actually at. LIFT scaling 0.1 -> 0.5 (the soft friction is viscous;
+   a slow lift accumulates slip for longer -- measured offline).
+
+With all of that the lift executes **exactly as intended**:
+
+| | pads z | jaw axis | object z | object in eef | drift |
+|---|---|---|---|---|---|
+| after close | 0.6713 | (0.2948, 0.9556, -0.0034) | 0.6677 | 0.1613 m / 108.9 deg | -- |
+| after lift (3 legs) | **0.7305** (+59.2 mm) | (0.2984, 0.9544, -0.0060) (**0.2 deg** change) | **0.6677** (rest) | -- | -- |
+| after carry | -- | -- | 0.6677 | 0.2360 m / 113.4 deg | **0.0747 m / 4.5 deg** |
+
+(The rows above are one run; the final module run (155 s) reproduces the same
+shape: drift 0.0747 m / 4.5 deg, world displacement 0.0050 m.)
+
+### 13.4 The blocker, measured (M17 item 2: STOP)
+
+The part is **not lifted** even though the pads rise 59 mm with the pinch
+orientation perfectly preserved. Replaying the *same* zero-tilt lift offline in
+the exact derived scene (`~/.ros/sisyphus_derived_scene.xml`, same base pose,
+same arm seed, same jaw preload) reproduces it: pads 0.6723 -> 0.7279
+(+55.6 mm), object **0.6677 -> 0.6677**.
+
+Per-step contact trace from that replay:
+
+| pads risen | pad-part contacts | total normal | total tangential |
+|---|---|---|---|
+| 0 mm | 3 | 40.9 N | 10.5 N |
+| +18 mm | **0** | 0 | 0 |
+| +38 mm | 0 | 0 | 0 |
+| +55 mm | 0 | 0 | 0 |
+
+The pads do press hard at the close (the jaw is pushed from -0.2633 back to
+-0.2454), and contact then **disappears after ~18 mm of rise**: the pads slide
+up the part's 20 mm-tall faces and off it, leaving the part on its support.
+Raising the pad's sliding coefficient from 1.0 to 1.1 (and enabling torsion +
+rolling) does not change the outcome; the hold is not limited by the coefficient
+but by the **soft tangential constraint** of the derived model's contact
+(`overlay.xml`: `<default><geom ... solref="0.01 1.0">`). Per RULING M17 item 2
+this is the STOP condition, and `solref` was **not** touched.
+
+**What M17 did buy (kept):** the pads are now a physically-labelled material
+and the contact carries torsional/rolling dimensions; the close and drift are as
+good as before; and the four `robot_moveit` defects above are fixed and
+measured, so any future contact-parameter decision starts from a grasp that
+*reaches the lift exactly as commanded* instead of one whose lift silently did
+nothing.
+
+### 13.5 State
+
+`test_grasp_sequence.py`: **1 failed, 17 passed in 155 s**; the failure is
+`test_grasp_holds_through_lift_and_carry` on the drift (0.0747 m / 4.5 deg
+against 0.015 m / 15 deg) and the world displacement (0.0050 m vs the required
+0.10 m) -- unweakened. No attach-on-close. `scripts/test_baseline.json`
+unchanged (the full `pixi run test` gate was not run: the acceptance test is not
+green; the new `robot_description` test will raise its package count 96 -> 97
+when the gate is next run). `src/robot_description` changes: the pad friction
+only (+ its unit test), all in `mjcf_model.py`/`test/test_mjcf_model.py`.

@@ -574,3 +574,78 @@ in-scope round on the grip-orientation option above before any scope change.
 - [ ] red-team / test-runner — not run: the acceptance test is red
 - [ ] PR — not opened: the branch cannot be green
 - [x] **ESCALATED #2 to Sisyphus (contact mechanics / scope)**
+
+---
+
+## RULING M17 (from Sisyphus; Jaime chose OPTION 3) — 2026-10-19 — RESUME
+
+**Raise the GRIPPER PAD friction — not the object's.** This explicitly authorises a bounded,
+single-purpose change in `src/robot_description` (previously closed to this PR):
+
+1. Modify **ONLY** the gripper jaw **collision geoms'** friction in `src/robot_description`. The
+   jaw links currently inherit the ``<default>`` geometry friction
+   (`overlay.xml:55` `<geom friction="1.0 0.4 0.02" solref="0.01 1.0" priority="1"/>`). Give the
+   pad geoms an **explicit, physically-reasoned friction triple** (rubber/TPU pad against a
+   plastic part), reasoning in a comment, values marked **ESTIMATED** like the other sim constants.
+2. **Do NOT** change the OBJECT's friction (option 1, not authorised) and **do NOT** change the
+   geom ``solref`` — unless it is demonstrated that after the pad change the contact compliance
+   ALONE still blocks the lift; in that case **STOP and report**, do not change it silently.
+3. **Do NOT** weaken the lift/rotation assertions or any tolerance. Acceptance unchanged: the
+   pinch must hold through lift + carry.
+4. Rebase first (done: branch rebased onto `origin/main` `157a4c8` — includes #160 nav world-on
+   and #161 D40 docs).
+5. Resume the loop: implement -> **red-team (must verify the grasp is NOT relying on an
+   unrealistic pad grip — BLOCK if the friction is cranked past plausible rubber-on-plastic)** ->
+   test-runner -> squash-merge PR -> report 'ready'. **Do NOT merge.**
+
+Note: the ``<default>`` friction applies to **every** geom (wheels, floor, objects), so the change
+must be **per-geom on the jaw collision geoms only** — not a default edit.
+
+## IMPLEMENTER RESUME-7 (2026-10-19) — M17 pad friction implemented; STOPPED at the contact compliance
+
+**RULING M17 executed as instructed.** The four fingertip pad **box** geoms
+(`<side>_gripper_upper/lower_jaw_link`, the only geoms that can touch a part
+between the jaws -- the mesh shells sit behind them) now carry an explicit
+`condim="6" friction="1.1 0.05 0.002"` (rubber/TPU on hard plastic, ESTIMATED,
+reasoned in the code comment). Applied per-geom in `mjcf_model.py`
+(`_set_gripper_pad_friction`, all paths), **not** on the `<default>`; the jaw
+shell mesh still reads the default 1.0/0.4/0.02 (asserted by a new test), and
+the object's `DEFAULT_FRICTION` and every `solref` are untouched.
+
+**The friction change alone does not make the grasp hold, and the blocker is
+the contact compliance -- the M17 item 2 STOP condition.** Measured end-to-end:
+
+* the lift now executes exactly as commanded: pads **0.6713 -> 0.7305 m
+  (+59.2 mm)** with the jaw axis unchanged to **0.2 deg** (the earlier 12 deg
+  tilt is gone);
+* the part is **left at rest height (z 0.6677)** and the pads slide up its
+  faces and off it; drift 0.0747 m / 4.5 deg, world displacement 0.0050 m
+  (need 0.10); test unweakened;
+* replayed offline in the exact derived scene (same base/arm/jaw state): pads
+  +55.6 mm, object 0.6677 -> 0.6677; pad-part contacts: **3 (41 N normal,
+  10.5 N tangential) at the start, 0 after 18 mm of rise**. The part's faces
+  are only 20 mm tall; the pads climb them rather than pulling the part up.
+  Same outcome with mu 1.0 or 1.1 -- the limit is the soft tangential
+  constraint (`solref="0.01 1.0"`), not the coefficient. **`solref` was not
+  changed** (M17 item 2 says STOP and report).
+
+**Four in-scope `robot_moveit` defects were found and fixed while driving the
+lift** (details + measurements in `implementation.md` §13.3): a seeded goal
+returning SUCCESS at a 60 mm residual (a 60 mm lift executed as 0.3 mm); no
+line search in the DLS (raw steps swing the tool 18.5 deg); no way to hold the
+grip orientation across the lift; and the lift/carry anchored on the
+alignment's *goal* rather than the pads it actually achieved. With those fixed
+the alignment converges to 0.0000 m every iteration and the lift reaches its
+point with the pinch orientation intact.
+
+**Ask (manager/Sisyphus):** this is the documented STOP -- the remaining lever
+is the pad/part contact **compliance** (`solref`/`solimp`, or `condim`/
+`impratio`), which M17 did not authorise. No attach-on-close; no fake
+acceptance; no PR opened.
+
+## Loop (resume-7)
+
+- [x] M17 pad friction (per-geom, reasoned, ESTIMATED) + unit test
+- [x] drive the lift to execute as intended (4 in-scope fixes, measured)
+- [x] **STOPPED per M17 item 2**: contact compliance blocks the lift; reported
+- [ ] red-team / test-runner / PR -- acceptance still red (1 failed, 17 passed)

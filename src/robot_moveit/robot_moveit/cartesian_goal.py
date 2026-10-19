@@ -278,6 +278,12 @@ DLS_DAMPING_MIN = 1e-7
 DLS_DAMPING_MAX = 1e3
 DLS_POSITION_TOL_M = 1e-4
 
+#: Halvings of the raw Gauss-Newton step allowed per DLS iteration. The raw
+#: step can be right in position but overshoot the orientation hold; halving it
+#: shrinks the rotation too, so a smaller step is often acceptable where the
+#: full one is not (see ``_solve``). 12 halvings = 1/4096 of the step.
+DLS_BACKTRACK_STEPS = 12
+
 #: Axis quality (worst requested axis cosine) a *seed* may have before it is
 #: refused. 0.85 is ~32 deg. A seed is the robot's real configuration -- read
 #: from ``/joint_states`` -- and the sim's position servos settle a few degrees
@@ -286,9 +292,11 @@ DLS_POSITION_TOL_M = 1e-4
 #: correction to the quantised FK grid, which is precisely what made the pad
 #: alignment fail to converge (measured, issue #155 resume-6: seed at 0.93 vs
 #: the 0.95 gate -> grid fallback -> a correction that moved the pads the wrong
-#: way). The descent is still held to *no worse than the seed's own* axis
-#: quality, so a real configuration can never be made worse; the strict gate
-#: continues to apply to every grid-resolved goal.
+#: way). The descent is now held by the ``orientation_hold_rad``
+#: parameter instead of an axis-quality floor: the orientation cannot move far enough to
+#: change the axis family, and the quality floor itself stalled small
+#: corrections (see the seeded branch). The strict axis gate continues to apply
+#: to every grid-resolved goal.
 SEED_AXIS_MIN_DOT = 0.85
 
 #: Lever arm (m) converting an orientation error into metres of misplacement of
@@ -634,6 +642,18 @@ class CartesianGoalNode(Node):
         # the DOUBLE_ARRAY a grasp caller sets.
         self.declare_parameter('goal_offset', Parameter.Type.DOUBLE_ARRAY)
         self.declare_parameter('refine_seed', Parameter.Type.DOUBLE_ARRAY)
+        # Issue #155: how far a *seeded* descent may rotate the tool from the
+        # seed's own orientation (0/unset = disabled). The grasp sequence turns
+        # it on for the lift and carry only (see grasp_sequence), because those
+        # must not change the pinch orientation; the alignment servo corrects
+        # position and must stay free to re-orient. Measured (issue #155
+        # resume-7): a 60 mm lift reached the point in a configuration whose jaw
+        # axis was 12 deg off the grasp's -- the pads climb the part's faces and
+        # squeeze it out -- although a zero-tilt lift to the same point exists
+        # (verified offline against the same derived MJCF). The position-only
+        # DLS is under-constrained here: the axis gates allow ~20 deg and
+        # nothing else pins the roll.
+        self.declare_parameter('orientation_hold_rad', 0.0)
         self.declare_parameter('start_tolerance_rad',
                                DEFAULT_START_TOLERANCE_RAD)
         # Issue #155 / R5: optional orientation constraints (empty = disabled,
@@ -1087,7 +1107,7 @@ class CartesianGoalNode(Node):
             return (_distance(point, target_xyz), rotation,
                     _axes_match(rotation, approach_axis, grasp_axis, min_dot))
 
-        def _solve(seed, axis_floor=None):
+        def _solve(seed, axis_floor=None, orientation_hold=None):
             """Damped-least-squares descent on the offset point from ``seed``.
 
             The same algorithm `robot_backends`' IK uses on this arm (a
@@ -1104,24 +1124,31 @@ class CartesianGoalNode(Node):
             Jacobian step converges to the exact point instead of quantising
             it, and the achieved point then moves *with* the request.
 
+            ``orientation_hold`` (radians, ``None`` = no limit) caps how far a
+            step may rotate the tool from the seed's own orientation.
             ``axis_floor`` is the minimum axis quality (see
             :func:`_axis_quality`) a step must keep; ``None`` means the strict
             :data:`min_dot` gate. It is itself a candidate, so the descent can
             never return a worse or wrong-axis configuration than where it
-            started: a stalled descent returns the seed unchanged. Returns
-            ``(positions, distance)``.
+            started: a stalled descent returns the seed unchanged. A step may
+            also not rotate the tool more than
+            ``orientation_hold`` away from the seed's own
+            orientation. Returns ``(positions, distance)``.
             """
             import numpy as np
 
             floor = min_dot if axis_floor is None else float(axis_floor)
+            hold = (math.pi if orientation_hold is None
+                    else float(orientation_hold))
             count = len(names)
             q = [min(max(float(value), low), high)
                  for value, (low, high) in zip(seed, bounds)]
-            point, _ = _offset_point(q)
+            point, seed_rotation = _offset_point(q)
+            seed_quaternion = _matrix_to_quaternion(seed_rotation)
             error = np.asarray(target_xyz, dtype=float) - np.asarray(point, dtype=float)
             best = (list(q), float(np.linalg.norm(error)))
             damping = DLS_DAMPING0
-            for _ in range(DLS_ITERATIONS):
+            for iteration in range(DLS_ITERATIONS):
                 step_length = float(np.linalg.norm(error))
                 if step_length <= DLS_POSITION_TOL_M:
                     break
@@ -1143,14 +1170,32 @@ class CartesianGoalNode(Node):
                 step = jacobian.T @ np.linalg.solve(
                     jacobian @ jacobian.T + (damping * damping) * np.eye(3),
                     error)
-                candidate = [min(max(q[i] + float(step[i]), low), high)
-                             for i, (low, high) in enumerate(bounds)]
-                moved, rotation = _offset_point(candidate)
-                candidate_error = (np.asarray(target_xyz, dtype=float)
-                                   - np.asarray(moved, dtype=float))
-                if (float(np.linalg.norm(candidate_error)) < step_length
-                        and _axis_quality(rotation, approach_axis,
-                                          grasp_axis) >= floor):
+                # Backtracking line search. The raw Gauss-Newton step can be
+                # right in position but swing the tool past
+                # the orientation hold -- measured (issue #155 resume-7): a
+                # 60 mm lift's first step reached 12 mm of residual with an
+                # 18.5 deg rotation; halving the step kept the tilt under the
+                # hold and still cut the residual from 79 mm to ~20 mm. Damping
+                # alone does NOT shrink such a step: at this Jacobian the
+                # damping term is negligible next to J^T J, so the damping
+                # schedule is kept only for steps that genuinely stop helping.
+                accepted = False
+                for attempt in range(DLS_BACKTRACK_STEPS):
+                    scale = 0.5 ** attempt
+                    candidate = [min(max(q[i] + scale * float(step[i]), low),
+                                     high)
+                                 for i, (low, high) in enumerate(bounds)]
+                    moved, rotation = _offset_point(candidate)
+                    candidate_error = (np.asarray(target_xyz, dtype=float)
+                                       - np.asarray(moved, dtype=float))
+                    if (float(np.linalg.norm(candidate_error)) < step_length
+                            and _axis_quality(rotation, approach_axis,
+                                              grasp_axis) >= floor
+                            and _orientation_error(
+                                rotation, seed_quaternion) <= hold):
+                        accepted = True
+                        break
+                if accepted:
                     q, point, error = candidate, moved, candidate_error
                     damping = max(damping / 2.0, DLS_DAMPING_MIN)
                     if float(np.linalg.norm(error)) < best[1]:
@@ -1261,28 +1306,54 @@ class CartesianGoalNode(Node):
                     self.get_logger().warn(
                         '%s: seeded joint vector %s is at axis quality %.3f '
                         '(gate %.2f); descending from that real configuration '
-                        'and holding its own axis quality as the floor'
                         % (side, [round(float(v), 4) for v in trial],
                            quality, min_dot))
+                # With the orientation-hold guard in ``_solve`` the descent
+                # cannot leave the seed's own axis family, which is a tighter
+                # guarantee than a per-step quality floor; so when the caller
+                # holds the orientation the floor is off. Without a hold (the
+                # alignment servo) the old "never worse than the seed's own
+                # axis quality" floor stays. A floor at the exact seed value
+                # used to stall on float jitter, but the backtracking line
+                # search now finds a smaller step that satisfies it.
                 # Continuous local solve, not a coordinate descent: the seed is
                 # the joint vector the robot is *actually* at, and the DLS
                 # converges to the exact offset point from there (see `_solve`).
-                refined, best_distance = _solve(trial, axis_floor=quality)
+                orientation_hold = _parameter_or_none(
+                    self, 'orientation_hold_rad')
+                hold_value = (float(orientation_hold)
+                              if orientation_hold else None)
+                refined, best_distance = _solve(
+                    trial,
+                    axis_floor=(0.0 if hold_value is not None else quality),
+                    orientation_hold=hold_value)
                 self.get_logger().info(
                     '%s seeded joint goal -> residual %.4f m (axis %.3f) %s'
                     % (side, best_distance, _axis_quality(
                         _pose_for(refined)[1], approach_axis, grasp_axis),
                        {name: round(float(value), 4)
                         for name, value in zip(names, refined)}))
-                state.set_joint_group_positions(group_name, refined)
-                state.update()
-                return state
-            self.get_logger().warn(
-                '%s: seeded joint vector %s violates the approach/grasp axes '
-                '(quality %.3f, seed floor %.2f); falling back to the global '
-                'FK grid'
-                % (side, [round(float(v), 4) for v in trial], quality,
-                   SEED_AXIS_MIN_DOT))
+                # A local descent can stall short of the target (an axis-floor
+                # wall, a local minimum). Returning that state used to report
+                # SUCCESS for a goal the arm never reached -- measured: a lift
+                # goal 60 mm away executed as a 0.3 mm move, with every stage
+                # "ok". The tolerance is the contract, so a short descent falls
+                # through to the global grid, which enforces it.
+                if best_distance <= self._goal_tolerance_m:
+                    state.set_joint_group_positions(group_name, refined)
+                    state.update()
+                    return state
+                self.get_logger().warn(
+                    '%s: seeded joint goal stalled at residual %.4f m '
+                    '(tolerance %.4f); falling back to the global FK grid'
+                    % (side, best_distance, self._goal_tolerance_m))
+            else:
+                self.get_logger().warn(
+                    '%s: seeded joint vector %s violates the approach/grasp '
+                    'axes (quality %.3f, seed floor %.2f); falling back to the '
+                    'global FK grid'
+                    % (side, [round(float(v), 4) for v in trial], quality,
+                       SEED_AXIS_MIN_DOT))
 
         best = None
         best_distance = None

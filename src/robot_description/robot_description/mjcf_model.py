@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import re
 import tempfile
 from typing import Dict
 
@@ -277,6 +278,86 @@ def _splice_overlay(base_mjcf: str, root_blocks: str, head_camera_block: str,
                          for line in head_camera_block.split('\n'))
     merged = merged[:insert_pos] + indented + '\n' + merged[insert_pos:]
     return merged
+
+
+#: -- Gripper pad friction (issue #155, RULING M17) -------------------------
+#: The derived MJCF gives every geom the overlay's contact default
+#: (``mjcf/overlay.xml``: ``friction="1.0 0.4 0.02"``, ``condim`` unset -> 3),
+#: and the world objects carry their own triple (``world_bodies``
+#: ``DEFAULT_FRICTION = (1.0, 0.005, 0.0001)``). Equal ``priority`` means
+#: MuJoCo takes the element-wise MAX of the two triples and the contact
+#: ``condim`` is the MAX of the two geoms' ``condim`` -- so a pad/part contact
+#: is currently a condim-3 contact with sliding friction 1.0 and **no
+#: torsional or rolling dimension at all** (components 2/3 are unused at
+#: condim 3, whatever the default says).
+#:
+#: The gripper pads are rubber/TPU on the hard-plastic part. ESTIMATED values
+#: for that pair (there is no datasheet for the printed pads):
+#:   * sliding 1.1 -- dry rubber/TPU on ABS/PC is typically mu ~0.8-1.2; 1.1
+#:     is the high but ordinary end for a compliant pad. It must stay above
+#:     the part's 1.0 so the contact maximum is the pad's value.
+#:   * torsional 0.05 -- twisting about the contact normal (the grasp
+#:     measured 20.5 deg of yaw between the plates). A rubber pad resists
+#:     twist far more than the part's own 0.005; 0.05 is 10x that and 8x
+#:     below the overlay default 0.4 (which was inert at condim 3 anyway).
+#:   * rolling 0.002 -- tipping about the tangent axes; 20x the part's
+#:     0.0001 and 10x below the overlay's inert 0.02.
+#: ``condim = 6`` is REQUIRED for the last two to exist: a condim-3 contact
+#: ignores them. This is set per-geom on the four jaw pad boxes only -- NOT on
+#: the ``<default>``, which every geom (wheels, floor, objects) inherits.
+_GRIPPER_PAD_FRICTION = (1.1, 0.05, 0.002)
+_GRIPPER_PAD_CONDIM = 6
+
+#: The jaw bodies whose box geoms are the fingertip pads. The jaw *shell*
+#: (``Fixed_Jaw.stl`` / ``Moving_Jaw.stl``) stays on the overlay default: its
+#: AABB sits behind the pads (|z| >= 0.01 m off the grip plane, x <= 0.0114 m)
+#: while the pad boxes occupy x 0.086-0.106 m at the grip plane, so only the
+#: boxes can bear on a part held between the jaws.
+_GRIPPER_JAW_BODY_RE = re.compile(
+    r'(<body name="(?:left|right)_gripper_(?:upper|lower)_jaw_link"[^>]*>)'
+    r'(.*?)(</body>)', re.DOTALL)
+_GEOM_TAG_RE = re.compile(r'<geom\b[^>]*/>')
+
+
+def _set_gripper_pad_friction(merged: str) -> str:
+    """Give the four gripper pad boxes explicit rubber-on-plastic friction.
+
+    Issue #155, RULING M17: the pads are the only geoms that touch a grasped
+    part, and the grasp must hold by friction. The URDF has no friction field,
+    so the derived MJCF is where the pad's material is expressed. Only the
+    ``type="box"`` geom inside each jaw body is rewritten; the jaw shell mesh
+    there keeps the overlay default. Every pad and its mirror get the same
+    triple -- the two grippers are the same mechanism.
+
+    Applied in :func:`_build_merged_mjcf` so **all** paths carry it: the
+    in-process models (:func:`load_mjcf_model` /
+    :func:`load_mjcf_model_with_scene`) and the file the sim loads
+    (:func:`write_mjcf_model`).
+    """
+    friction = ' '.join('%g' % value for value in _GRIPPER_PAD_FRICTION)
+    rewritten = 0
+
+    def _rewrite_geom(match: 're.Match') -> str:
+        nonlocal rewritten
+        tag = match.group(0)
+        if 'type="box"' not in tag:
+            return tag
+        rewritten += 1
+        tag = re.sub(r'\s+(?:condim|friction)="[^"]*"', '', tag)
+        return ('%s condim="%d" friction="%s"/>'
+                % (tag[:-2].rstrip(), _GRIPPER_PAD_CONDIM, friction))
+
+    def _rewrite_body(match: 're.Match') -> str:
+        inner = _GEOM_TAG_RE.sub(_rewrite_geom, match.group(2))
+        return match.group(1) + inner + match.group(3)
+
+    out = _GRIPPER_JAW_BODY_RE.sub(_rewrite_body, merged)
+    if rewritten != 4:
+        raise RuntimeError(
+            'expected 4 gripper pad box geoms in the derived MJCF, found %d '
+            '(the jaw-body/box naming changed; RULING M17 friction not applied)'
+            % rewritten)
+    return out
 
 
 def _insert_world_bodies(merged: str, world_bodies: str) -> str:
@@ -506,6 +587,7 @@ def _build_merged_mjcf(pkg: Path, world_bodies: str = '',
     base_mjcf = _redirect_meshes(base_mjcf, pkg / 'meshes')
     merged = _splice_overlay(base_mjcf, root_blocks, head_camera_block,
                              _HEAD_CAMERA_PARENT_BODY)
+    merged = _set_gripper_pad_friction(merged)
     if base_free_joint:
         merged = _wrap_base_freejoint(merged)
     return _insert_world_bodies(merged, world_bodies)

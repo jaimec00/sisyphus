@@ -262,3 +262,38 @@ def test_jaw_joints_carry_the_stabilising_joint_damping():
     # Left and right are the same mechanism (mirrored macro), so the term agrees.
     assert (model.dof_damping[model.joint('left_gripper').dofadr[0]]
             == model.dof_damping[model.joint('right_gripper').dofadr[0]])
+
+
+def test_gripper_pad_boxes_carry_explicit_rubber_friction():
+    """The four fingertip pad boxes carry an explicit pad-friction triple.
+
+    Issue #155, RULING M17. The pads are the only geoms that can touch a
+    grasped part (the jaw shell meshes sit behind them: ``|z| >= 0.01 m`` off
+    the grip plane, ``x <= 0.0114 m``), and the grasp must hold by friction.
+    The URDF has no friction field, so ``mjcf_model._set_gripper_pad_friction``
+    stamps the pad box geoms -- and only those: the jaw shell mesh beside each
+    box must keep the overlay default, which is the proof the ``<default>``
+    (inherited by wheels, floor and objects) was not edited.
+    """
+    model = load_mjcf_model()
+    for side in ('left', 'right'):
+        for jaw in ('upper', 'lower'):
+            body_id = model.body(
+                '%s_gripper_%s_jaw_link' % (side, jaw)).id
+            geoms = [g for g in range(model.ngeom)
+                     if model.geom_bodyid[g] == body_id]
+            pads = [g for g in geoms
+                    if model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX]
+            shells = [g for g in geoms
+                      if model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH]
+            assert len(pads) == 1 and len(shells) == 1, (
+                '%s/%s: expected one pad box and one jaw shell, got %r'
+                % (side, jaw, geoms))
+            pad = pads[0]
+            np.testing.assert_allclose(
+                model.geom_friction[pad], (1.1, 0.05, 0.002), atol=1e-12)
+            # The rotational components only exist for a condim >= 4 contact.
+            assert model.geom_condim[pad] == 6
+            # The jaw shell keeps the overlay default (0.4 / 0.02).
+            np.testing.assert_allclose(
+                model.geom_friction[shells[0]], (1.0, 0.4, 0.02), atol=1e-12)

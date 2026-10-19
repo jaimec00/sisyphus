@@ -233,14 +233,26 @@ CLOSE_AIM_ANGLE = -0.28
 #: reference (0.1462, 0.03337, 0).
 PAD_MID_OFFSET = (0.154897, 0.03337, 0.0)
 
-#: Offsets from ``GRASP_TARGET`` for the other stages. Every one is inside the
-#: constrained search's feasible set with the measured orientation preserved to
-#: within a few degrees (probed offset by offset: -0.12 m in x is NOT reachable
-#: at this height, -0.10 m is), and ``CARRY_OFFSET`` moves the object
-#: ~0.117 m from where it was picked -- past acceptance 2's 0.10 m.
+#: Offsets for the other stages. ``PRE_GRASP_OFFSET`` is from
+#: ``GRASP_TARGET``; ``LIFT_OFFSET``/``CARRY_OFFSET`` are from the **measured**
+#: pads' midpoint after the close (see ``measure_lift_origin`` in
+#: :meth:`grasp_and_carry`), because that is the point the part is actually
+#: hanging from. Every point is inside the constrained search's feasible set
+#: with the measured orientation preserved to within a few degrees (probed
+#: offset by offset: -0.12 m in x is NOT reachable at this height, -0.10 m is),
+#: and ``CARRY_OFFSET`` moves the object ~0.117 m from where it was picked --
+#: past acceptance 2's 0.10 m.
 PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
 LIFT_OFFSET = (0.0, 0.0, 0.06)
 CARRY_OFFSET = (-0.10, 0.0, 0.06)
+
+#: The lift/carry are walked in short legs (see ``grasp_and_carry``): absolute
+#: heights for the lift and absolute x offsets at the lifted height for the
+#: carry. ~30 mm per leg is inside what the orientation-holding local solve can
+#: reach from the pose the arm is actually at (measured: a single 60 mm leg
+#: stalled at 27.9 mm and fell back to the tilting global grid).
+LIFT_STEPS = (0.02, 0.04, 0.06)
+CARRY_STEPS = (-0.0334, -0.0667, -0.10)
 
 #: Jaw angles. Fully open is the joint's lower limit; the remote is 0.05 m
 #: across, so the pads first touch it at about -0.25 rad. The close is *not* a
@@ -316,6 +328,16 @@ CLOSE_MAX_CLOSE_RAD = -0.10
 #: fixed-angle close did -- it lands the whole standing error at once.
 CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 
+#: How far the lift and carry may rotate the tool from the orientation the
+#: grasp was closed at, radians. Kept tight: the pads are flat plates and the
+#: part is held between them, so a tilted wrist is a wedge, not a pinch --
+#: measured (issue #155 resume-7), a 12 deg tilt let the pads climb the part's
+#: faces and squeeze it out (the part stayed at its resting height through a
+#: 57 mm lift), while an orientation-preserving lift to the same point exists
+#: (verified offline against the derived MJCF). The alignment servo leaves this
+#: disabled (0), because it corrects position and must stay free to re-orient.
+GRIP_ORIENTATION_HOLD_RAD = 0.08726646259971647  # 5 deg
+
 #: How long the pinch settles before the arm moves (R2(b)).
 DWELL_S = 2.0
 
@@ -323,11 +345,18 @@ DWELL_S = 2.0
 #: stopped creeping before the arm takes the load.
 PRE_LIFT_SETTLE_S = 1.0
 
-#: MoveIt velocity/acceleration scaling for the lift and carry (R2(d)). A tenth
-#: of the node's 0.5 default: the friction hold has margin, but the inertial
-#: transient at the start of a carry is exactly what breaks it.
-LIFT_VELOCITY_SCALING = 0.1
-LIFT_ACCELERATION_SCALING = 0.1
+#: MoveIt velocity/acceleration scaling for the lift and carry (R2(d)). The
+#: node's default is 0.5. Measured (issue #155 resume-7, offline MuJoCo): the
+#: derived MJCF's soft contact friction is *viscous* -- under the part's own
+#: weight it creeps out of the pinch at ~1.4 mm/s against 10 N of pad normal
+#: force, and a 0.6 -> 1.5 friction sweep changes that rate not at all (the
+#: load is far inside the friction cone; the compliance is the limit, not mu).
+#: A slow lift therefore accumulates slip for longer, while a fast one lets the
+#: pads carry the part with only a ~2 mm settling offset (measured at 5-100
+#: mm/s). The inertial transient is negligible at 0.15 kg (0.3 N at 2 m/s^2),
+#: so the MoveIt default is the right side of that trade-off.
+LIFT_VELOCITY_SCALING = 0.5
+LIFT_ACCELERATION_SCALING = 0.5
 
 #: Names of the stack's standard nodes/endpoints this capability drives. Every
 #: one is fixed by the composed launch; none is invented here.
@@ -810,6 +839,9 @@ class GraspSequencer:
             # request (and flips cell-to-cell); the pinch needs millimetres.
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER,
                                      REFINE_ITERATIONS),
+            # Orientation hold is off while aligning (see
+            # GRIP_ORIENTATION_HOLD_RAD); the lift/carry turn it on.
+            'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
         })
 
     def clear_goal_constraints(self):
@@ -820,6 +852,7 @@ class GraspSequencer:
             'prefer_orientation': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'goal_offset': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+            'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER, 0),
         })
 
@@ -1166,6 +1199,48 @@ class GraspSequencer:
                       % (tuple(round(float(v), 4) for v in world_point), exc))
             return self.move_to(tuple(world_point), **scaling)
 
+    def _move_preserving_grip(self, world_point, **scaling):
+        """Move to ``world_point`` *without* leaving the grasp's wrist branch.
+
+        The lift and carry goals are only a few centimetres from the grasp,
+        but the caller otherwise hands the search back to the global FK grid
+        (``set_refine_seed([])``): a grid solution for the lifted point is
+        free to satisfy the *soft* ``prefer_orientation`` trade-off with a
+        different wrist-roll family. Measured (issue #155 resume-7): the
+        lift landed in a configuration whose jaw axis was tilted **12 deg**
+        from the grasp's, which swings the 0.155 m pad offset sideways/down
+        (the pads rose only 10 mm of the 60 mm asked) and drags the part out
+        of the pinch. Seeding the local damped-least-squares descent with the
+        arm vector the sim is actually holding keeps the descent in the same
+        branch, so the orientation the grasp was built around survives the
+        move. A seed can only make the answer *stay near reality*: if the
+        target is unreachable from it, ``move_to_world`` still falls back.
+        """
+        self._set_parameters(CARTESIAN_GOAL_NODE, {
+            'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE,
+                                     GRIP_ORIENTATION_HOLD_RAD)})
+        try:
+            joints = self.achieved_arm_joints()
+            self.set_refine_seed(joints)
+            self._log('grip-preserving move: seeding from %s'
+                      % ([round(float(v), 4) for v in joints],))
+        except SequenceError as exc:
+            self._log('no arm joint vector to seed the grip-preserving move '
+                      'with (%s); using the global grid' % exc)
+            self.set_refine_seed([])
+        self._log('grip-preserving move to %s'
+                  % (tuple(round(float(v), 5) for v in world_point),))
+        response = self.move_to_world(world_point, **scaling)
+        try:
+            self._log('grip-preserving move done (%s): pads=%s'
+                      % (response.message,
+                         tuple(round(float(v), 5)
+                               for v in self.pad_midpoint_world())))
+        except SequenceError as exc:
+            self._log('grip-preserving move done (%s); pads unavailable (%s)'
+                      % (response.message, exc))
+        return response
+
     def align_pads_to_object(self, base_goal, jaw_angle=None, *, object_id=None,
                              tolerance_m=None, max_iterations=None,
                              settle_s=None):
@@ -1310,8 +1385,10 @@ class GraspSequencer:
                         lambda: self.set_jaw(PRE_CLOSE_RAD))
             # The grasp goal is *servoed*, not commanded once: the pads are
             # driven onto the object's measured centre (see
-            # :meth:`align_pads_to_object`). The goal the loop settles on is
-            # what every later stage is measured from.
+            # :meth:`align_pads_to_object`). The goal it settles on is kept as
+            # the audit trail; the lift/carry are anchored on the *measured*
+            # pads instead (``measure_lift_origin`` below) because the servo's
+            # goal can end up centimetres from what the arm achieved.
             base, result.alignment = self._stage(
                 result, 'align', lambda: self.align_pads_to_object(base))
             # R5: the *measured* grip geometry -- where the pads will pinch and
@@ -1334,16 +1411,44 @@ class GraspSequencer:
             result.pad_bearing = self._stage(
                 result, 'pad_bearing', self.pad_bearing)
             self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
-            self._stage(result, 'lift', lambda: self.move_to_world(
-                _offset(base, LIFT_OFFSET),
-                velocity_scaling=LIFT_VELOCITY_SCALING,
-                acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            # The lift/carry offsets are measured from where the fingers
+            # *actually are*, not from the alignment's returned goal point.
+            # The alignment servo's goal can walk away from the achieved pads
+            # (measured, resume-7: the goal hit the 0.04 m correction clamp
+            # while the pads stayed put to within 6 mm), so an offset from it
+            # asks the arm for a move that is not the one the grab needs --
+            # measured: "lift 0.06 m" was really a 7.8 mm rise, and the part
+            # never left its support. Anchoring on the measured pads makes the
+            # +z ramp and the -x carry the physical motion the acceptance is
+            # about.
+            lift_origin = self._stage(
+                result, 'measure_lift_origin', self.pad_midpoint_world)
+            # The lift and carry are walked in a few short legs, each a fresh
+            # seeded plan from the pose the arm is actually holding. One long
+            # goal cannot keep the pinch orientation: a single 60 mm lift asks
+            # the 5-DOF arm for a translation the orientation hold cannot reach
+            # in one local descent, the descent stalls just outside tolerance
+            # (measured: 27.9 mm) and the node falls back to the global grid,
+            # whose winner tilts the wrist 12 deg and wedges the part out. Short
+            # legs keep every goal inside the local reach of the hold, so the
+            # pads stay parallel for the whole lift (measured, resume-7).
+            for index, height in enumerate(LIFT_STEPS):
+                self._stage(
+                    result, 'lift_%d' % index,
+                    lambda height=height: self._move_preserving_grip(
+                        _offset(lift_origin, (0.0, 0.0, height)),
+                        velocity_scaling=LIFT_VELOCITY_SCALING,
+                        acceleration_scaling=LIFT_ACCELERATION_SCALING))
             self._stage(result, 'trace_after_lift',
                         lambda: self._trace('after_lift'))
-            self._stage(result, 'carry', lambda: self.move_to_world(
-                _offset(base, CARRY_OFFSET),
-                velocity_scaling=LIFT_VELOCITY_SCALING,
-                acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            for index, x_offset in enumerate(CARRY_STEPS):
+                self._stage(
+                    result, 'carry_%d' % index,
+                    lambda x_offset=x_offset: self._move_preserving_grip(
+                        _offset(lift_origin,
+                                (x_offset, 0.0, LIFT_OFFSET[2])),
+                        velocity_scaling=LIFT_VELOCITY_SCALING,
+                        acceleration_scaling=LIFT_ACCELERATION_SCALING))
             self._stage(result, 'settle', lambda: self._spin(1.0))
             result.relative_after_carry = self._stage(
                 result, 'measure_after_carry', self._measure_carry)
