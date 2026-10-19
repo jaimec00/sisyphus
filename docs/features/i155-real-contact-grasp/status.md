@@ -898,3 +898,46 @@ tests green (13 passed). Full `pixi run test` not run (red branch);
 96 -> 97 from the pad-contact test). **No PR opened.** Next step is the
 manager's: re-scope PR-B with the sliding-friction/contact model as a
 documented follow-up.
+
+---
+
+## M19 OUTCOME (2026-10-19) — bounded attempt exhausted; STOP (M19 item 5)
+
+Commit `48fd35a`.
+
+1. **M18 REVERTED — confirmed.** `mjcf_model.py` no longer stamps `solref` (the rewrite strips/re-emits
+   only `condim` + `friction`); pads inherit the overlay default `solref="0.01 1.0"`; **M17 pad
+   friction kept** (`1.1 0.05 0.002`, `condim=6`). Unit test asserts pad friction/condim, the pad's
+   default `(0.01, 1.0)`, and the jaw shell's overlay friction + solref.
+2. **Geometry change — ONE edit:** `gripper.xacro:128` `fingertip_x 0.02 -> 0.03` (pad
+   20x20x10 -> **30x20x10 mm**). `fingertip_y`/`fingertip_z`, jaw shells, arm, mount, limits
+   untouched => **grip aperture unchanged**. Rendered:
+   `<geom size="0.015 0.01 0.005" pos="0.0962 0 ±0.045" type="box" condim="6"
+   friction="1.1 0.05 0.002"/>`. No new self/approach collision (`mj_geomDistance` non-negative
+   at jaw -1.5 / -0.35 / -0.28 / -0.2454 / 0; closest 27.5 mm at q=0).
+   **Correction to the ruling's premise (implementer, measured):** the pad's "10 mm" is its
+   *thickness* = local **z** = the **pinch/aperture** axis; the **lift-axis extent was already
+   20 mm** (local x). Growing z would have silently changed the aperture, so the only
+   footprint-safe dimension is x — the contact face grew 20x20 -> 30x20 (the ruling's
+   "unless justified otherwise" clause; justification: real SO-101 pads line most of the inner
+   face of a ~0.1 m jaw; D26 swappable fingertip). **ESTIMATED.**
+3. **Measured outcome — the part still does not lift:**
+   `after close 0.1681 m / 106.8 deg; after carry 0.2372 m / 124.3 deg; drift 0.0691 m / 17.5 deg;
+   displacement 0.0009 m` (limits: drift <= 0.015 m / 15 deg; displacement >= 0.10 m).
+   Module **1 failed, 17 passed (200 s)**. `pixi run build` green (19 pkgs). Full gate NOT run
+   (go-green condition not met). `scripts/test_baseline.json` unchanged (`robot_description` 96;
+   would rise to 97 on a green gate).
+4. **Diagnosis:** pad height did not change the outcome (M17 0.0747/4.5/0.0050 -> M19
+   0.0691/17.5/0.0009). The pad/part contact runs at the **friction cap** (`ft/fn = 1.10`,
+   sliding), and **Coulomb friction is area-independent** — a longer pad can only delay geometric
+   loss of contact; it cannot stop the part sliding between the pads. **The residual limit is the
+   sliding-contact model itself, not pad geometry.**
+
+## Loop (final)
+
+- [x] prerequisite check, context-explorer, rulings R1-R10
+- [x] implementer r1-r9 (jaw blocker fixed upstream; real contact; M17 friction; M18 solref
+      reverted; M19 pad geometry)
+- [ ] red-team / test-runner — not run: the acceptance test is red
+- [ ] PR — not opened: the branch cannot be green
+- [x] **STOPPED per M19 item 5 — recommending re-scope of PR-B with a documented follow-up**
