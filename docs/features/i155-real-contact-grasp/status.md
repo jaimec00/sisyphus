@@ -691,3 +691,84 @@ pad-friction test). Acceptance unchanged and unweakened.
 **Ask (Sisyphus, M17 follow-up):** authorise changing the **geom `solref`** (the contact
 compliance that is now the binding constraint) — or a **pad-geometry** change (taller pads than
 the part's 20 mm faces) — or accept a documented follow-up. Nothing else is blocking.
+
+---
+
+## RULING M18 (from Sisyphus; Jaime chose OPTION 1) — 2026-10-19 — RESUME
+
+**Authorise a PER-PAD `solref` change ONLY.**
+
+1. Change **ONLY** the `solref` on the **four pad box geoms** in
+   `src/robot_description/robot_description/mjcf_model.py` — the same geoms that carry
+   `_GRIPPER_PAD_FRICTION` / `_GRIPPER_PAD_CONDIM`. Do **NOT** touch the global `<default>`, the
+   overlay's `solref` (`overlay.xml:55`), the object's geoms, or any other contact in the sim.
+2. Justify it as the **pad material's stiffness** (rubber/TPU over a rigid backing), **not** as a
+   tuning knob. Reasoning in a comment, value marked **ESTIMATED** with the other sim constants,
+   and **state the measured penetration and peak normal/tangential force**. Keep it plausible;
+   if something absurdly stiff would be needed to pass, **STOP** — that signals the model, not
+   the number.
+3. **BOUNDED: one attempt.** If the part still does not lift (world displacement >= 0.10 m,
+   rotation <= 15 deg) then **STOP and report** — do not iterate indefinitely and do **not** widen
+   scope to pad geometry on your own.
+4. **Do NOT** weaken the lift/rotation assertions or any tolerance.
+5. Finish the loop: implement -> **red-team (must confirm the grip is not relying on an unphysical
+   contact stiffness — BLOCK if the penetration/forces look implausible or if `solref` is cranked
+   past credible for a rubber pad)** -> test-runner -> squash-merge PR -> report 'ready'.
+   **Do NOT merge.**
+
+---
+
+## IMPLEMENTER RESUME-8 (2026-10-19) — M18 per-pad `solref` implemented; bounded attempt exhausted, STOP
+
+**RULING M18 executed as scoped: one per-pad `solref`, nothing else.**
+
+* `src/robot_description/robot_description/mjcf_model.py:333` —
+  `_GRIPPER_PAD_SOLREF = (0.002, 1.0)`, marked **ESTIMATED** with its
+  reasoning (rubber/TPU over rigid plastic backing: 2 ms time constant,
+  ~500 Hz, k = m/tc^2 ~ 2.5-5e4 N/m for a 0.1-0.2 kg effective mass ->
+  millimetre-class deflection at tens of newtons). Stamped by the same
+  per-geom rewrite as the M17 friction (`_set_gripper_pad_contact`) on the
+  **four pad boxes only**: the derived geoms read
+  `condim="6" friction="1.1 0.05 0.002" solref="0.002 1"`.
+* **Untouched:** the global `<default>`, `overlay.xml:55`, the object's geoms,
+  every other contact. The unit test asserts the pad boxes carry `(0.002, 1.0)`
+  and the jaw shells keep the overlay `(0.01, 1.0)`. Passes.
+
+**Measured (offline replay in the exact derived scene, same method as M17):**
+
+| | M17 (`0.01 1.0`) | M18 (`0.002 1.0`) |
+|---|---|---|
+| peak pad-part normal | 50.9 N | **68.7 N** |
+| peak tangential | 20.5 N | **45.8 N** (ft/fn = 1.10, at the mu cap) |
+| peak penetration | 3.10 mm | **7.09 mm** |
+| part rise | 0.0 mm | **0.0 mm** |
+
+7.09 mm on a 10 mm pad is 70 % compression -- not credible for a rubber pad;
+going stiffer to reach mm-scale penetration would need `solref` << 1 ms. That
+is M18 item 2's "the model, not the number" signal.
+
+**Real stack:** `test_grasp_sequence.py` **1 failed, 17 passed in 180.31 s**.
+Close still stalls on the part and the pad-bearing check passes, but the part
+is still left on its support: drift **0.0709 m / 18.5 deg** (limits 0.015 /
+15; rotation worse than M17's 4.5 deg), world displacement **0.0031 m**
+(need >= 0.10 m). Assertions/tolerances unweakened; no attach-on-close.
+
+**STOP per M18 item 3 (bounded, one attempt used).** No further tuning; no
+pad-geometry change on my own. Build green (19 packages). Full `pixi run test`
+gate not run (green-path only; acceptance red). `scripts/test_baseline.json`
+unchanged.
+
+**Ask (Sisyphus/Jaime):** the pad contact material is no longer the lever. The
+remaining lever is the **grasp model**: the pads are 10 mm tall against the
+part's 20 mm faces and the lift starts with the pads near the face centre;
+either a taller pad / deeper pre-lift engagement (pad geometry -- a #155-scope
+decision, not mine) or a different grasp placement (e.g. a lower pre-lift pad
+height relative to the part) is needed. Alternatively accept as a follow-up
+and re-scope PR-B.
+
+## Loop (resume-8)
+
+- [x] M18 per-pad solref (reasoned, ESTIMATED) + unit test
+- [x] measured penetration / peak forces (offline replay) + real-stack run
+- [x] **STOPPED per M18 item 3**: bounded attempt used, part still not lifted
+- [ ] red-team / test-runner / PR -- acceptance still red (1 failed, 17 passed)

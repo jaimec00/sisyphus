@@ -264,16 +264,17 @@ def test_jaw_joints_carry_the_stabilising_joint_damping():
             == model.dof_damping[model.joint('right_gripper').dofadr[0]])
 
 
-def test_gripper_pad_boxes_carry_explicit_rubber_friction():
-    """The four fingertip pad boxes carry an explicit pad-friction triple.
+def test_gripper_pad_boxes_carry_explicit_rubber_contact():
+    """The four fingertip pad boxes carry an explicit pad contact material.
 
-    Issue #155, RULING M17. The pads are the only geoms that can touch a
-    grasped part (the jaw shell meshes sit behind them: ``|z| >= 0.01 m`` off
-    the grip plane, ``x <= 0.0114 m``), and the grasp must hold by friction.
-    The URDF has no friction field, so ``mjcf_model._set_gripper_pad_friction``
-    stamps the pad box geoms -- and only those: the jaw shell mesh beside each
-    box must keep the overlay default, which is the proof the ``<default>``
-    (inherited by wheels, floor and objects) was not edited.
+    Issue #155, RULINGS M17 (friction, condim) and M18 (solref). The pads are
+    the only geoms that can touch a grasped part (the jaw shell meshes sit
+    behind them: ``|z| >= 0.01 m`` off the grip plane, ``x <= 0.0114 m``),
+    and the grasp must hold by friction. The URDF has no such fields, so
+    ``mjcf_model._set_gripper_pad_contact`` stamps the pad box geoms -- and
+    only those: the jaw shell mesh beside each box must keep the overlay
+    default, which is the proof the ``<default>`` (inherited by wheels, floor
+    and objects) was not edited.
     """
     model = load_mjcf_model()
     for side in ('left', 'right'):
@@ -294,6 +295,13 @@ def test_gripper_pad_boxes_carry_explicit_rubber_friction():
                 model.geom_friction[pad], (1.1, 0.05, 0.002), atol=1e-12)
             # The rotational components only exist for a condim >= 4 contact.
             assert model.geom_condim[pad] == 6
-            # The jaw shell keeps the overlay default (0.4 / 0.02).
+            # M18: the pad is a compliant rubber/TPU contact, 2 ms time
+            # constant; stiffer than (but the same class as) the overlay's
+            # 10 ms soft default.
+            np.testing.assert_allclose(
+                model.geom_solref[pad], (0.002, 1.0), atol=1e-12)
+            # The jaw shell keeps the overlay default (0.4 / 0.02 / 10 ms).
             np.testing.assert_allclose(
                 model.geom_friction[shells[0]], (1.0, 0.4, 0.02), atol=1e-12)
+            np.testing.assert_allclose(
+                model.geom_solref[shells[0]], (0.01, 1.0), atol=1e-12)

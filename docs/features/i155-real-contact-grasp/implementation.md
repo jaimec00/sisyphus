@@ -758,3 +758,93 @@ unchanged (the full `pixi run test` gate was not run: the acceptance test is not
 green; the new `robot_description` test will raise its package count 96 -> 97
 when the gate is next run). `src/robot_description` changes: the pad friction
 only (+ its unit test), all in `mjcf_model.py`/`test/test_mjcf_model.py`.
+
+## 14. Resume-8 (2026-10-19) — RULING M18 per-pad `solref`; bounded attempt exhausted, the part still does not lift
+
+### 14.1 The authorised change
+
+RULING M18 allowed exactly one further out-of-scope edit: the **pad geoms'**
+contact stiffness, and nothing else. Implemented in
+`robot_description/mjcf_model.py`:
+
+* `_GRIPPER_PAD_SOLREF = (0.002, 1.0)` (line 333), stamped by the same
+  per-geom rewrite that carries the M17 friction (`_set_gripper_pad_contact`,
+  formerly `_set_gripper_pad_friction`; called from `_build_merged_mjcf`, so
+  every path carries it). The four pad box geoms in the derived MJCF now read:
+
+  ```
+  <geom size="0.01 0.01 0.005" pos="0.0962 0 ±0.045" type="box"
+        condim="6" friction="1.1 0.05 0.002" solref="0.002 1"/>
+  ```
+
+* **Justified as the pad material, not a tuning knob** (comment in the code):
+  rubber/TPU moulded over the jaw's rigid plastic backing. `solref =
+  (0.002, 1.0)` is a **2 ms** constraint time constant (~500 Hz contact
+  resonance) with critical damping. For E ~ 3-10 MPa over a rigid backing and
+  a ~0.1-0.2 kg effective mass, k = m / tc^2 ~ 2.5-5e4 N/m -- a
+  millimetre-class deflection at the tens-of-newtons pinch load, the right
+  order for rubber/TPU on rigid plastic. **ESTIMATED**, like the other sim
+  constants.
+* **Nothing else touched.** The global `<default>` and `overlay.xml:55`
+  (`solref="0.01 1.0"`) are unchanged; the object's geoms are unchanged; no
+  other sim contact is affected. `test_gripper_pad_boxes_carry_explicit_rubber_contact`
+  asserts both halves: the four pad boxes compile to `(0.002, 1.0)` and the
+  jaw *shell* meshes beside them keep the overlay `(0.01, 1.0)` (which is the
+  proof the default was not edited). Unit test passes.
+
+### 14.2 Measured penetration and peak forces (offline replay, exact derived scene)
+
+Same replay method as the M17 trace (`~/.ros/sisyphus_derived_scene.xml`, the
+file the sim actually loaded in the test run below; same base pose, arm seed
+and jaw preload; zero-tilt vertical pad lift). Per-step contact trace gives:
+
+| | M17 (`solref 0.01 1.0`) | M18 (`solref 0.002 1.0`) |
+|---|---|---|
+| peak pad-part normal force | 50.9 N | **68.7 N** |
+| peak tangential force | 20.5 N | **45.8 N** |
+| peak penetration | 3.10 mm | **7.09 mm** |
+| peak ft/fn | 1.10 (saturated) | **1.10 (saturated)** |
+| part rise | 0.0 mm | **0.0 mm** |
+
+The friction ratio sits exactly at the `mu = 1.1` cap in both cases: the
+contact is **sliding**, and the coefficient is not what limits it. Stiffening
+the constraint raised the normal force and the penetration but did not change
+the outcome: the pads still climb the part's 20 mm-tall faces and off it.
+
+**Implication for M18 item 2.** 7.09 mm of penetration on a 10 mm-thick pad is
+70 % compression under 69 N -- not credible for rubber/TPU over a rigid
+backing. At these effective masses MuJoCo's soft-constraint time constant maps
+to a much lower contact stiffness than the material's k would, so reaching
+mm-scale penetration would need a `solref` well below 1 ms. That is the
+"model, not the number" signal M18 calls out: the residual failure is in the
+grasp geometry / approach, not in a plausible pad stiffness.
+
+### 14.3 The real stack (the gate): unchanged failure, rotation worse
+
+`test_grasp_sequence.py` (full module, this worktree, after `pixi run build`):
+**1 failed, 17 passed in 180.31 s**. The failure is
+`test_grasp_holds_through_lift_and_carry`, unweakened:
+
+* the sequence completed and the close still stalls on the part (the
+  pad-bearing check passes: both pads on opposite faces);
+* drift **0.0709 m / 18.5 deg** (limits 0.015 m / 15 deg) -- translation about
+  the same as M17, rotation **worse** (4.5 -> 18.5 deg: the stiffer contact
+  feeds more reaction into the position-controlled arm);
+* world displacement **0.0031 m** (need >= 0.10 m): the part is left on its
+  support, exactly as in M17.
+
+### 14.4 Stop condition (M18 item 3)
+
+**Bounded attempt used; the part does not lift.** Per M18: no iteration, no
+scope widening to pad geometry, no assertion/tolerance changed, no
+attach-on-close. The measured penetration shows a stiffer pad would not be
+credible, so the remaining lever is the model (pad/face geometry relative to
+the 20 mm part height, or the approach), which is a manager/design decision.
+
+### 14.5 State
+
+`pixi run build` green (19 packages). The pad unit test passes. The acceptance
+module is red (1 failed, 17 passed). The full `pixi run test` gate was **not**
+run (it is the green-path gate; the acceptance test is red). `scripts/test_baseline.json`
+unchanged; on a green gate it would rise `robot_description` 96 -> 97 from the
+pad-contact test.
