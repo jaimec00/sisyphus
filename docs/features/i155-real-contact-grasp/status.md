@@ -772,3 +772,51 @@ and re-scope PR-B.
 - [x] measured penetration / peak forces (offline replay) + real-stack run
 - [x] **STOPPED per M18 item 3**: bounded attempt used, part still not lifted
 - [ ] red-team / test-runner / PR -- acceptance still red (1 failed, 17 passed)
+
+---
+
+## M18 OUTCOME (2026-10-19) — bounded attempt exhausted; STOP (M18 item 3)
+
+Commit `30356b4`. Change exactly as authorised: `mjcf_model.py:333`
+`_GRIPPER_PAD_SOLREF = (0.002, 1.0)`, stamped by the same per-geom rewrite
+(`_set_gripper_pad_contact`) on the **four pad box geoms only**. Derived MJCF:
+`<geom size="0.01 0.01 0.005" pos="0.0962 0 ±0.045" type="box" condim="6"
+friction="1.1 0.05 0.002" solref="0.002 1"/>`. **Untouched:** global `<default>`,
+`overlay.xml:55`, the object's geoms, every other sim contact. Unit test asserts the pad boxes
+compile to `(0.002, 1.0)` and the jaw shells keep the overlay `(0.01, 1.0)`.
+
+**Measured (offline replay, same method as the M17 trace):**
+
+| | M17 `solref 0.01 1.0` | M18 `solref 0.002 1.0` |
+|---|---|---|
+| peak pad-part normal | 50.9 N | **68.7 N** |
+| peak tangential | 20.5 N | **45.8 N** |
+| peak ft/fn | 1.10 | **1.10 (exactly the mu cap -> sliding)** |
+| peak penetration | 3.10 mm | **7.09 mm** |
+| part rise | 0.0 mm | **0.0 mm** |
+
+**Plausibility: FAILS.** 7.09 mm penetration on a 10 mm pad = 70 % compression under 69 N is not
+credible for rubber/TPU over rigid plastic; reaching mm-scale penetration would need a `solref`
+time constant far below 1 ms. That is M18 item 2's "the model, not the number" signal.
+
+**Real stack:** `test/test_grasp_sequence.py` -> **1 failed, 17 passed (180 s)**; drift
+**0.0709 m / 18.5 deg** (limits 0.015 m / 15 deg; rotation is worse than M17's 4.5 deg — the
+stiffer contact feeds more reaction into the position-controlled arm); displacement **0.0031 m**
+(need >= 0.10). Assertions/tolerances unweakened; no attach-on-close. `pixi run build` green
+(19 pkgs). Full gate NOT run (acceptance red). `scripts/test_baseline.json` unchanged today.
+
+**Diagnosis (for the next ruling):** not the pad material. The grasp MODEL is binding —
+**10 mm pads against the part's 20 mm faces**, with the lift starting near the face centre: the
+pads have only ~18 mm of engagement to climb before they run off the top edge, and the contact
+sits at the friction cap (ft/fn = mu exactly) while the part still does not rise. Levers not in
+this PR: **pad geometry** (taller/deeper pads), a different **grasp placement/approach**, or
+re-scope PR-B with this as a documented follow-up.
+
+## Loop (final)
+
+- [x] prerequisite check, context-explorer, rulings R1-R10
+- [x] implementer r1-r8 (jaw blocker fixed upstream; real contact achieved; pad friction M17;
+      per-pad solref M18)
+- [ ] red-team / test-runner — not run: the acceptance test is red
+- [ ] PR — not opened: the branch cannot be green
+- [x] **STOPPED per M18 item 3 (bounded one attempt exhausted) — reporting**
