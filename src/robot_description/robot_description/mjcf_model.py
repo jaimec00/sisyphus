@@ -308,6 +308,30 @@ def _splice_overlay(base_mjcf: str, root_blocks: str, head_camera_block: str,
 _GRIPPER_PAD_FRICTION = (1.1, 0.05, 0.002)
 _GRIPPER_PAD_CONDIM = 6
 
+#: How far each pad box is rotated about the jaw's hinge axis so that its
+#: **face is parallel to the grip axis** at the opening the grasp closes at,
+#: degrees. Issue #155, RULING M20.
+#:
+#: This is a **modelling correction, not a tuning knob.** The jaws are hinged
+#: plates: the pad box is the jaw's inner face, and in the derived MJCF its box
+#: axes are the jaw body's axes, so the pad face rotates *with* the hinge. At
+#: the 20 mm opening the grasp uses (``robot_moveit.grasp_sequence._jaw_gap(
+#: -0.10) = 0.0197 m``) each pad face therefore sits **5.69 deg** off the axis
+#: the pads separate along (measured in the compiled model), so the two plates
+#: form a V that opens toward the fingertips and the part is squeezed down it
+#: instead of being pinched flat. A real SO-101-class fingertip pad is a
+#: compliant pad *mounted flat against the jaw's inner face*, and its contact
+#: face is what the workpiece meets -- so the face should follow the grip axis,
+#: not the rotating hinge. 5.7 deg is the hinge angle at that opening:
+#: **ESTIMATED** like the other sim constants, and derived from the URDF's own
+#: pad lever (pivot 0.05 m, reach 0.0962 m).
+#:
+#: Only the pad box's *orientation* changes: its size, position, material
+#: (M17) and contact softness (M19) are untouched, the jaw shell mesh is
+#: untouched, and because the rotation is about the pad's own centre the
+#: closed-gap aperture at that centre is unchanged.
+_GRIPPER_PAD_FACE_ANGLE_DEG = 5.7
+
 #: **Contact stiffness is NOT overridden** (issue #155, RULING M19 -- the M18
 #: per-pad ``solref = (0.002, 1.0)`` attempt is reverted). A 2 ms time
 #: constant made the pad/part pair stiffer than plausible rubber: it measured
@@ -330,6 +354,17 @@ _GRIPPER_JAW_BODY_RE = re.compile(
 _GEOM_TAG_RE = re.compile(r'<geom\b[^>]*/>')
 
 
+def _pad_face_quat(sign: float) -> str:
+    """Return the pad geom ``quat`` (MuJoCo ``w x y z``) for one jaw.
+
+    A rotation of ``sign * _GRIPPER_PAD_FACE_ANGLE_DEG`` about the jaw's local
+    ``+y`` -- the hinge axis -- which turns the pad's box so its face is
+    perpendicular to the direction the pads separate along (RULING M20).
+    """
+    half = math.radians(sign * _GRIPPER_PAD_FACE_ANGLE_DEG) / 2.0
+    return '%.8g 0 %.8g 0' % (math.cos(half), math.sin(half))
+
+
 def _set_gripper_pad_friction(merged: str) -> str:
     """Give the four gripper pad boxes explicit rubber-on-plastic friction.
 
@@ -349,19 +384,26 @@ def _set_gripper_pad_friction(merged: str) -> str:
     friction = ' '.join('%g' % value for value in _GRIPPER_PAD_FRICTION)
     rewritten = 0
 
-    def _rewrite_geom(match: 're.Match') -> str:
-        nonlocal rewritten
-        tag = match.group(0)
-        if 'type="box"' not in tag:
-            return tag
-        rewritten += 1
-        tag = re.sub(r'\s+(?:condim|friction)="[^"]*"', '', tag)
-        return ('%s condim="%d" friction="%s"/>'
-                % (tag[:-2].rstrip(), _GRIPPER_PAD_CONDIM, friction))
+    def _rewrite_geom(sign: float):
+        def rewrite(match: 're.Match') -> str:
+            nonlocal rewritten
+            tag = match.group(0)
+            if 'type="box"' not in tag:
+                return tag
+            rewritten += 1
+            tag = re.sub(r'\s+(?:condim|friction|quat)="[^"]*"', '', tag)
+            return ('%s condim="%d" friction="%s" quat="%s"/>'
+                    % (tag[:-2].rstrip(), _GRIPPER_PAD_CONDIM, friction,
+                       _pad_face_quat(sign)))
+        return rewrite
 
     def _rewrite_body(match: 're.Match') -> str:
-        inner = _GEOM_TAG_RE.sub(_rewrite_geom, match.group(2))
-        return match.group(1) + inner + match.group(3)
+        head = match.group(1)
+        # The two jaws are mirrored: each pad is rotated the other way about
+        # the hinge so that both faces end up parallel to the grip axis.
+        sign = -1.0 if '_lower_jaw_link' in head else 1.0
+        inner = _GEOM_TAG_RE.sub(_rewrite_geom(sign), match.group(2))
+        return head + inner + match.group(3)
 
     out = _GRIPPER_JAW_BODY_RE.sub(_rewrite_body, merged)
     if rewritten != 4:

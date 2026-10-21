@@ -47,6 +47,8 @@ rulings R-PR8b-6/11/12):
    driven command via the URDF <mimic> tag.
 """
 
+import math
+
 import mujoco
 import numpy as np
 
@@ -262,6 +264,51 @@ def test_jaw_joints_carry_the_stabilising_joint_damping():
     # Left and right are the same mechanism (mirrored macro), so the term agrees.
     assert (model.dof_damping[model.joint('left_gripper').dofadr[0]]
             == model.dof_damping[model.joint('right_gripper').dofadr[0]])
+
+
+def test_gripper_pad_faces_follow_the_grip_axis():
+    """RULING M20: each pad FACE is parallel to the axis the pads separate along.
+
+    The jaws are hinged, so a pad whose box axes are the jaw body's axes turns
+    *with* the hinge: at the 20 mm opening each face sat 5.69 deg off the
+    separation axis, and the two plates formed a V that squeezed a part down it
+    instead of pinching it (issue #155, measured slide 0.5-0.7 mm per mm of pad
+    rise). ``mjcf_model`` therefore rotates each pad box about the hinge by
+    ``_GRIPPER_PAD_FACE_ANGLE_DEG`` -- without touching its size, position,
+    material or the jaw shell.
+    """
+    model = load_mjcf_model()
+    data = mujoco.MjData(model)
+    opening = -0.10                     # _jaw_gap(-0.10) = 0.0197 m
+    for pan in ('right_gripper', 'right_gripper_mirror'):
+        data.qpos[model.joint(pan).qposadr[0]] = (
+            opening if pan == 'right_gripper' else -opening)
+    mujoco.mj_kinematics(model, data)
+    pads = {}
+    for jaw in ('upper', 'lower'):
+        body = model.body('right_gripper_%s_jaw_link' % jaw).id
+        geom = [g for g in range(model.ngeom)
+                if model.geom_bodyid[g] == body
+                and model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX][0]
+        pads[jaw] = (data.geom_xpos[geom].copy(),
+                     data.geom_xmat[geom].reshape(3, 3)[:, 2].copy(),
+                     model.geom_quat[geom])
+    axis = pads['upper'][0] - pads['lower'][0]
+    axis /= np.linalg.norm(axis)
+    for jaw in ('upper', 'lower'):
+        normal = pads[jaw][1]
+        off = math.degrees(math.acos(min(1.0, abs(float(normal @ axis)))))
+        assert off < 1.0, (
+            '%s pad face is %.2f deg off the grip axis; the M20 correction did '
+            'not apply' % (jaw, off))
+    # The correction is the hinge angle at that opening, mirrored per jaw.
+    half = math.radians(5.7) / 2.0
+    np.testing.assert_allclose(pads['upper'][2], (math.cos(half), 0.0,
+                                                  math.sin(half), 0.0),
+                               atol=1e-6)
+    np.testing.assert_allclose(pads['lower'][2], (math.cos(half), 0.0,
+                                                  -math.sin(half), 0.0),
+                               atol=1e-6)
 
 
 def test_gripper_pad_boxes_carry_explicit_rubber_contact():

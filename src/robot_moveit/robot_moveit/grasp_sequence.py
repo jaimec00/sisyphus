@@ -248,28 +248,30 @@ CLOSE_AIM_ANGLE = -0.10
 #: = 0.150215 at the thin-axis contact angle.
 PAD_MID_OFFSET = (0.150215, 0.03337, 0.0)
 
-#: Offsets for the other stages. ``PRE_GRASP_OFFSET`` is from
-#: ``GRASP_TARGET``; ``LIFT_OFFSET``/``CARRY_OFFSET`` are from the **measured**
-#: pads' midpoint after the close (see ``measure_lift_origin`` in
-#: :meth:`grasp_and_carry`), because that is the point the part is actually
-#: hanging from. Every point is inside the constrained search's feasible set
-#: with the measured orientation preserved to within a few degrees (probed
-#: offset by offset: -0.12 m in x is NOT reachable at this height, -0.10 m is),
-#: and ``CARRY_OFFSET`` moves the object ~0.112 m from where it was picked --
-#: past acceptance 2's 0.10 m.
+#: Where the arm goes before it descends onto the part, from ``GRASP_TARGET``.
+#: The lift and the carry are *not* written here: every leg of them is measured
+#: from the pads' **measured** midpoint (see :data:`LIFT_STEPS`), because that
+#: is the point the part is actually hanging from. The offsets are inside the
+#: constrained search's feasible set with the measured orientation preserved to
+#: within a few degrees (probed offset by offset: -0.12 m in x is NOT reachable
+#: at this height, -0.10 m is).
 PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
-LIFT_OFFSET = (0.0, 0.0, 0.05)
-CARRY_OFFSET = (-0.10, 0.0, 0.06)
 
-#: The lift/carry are walked in short legs (see ``grasp_and_carry``): absolute
-#: heights for the lift and absolute x offsets at the lifted height for the
-#: carry. ~20-25 mm per leg is inside what the orientation-holding local solve
-#: can reach from the pose the arm is actually at (measured: a single 60 mm leg
-#: stalled at 27.9 mm and fell back to the tilting global grid, and 33 mm carry
-#: legs left the arm 15 mm short on the last one -- which it paid for by taking
-#: a different wrist branch).
-LIFT_STEPS = (0.017, 0.034, 0.05)
-CARRY_STEPS = (-0.025, -0.05, -0.075, -0.10)
+#: The lift/carry are walked in short legs (see ``grasp_and_carry``), each one
+#: measured from where the pads *are*: three 17 mm legs lift 51 mm, four 25 mm
+#: legs carry 100 mm, whatever the position servos sagged on the way. Two
+#: measured reasons for both halves of that:
+#:
+#: * a single long goal cannot keep the pinch orientation -- a 60 mm leg stalled
+#:   at 27.9 mm and fell back to the global grid, whose winner tilted the wrist
+#:   12 deg (resume-7);
+#: * a leg does **not** deliver what it asks (measured, RULING M20 run: a 17 mm
+#:   leg delivered 14 mm), so goals accumulated from one origin drift from the
+#:   pads. By the last lift leg the goal was 14 mm above the pads, and the first
+#:   carry leg then climbed those 14 mm in one go -- 10 mm of extra vertical
+#:   motion that slid the part 34 mm out of the pinch in a single leg.
+LIFT_STEPS = (0.017, 0.017, 0.017)
+CARRY_STEPS = (0.025, 0.025, 0.025, 0.025)
 
 #: Jaw angles. Fully open is the joint's lower limit. The jaws are hinged
 #: plates: at any opening the two pad faces splay by the jaw angle, so the part's
@@ -358,16 +360,17 @@ CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 #: started with, radians. Kept tight: the pads are flat plates and the part is
 #: held between them, so a tilted wrist is a wedge, not a pinch.
 #:
-#: **2 deg, not 5 (issue #155 resume-11, measured).** 5 deg is per leg and the
-#: lift is three legs, so the budget accumulates: the measured jaw-axis elevation
-#: went 10.3 deg -> 17.7 deg over the lift, i.e. 7 deg of tool tilt, and the part
-#: slid down between the plates at 0.5 mm per mm of pad rise while the tilt grew
-#: (it rode the pads perfectly for the first leg, then lost 7 mm, then 13 mm).
-#: A hinged plate's splay is the wedge; adding tilt to it opens the wedge further.
-#: The pads' own splay at the 20 mm grip is 5.7 deg, so the total stays under
-#: ~8 deg. The alignment servo leaves this disabled (0): it corrects position and
-#: must stay free to re-orient.
-GRIP_ORIENTATION_HOLD_RAD = 0.03490658503988659  # 2 deg
+#: 2 deg was tried (issue #155 resume-11) on the theory that the accumulated
+#: tool tilt was part of the slide; it was not -- the slide rate and the outcome
+#: were unchanged -- and it measurably **starved the carry**: each leg stalled
+#: 10-18 mm short of its x target (41 mm of the 100 mm asked), because the hold
+#: is what the local descent trades against translation in that direction. So it
+#: is back to 5 deg, the value the earlier rounds verified reaches -0.10 m in x.
+#: The pads' own splay is corrected by RULING M20 (the pad faces are parallel to
+#: the grip axis), so there is less wedge for the tilt to open. The alignment
+#: servo leaves this disabled (0): it corrects position and must stay free to
+#: re-orient.
+GRIP_ORIENTATION_HOLD_RAD = 0.08726646259971647  # 5 deg
 
 #: How long the pinch settles before the arm moves (R2(b)).
 DWELL_S = 2.0
@@ -1618,8 +1621,18 @@ class GraspSequencer:
             # never left its support. Anchoring on the measured pads makes the
             # +z ramp and the -x carry the physical motion the acceptance is
             # about.
-            lift_origin = self._stage(
-                result, 'measure_lift_origin', self.pad_midpoint_world)
+            # The lift's origin is recorded for the audit trail; the legs then
+            # re-measure, so no goal is accumulated from it (see LIFT_STEPS).
+            self._stage(result, 'measure_lift_origin', self.pad_midpoint_world)
+            #: Each leg is measured from where the pads *are*, not accumulated
+            #: from one origin. Measured (issue #155, RULING M20 run): a 17 mm
+            #: leg delivered 14 mm, so by the last leg the goal was 14 mm above
+            #: the pads -- and the first carry leg then climbed those 14 mm in
+            #: one go, which is 10 mm of extra rise that slid the part 34 mm out
+            #: of the pinch. Anchoring each leg on the measured pads makes the
+            #: commanded motion the physical motion: three 17 mm legs are 51 mm
+            #: of lift, four 25 mm legs are 100 mm of carry, whatever the servos
+            #: sagged on the way.
             # The lift and carry are walked in a few short legs, each a fresh
             # seeded plan from the pose the arm is actually holding. One long
             # goal cannot keep the pinch orientation: a single 60 mm lift asks
@@ -1633,17 +1646,16 @@ class GraspSequencer:
                 self._stage(
                     result, 'lift_%d' % index,
                     lambda height=height: self._move_preserving_grip(
-                        _offset(lift_origin, (0.0, 0.0, height)),
+                        _offset(self.pad_midpoint_world(), (0.0, 0.0, height)),
                         velocity_scaling=LIFT_VELOCITY_SCALING,
                         acceleration_scaling=LIFT_ACCELERATION_SCALING))
             self._stage(result, 'trace_after_lift',
                         lambda: self._trace('after_lift'))
-            for index, x_offset in enumerate(CARRY_STEPS):
+            for index, x_step in enumerate(CARRY_STEPS):
                 self._stage(
                     result, 'carry_%d' % index,
-                    lambda x_offset=x_offset: self._move_preserving_grip(
-                        _offset(lift_origin,
-                                (x_offset, 0.0, LIFT_OFFSET[2])),
+                    lambda x_step=x_step: self._move_preserving_grip(
+                        _offset(self.pad_midpoint_world(), (-x_step, 0.0, 0.0)),
                         velocity_scaling=LIFT_VELOCITY_SCALING,
                         acceleration_scaling=LIFT_ACCELERATION_SCALING))
             self._stage(result, 'settle', lambda: self._spin(1.0))
