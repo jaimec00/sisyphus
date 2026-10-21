@@ -21,8 +21,12 @@ The three claims, and where each is checked:
   changes, and its world height falls back to the support pad.
 * **acceptance 2** -- the object tracks the gripper: its pose in the
   ``right_gripper_base_link`` frame, captured after the close settles, is
-  maintained through the lift and carry within 15 mm and 15 deg, **and** the
-  object actually travelled with the gripper (>= 0.10 m from its fixture pose).
+  maintained through the lift and carry within 15 mm, **and** the object
+  actually travelled with the gripper (>= 0.10 m from its fixture pose), and
+  the object's **own** rotation in the world stays within 15 deg. That last one
+  is measured on the part, not inferred from the gripper: the diagnosis for
+  #155 found the old check reporting a 17.5 deg "part rotation" that was the
+  gripper turning while the part had moved at most 2.7 deg.
   The measured maxima are printed and asserted here; the manager's numbers are
   in R6.
 * **acceptance 3** -- no attach-on-close anywhere in the path
@@ -78,6 +82,12 @@ GRASP_DOMAIN_BASE = 140
 MAX_RELATIVE_DRIFT_M = 0.015
 MAX_RELATIVE_DRIFT_DEG = 15.0
 MIN_OBJECT_DISPLACEMENT_M = 0.10
+#: The rotation the acceptance is actually about: the part's **own** rotation
+#: in the world across the lift + carry (see
+#: ``GraspResult.part_rotation_deg``). Same 15 deg bound, applied to the right
+#: body -- the gripper-frame number in ``MAX_RELATIVE_DRIFT_DEG`` is kept as the
+#: slip diagnostic R6 also asks for.
+MAX_PART_ROTATION_DEG = 15.0
 
 #: The sim's derived MJCF (written by ``mujoco.launch.py`` at launch time) --
 #: the artifact acceptance 3's evidence is read from.
@@ -249,11 +259,15 @@ def test_grasp_holds_through_lift_and_carry(observation):
 
     Three assertions, each with its own failure mode:
 
-    1. every stage of the sequence completed (a goal that will not plan, a
-       service that never answered -- the audit trail says which);
-    2. the object's pose **in the gripper frame** moved by no more than 15 mm /
-       15 deg between the settled close and the end of the carry (R6) -- a slip
-       or a drop shows up here directly;
+    1. every stage of the sequence completed, and every **verdict** passed (a
+       goal that will not plan, a service that never answered, a close that
+       never stalled on anything, a part that never came along -- the audit
+       trail says which; a sequence that only reports "the goals planned" is
+       not a grasp);
+    2. the object's pose **in the gripper frame** moved by no more than 15 mm
+       and the object's **own** world rotation by no more than 15 deg between
+       the settled close and the end of the carry (R6) -- a slip or a drop
+       shows up in the first, the part turning in the jaws in the second;
     3. the object genuinely went along: its world displacement from the fixture
        pose is >= 0.10 m, and it is still well above the support pad it was
        resting on (so "held" cannot be satisfied by having left it behind).
@@ -289,16 +303,29 @@ def test_grasp_holds_through_lift_and_carry(observation):
         'relative-pose measurements missing:\n%s' % _stage_report(result))
 
     delta = result.relative_delta()
+    part_rotation = result.part_rotation_deg()
+    assert part_rotation is not None, (
+        'the part\'s own rotation was never measured:\n%s'
+        % _stage_report(result))
+    rise = (result.object_pose_after_carry[0][2]
+            - result.object_pose_after_close[0][2])
     print('[i155-grasp] object in the gripper frame: after close '
           '%.4f m / %.1f deg; after carry %.4f m / %.1f deg; drift '
-          '%.4f m / %.1f deg; world displacement %.4f m; sequence %.1f s'
+          '%.4f m / %.1f deg; part world rotation %.1f deg; part rise '
+          '%.4f m; world displacement %.4f m; sequence %.1f s'
           % (after_close[0], after_close[1], after_carry[0], after_carry[1],
-             delta[0], delta[1], result.object_displacement() or 0.0,
-             observation['seconds']))
+             delta[0], delta[1], part_rotation, rise,
+             result.object_displacement() or 0.0, observation['seconds']))
     assert delta[0] <= MAX_RELATIVE_DRIFT_M, (
         'the object moved %.4f m in the gripper frame through lift+carry '
         '(limit %.3f m): it was not held by friction'
         % (delta[0], MAX_RELATIVE_DRIFT_M))
+    # The part's own rotation -- the gripper-frame number below moves when the
+    # *gripper* turns, which is the measurement bug the diagnosis found.
+    assert part_rotation <= MAX_PART_ROTATION_DEG, (
+        'the part itself rotated %.1f deg in the world through lift+carry '
+        '(limit %.0f deg): it was not held rigidly'
+        % (part_rotation, MAX_PART_ROTATION_DEG))
     assert delta[1] <= MAX_RELATIVE_DRIFT_DEG, (
         'the object rotated %.1f deg in the gripper frame through lift+carry '
         '(limit %.0f deg)' % (delta[1], MAX_RELATIVE_DRIFT_DEG))
@@ -401,14 +428,18 @@ def test_jaw_gap_matches_the_part_axes_the_close_is_tuned_for():
     """``_jaw_gap`` pins the pad opening the close's angles are chosen against.
 
     The close's constants are only meaningful if the gap they produce is the
-    part they claim to grip: 0 when the jaws are shut, ~0.02 m at
-    ``CLOSE_MAX_CLOSE_RAD`` (the thinnest part this should grip, and the floor
-    the overtravel is clamped to) and ~0.05 m at the remote's 50 mm axis. A gap
-    that disagreed with the part would make the overtravel drive the pads
-    through it.
+    part they claim to grip: 0 when the jaws are shut, ~0.0197 m at
+    ``CLOSE_AIM_ANGLE`` (the remote's 0.02 m thin axis -- what is gripped, and
+    the angle the pads first touch it at), ~0.0088 m at ``CLOSE_MAX_CLOSE_RAD``
+    (as far closed as the overtravel may command, so the pads can never be told
+    to close past a 9 mm gap) and ~0.0506 m at -0.25 rad (the 0.05 m axis the
+    earlier rounds gripped, which put the plates 27.4 deg apart on the part's
+    edges). A gap that disagreed with the part would make the overtravel drive
+    the pads through it.
     """
     assert gs._jaw_gap(0.0) == pytest.approx(0.0, abs=1e-12)
-    assert gs._jaw_gap(gs.CLOSE_MAX_CLOSE_RAD) == pytest.approx(0.0197, abs=5e-4)
+    assert gs._jaw_gap(gs.CLOSE_AIM_ANGLE) == pytest.approx(0.0197, abs=5e-4)
+    assert gs._jaw_gap(gs.CLOSE_MAX_CLOSE_RAD) == pytest.approx(0.0088, abs=5e-4)
     assert gs._jaw_gap(-0.25) == pytest.approx(0.0506, abs=5e-4)
     # Opening is monotone in |q|: a gap that turned round would make "still
     # clear of the part" and "already through it" the same sign.
@@ -511,27 +542,105 @@ def test_grip_yaw_puts_the_part_axis_on_the_measured_jaw_axis():
         assert part_y == pytest.approx(expected, abs=1e-9)
 
 
-def test_grip_geometry_fixture_pose_is_flat_and_centred_on_the_pads():
-    """The fixture pose the measurement implies: flat, on the pads, on the axis.
+def test_grip_geometry_fixture_pose_stands_the_part_on_its_thin_axis():
+    """The fixture pose the measurement implies: centred, rolled upright.
 
     This is the fix the pinch actually needs -- the part is placed where the
-    gripper measurably *is*, not where the FK search claims it will be -- so the
-    derivation is pinned here without a robot: the centre is the measured pad
-    midpoint and the quaternion is yaw-only (the part keeps lying flat, which is
-    what lets its own derived support pad hold it at that height).
+    gripper measurably *is*, and it is presented to the jaws across its **thin**
+    axis: the pads' measured separation axis becomes the part's local ``z``
+    (0.02 m, the hinge-splay angle that made the 0.05 m grip an edge grip) and
+    the part's local ``y`` becomes vertical, so the pads press its 50 mm-tall
+    0.18 x 0.05 faces. Pinned here without a robot: the rotation is the yaw that
+    puts local ``+y`` on the jaw axis, composed with a 90 deg roll about the
+    part's own ``x``.
     """
     geometry = gs.GripGeometry(midpoint=(0.2576, -0.2477, 0.6688),
-                               jaw_axis=(0.1798, 0.9578, -0.2241),
+                               jaw_axis=(0.1798, 0.9578, 0.0),
                                upper_pad=(0.28, -0.15, 0.68),
                                lower_pad=(0.23, -0.34, 0.66))
     (position, quaternion) = geometry.fixture_pose()
     assert position == pytest.approx((0.2576, -0.2477, 0.6688))
-    assert quaternion[0] == pytest.approx(0.0)
-    assert quaternion[1] == pytest.approx(0.0)
-    yaw = gs.grip_yaw(geometry.jaw_axis)
-    assert quaternion[2] == pytest.approx(math.sin(yaw / 2.0))
-    assert quaternion[3] == pytest.approx(math.cos(yaw / 2.0))
+    rotation = gs._quaternion_matrix(quaternion)
+    # local +y is world up: the part stands, its 0.05 m axis vertical.
+    assert rotation[:, 1] == pytest.approx([0.0, 0.0, 1.0], abs=1e-9)
+    # local +z (the 0.02 m thin axis) is horizontal, on the jaw axis.
+    horizontal = (0.1798 / math.hypot(0.1798, 0.9578),
+                  0.9578 / math.hypot(0.1798, 0.9578), 0.0)
+    assert rotation[2, 2] == pytest.approx(0.0, abs=1e-12)
+    assert rotation[:, 2] == pytest.approx(
+        (-horizontal[0], -horizontal[1], 0.0), abs=1e-9)
+    # ... and the part is square on the pads: local x is the cross product.
+    assert rotation[:, 0] == pytest.approx(
+        (horizontal[1], -horizontal[0], 0.0), abs=1e-9)
     assert geometry.as_dict()['midpoint'] == [0.2576, -0.2477, 0.6688]
+
+
+def test_shipped_fixture_presents_the_remote_across_its_thin_axis():
+    """The shipped fixture stands the `remote` so its 0.02 m axis faces the jaws.
+
+    The orientation is not a preference: the pads are hinged plates, so the
+    opening needed is the part's thickness across the grip, and 0.02 m gives
+    11.5 deg of splay against 0.05 m's 27.4 deg. The document also has to stay
+    consistent with the physical geometry the sim materializes -- the part's
+    local ``y`` (0.05 m) vertical, its local ``z`` (0.02 m) horizontal -- or the
+    grip the sequence aims at is not the grip the sim presents.
+    """
+    document = fixture_document()
+    remote = document.find_object(gs.OBJECT_ID)
+    orientation = remote.pose.orientation
+    rotation = gs._quaternion_matrix((orientation.x, orientation.y,
+                                      orientation.z, orientation.w))
+    # local y vertical (the part stands on a 0.18 x 0.02 m face)
+    assert rotation[2, 1] == pytest.approx(1.0, abs=1e-6)
+    # local z -- the 0.02 m thin axis -- horizontal: that is the grip axis.
+    assert rotation[2, 2] == pytest.approx(0.0, abs=1e-6)
+    assert math.hypot(rotation[0, 2], rotation[1, 2]) == pytest.approx(
+        1.0, abs=1e-6)
+    # Its vertical half-extent is therefore the 0.025 m half of the 0.05 m axis.
+    half = (0.09, 0.025, 0.01)
+    assert abs(rotation[2, :]) @ half == pytest.approx(0.025, abs=1e-6)
+
+
+def test_pad_bearing_accepts_a_grip_across_the_thin_axis():
+    """Both plates on the part's 0.18 x 0.05 m faces is bearing, too.
+
+    The part is rolled upright -- its local ``z`` (0.02 m) horizontal -- and the
+    pads press its two wide faces, whose half-height is 0.025 m. A bearing test
+    that only knew the flat pose would call a correct thin-axis grip a miss.
+    """
+    (_, quaternion) = gs.GripGeometry(
+        midpoint=(0, 0, 0), jaw_axis=(0.0, 1.0, 0.0),
+        upper_pad=(0, 0, 0), lower_pad=(0, 0, 0)).fixture_pose()
+    part = ((0.0, 0.0, 0.0), quaternion)
+    # The pinch axis is local z (world y here); the plates sit just outside
+    # +-0.01 m, a plate thickness apart, and well inside the 0.18 x 0.05 m face.
+    bears, report = gs.pad_bearing((0.0, 0.013, 0.0), (0.0, -0.013, 0.0), part,
+                                   pinch_axis=(0.0, 1.0, 0.0))
+    assert bears, report
+    assert report['pinch_index'] == 2
+    assert report['axis_alignment'] == pytest.approx(1.0, abs=1e-9)
+    assert all(entry['over_face'] and entry['over_length']
+               for entry in report['pads'])
+
+
+def test_pad_bearing_rejects_a_grip_that_misses_the_face_plane():
+    """A pinch axis tilted off the part's face is an edge grip, not a face one.
+
+    13 deg off the face normal is what the old 0.05 m grip gave (the two hinged
+    plates 27.4 deg apart): the pads touch the part on its edges, and the contact
+    normal carries the downward component the diagnosis measured. The bearing
+    check reports the alignment so the log says so.
+    """
+    (_, quaternion) = gs.GripGeometry(
+        midpoint=(0, 0, 0), jaw_axis=(0.0, 1.0, 0.0),
+        upper_pad=(0, 0, 0), lower_pad=(0, 0, 0)).fixture_pose()
+    part = ((0.0, 0.0, 0.0), quaternion)
+    tilt = math.radians(13.0)
+    axis = (math.sin(tilt), math.cos(tilt), 0.0)
+    bears, report = gs.pad_bearing((0.0, 0.013, 0.0), (0.0, -0.013, 0.0), part,
+                                   pinch_axis=axis)
+    assert not bears
+    assert report['axis_alignment'] < 0.99
 
 
 def test_pad_bearing_accepts_a_part_between_both_plates():

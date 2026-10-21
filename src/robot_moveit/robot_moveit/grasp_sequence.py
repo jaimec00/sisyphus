@@ -215,14 +215,28 @@ PREFER_ORIENTATION = (-0.542888, 0.561565, 0.362414, 0.508501)
 #: :data:`PAD_MID_OFFSET`, so every point it asks for is measured where the
 #: fingers are). It is the `remote`'s centre: the part has to end up between the
 #: pads, so the pads go to the part.
-GRASP_TARGET = (0.25156, -0.24619, 0.65888)
+#:
+#: Measured, not guessed: the shipped fixture stands the part on its
+#: 0.18 x 0.02 m edge (see :data:`REMOTE_DIMS`), so its centre settles 0.025 m
+#: above the support its fixture pose implies -- the fixture's z is 0.65273 and
+#: the derived support pad's top is 0.64273, so the part comes to rest at
+#: 0.66773. (The fixture is authored 15 mm low on purpose: the pad is derived
+#: from the *unrotated* half-extent, so a standing part starts 15 mm inside it
+#: and is pushed back out; measured in the derived scene, it settles upright,
+#: 0.3 deg off, at exactly that height. Making the derivation
+#: orientation-aware is in ``robot_description`` -- outside this PR's paths.)
+#: 0.66773 is the height the constrained search demonstrably reaches, so the
+#: lift (+0.06) and carry still end where earlier rounds verified the arm can
+#: go.
+GRASP_TARGET = (0.25267, -0.25578, 0.66773)
 
 #: The jaw angle the alignment aims the pads at. The pads only *contact* the
-#: part at the walk-in's stop angle (~-0.27 for a 50 mm part), and the pad
-#: midpoint slides ~4.7 mm along the grip axis between -0.1 and -0.28, so aiming
-#: at a nominal "close angle" instead would leave a few millimetres of vertical
-#: bias exactly where the pinch has to be symmetric.
-CLOSE_AIM_ANGLE = -0.28
+#: part at the walk-in's stop angle, and the pad midpoint slides several
+#: millimetres along the grip axis between an open angle and the contact one, so
+#: aiming at a nominal "close angle" instead would leave a vertical bias exactly
+#: where the pinch has to be symmetric. The remote's thin axis is 0.02 m, and
+#: ``_jaw_gap(-0.10)`` is 0.0197 m -- the angle the pads touch it at.
+CLOSE_AIM_ANGLE = -0.10
 
 #: The pads' midpoint in the goal-link frame at :data:`CLOSE_AIM_ANGLE` (i.e.
 #: where the fingers will be when they contact). Derived from the URDF's gripper
@@ -230,8 +244,9 @@ CLOSE_AIM_ANGLE = -0.28
 #: fingertip box ``(grip_reach - pivot_x, 0, +-tip_z/2)`` out along the jaw, so
 #: the midpoint is ``(pivot_x + 0.0962*cos(q) - 0.045*sin(q), tuck, 0)``.
 #: ``pad_midpoint``'s unit test pins exactly this against the URDF's closed-jaw
-#: reference (0.1462, 0.03337, 0).
-PAD_MID_OFFSET = (0.154897, 0.03337, 0.0)
+#: reference (0.1462, 0.03337, 0): 0.05 + 0.0962*cos(-0.10) + 0.045*sin(0.10)
+#: = 0.150215 at the thin-axis contact angle.
+PAD_MID_OFFSET = (0.150215, 0.03337, 0.0)
 
 #: Offsets for the other stages. ``PRE_GRASP_OFFSET`` is from
 #: ``GRASP_TARGET``; ``LIFT_OFFSET``/``CARRY_OFFSET`` are from the **measured**
@@ -240,42 +255,51 @@ PAD_MID_OFFSET = (0.154897, 0.03337, 0.0)
 #: hanging from. Every point is inside the constrained search's feasible set
 #: with the measured orientation preserved to within a few degrees (probed
 #: offset by offset: -0.12 m in x is NOT reachable at this height, -0.10 m is),
-#: and ``CARRY_OFFSET`` moves the object ~0.117 m from where it was picked --
+#: and ``CARRY_OFFSET`` moves the object ~0.112 m from where it was picked --
 #: past acceptance 2's 0.10 m.
 PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
-LIFT_OFFSET = (0.0, 0.0, 0.06)
+LIFT_OFFSET = (0.0, 0.0, 0.05)
 CARRY_OFFSET = (-0.10, 0.0, 0.06)
 
 #: The lift/carry are walked in short legs (see ``grasp_and_carry``): absolute
 #: heights for the lift and absolute x offsets at the lifted height for the
-#: carry. ~30 mm per leg is inside what the orientation-holding local solve can
-#: reach from the pose the arm is actually at (measured: a single 60 mm leg
-#: stalled at 27.9 mm and fell back to the tilting global grid).
-LIFT_STEPS = (0.02, 0.04, 0.06)
-CARRY_STEPS = (-0.0334, -0.0667, -0.10)
+#: carry. ~20-25 mm per leg is inside what the orientation-holding local solve
+#: can reach from the pose the arm is actually at (measured: a single 60 mm leg
+#: stalled at 27.9 mm and fell back to the tilting global grid, and 33 mm carry
+#: legs left the arm 15 mm short on the last one -- which it paid for by taking
+#: a different wrist branch).
+LIFT_STEPS = (0.017, 0.034, 0.05)
+CARRY_STEPS = (-0.025, -0.05, -0.075, -0.10)
 
-#: Jaw angles. Fully open is the joint's lower limit; the remote is 0.05 m
-#: across, so the pads first touch it at about -0.25 rad. The close is *not* a
-#: single command to a fixed angle -- see :meth:`GraspSequencer.close_on_object`,
-#: which walks the jaws in until they stall on the object and then holds a
-#: bounded preload. Commanding straight to a near-closed angle instead leaves a
-#: standing position error the size of the part (the actuator saturates at its
-#: 3 N*m limit, ~30 N at the pads), and on a mobile base that is only held by
+#: Jaw angles. Fully open is the joint's lower limit. The jaws are hinged
+#: plates: at any opening the two pad faces splay by the jaw angle, so the part's
+#: thickness decides whether the pads meet it on a FACE or on an edge. The
+#: remote is gripped across its 0.02 m axis (see :data:`REMOTE_DIMS`):
+#: ``_jaw_gap(-0.10) = 0.0197 m``, i.e. the pads are 11.5 deg apart (5.7 deg per
+#: pad) where the old 0.05 m axis put them 27.4 deg apart -- measured in the
+#: derived scene, that is the difference between a contact normals 0.6 deg off
+#: the part's face normal and one 15 deg off it. The close is *not* a single
+#: command to a fixed angle -- see :meth:`GraspSequencer.close_on_object`, which
+#: walks the jaws in until they stall on the object and then holds a bounded
+#: preload. Commanding straight to a near-closed angle instead leaves a standing
+#: position error the size of the part (the actuator saturates at its 3 N*m
+#: limit, ~30 N at the pads), and on a mobile base that is only held by
 #: wheel-velocity servos that shove is enough to push the whole robot away from
 #: the object before a grip forms.
 OPEN_ANGLE = -1.5
 
 #: The jaw angle the gripper is closed to *before* it descends onto the part.
-#: The pads' midpoint slides ~5 cm along the approach axis as the jaws travel
-#: from fully open to closed, and on this stack the approach axis is ~15 deg off
-#: vertical (the FK search's axis gate is 0.95), so opening the jaws wide and
-#: closing them *at* the part sweeps the fingertips across the part's
+#: The pads' midpoint slides several centimetres along the approach axis as the
+#: jaws travel from fully open to closed, and on this stack the approach axis is
+#: ~15 deg off vertical (the FK search's axis gate is 0.95), so opening the jaws
+#: wide and closing them *at* the part sweeps the fingertips across the part's
 #: neighbourhood -- measured: the part is shoved 5-9 cm out of the fingers before
 #: the pads ever touch it, which is what the whole grasp then fails on. Closing
 #: to the pre-contact angle *above* the part moves that traverse into free space;
-#: only the last ~7 mm of jaw travel happens at the part. The gap here is
-#: ~0.071 m, i.e. ~1 cm of clearance per side around the 0.05 m part, which is
-#: wider than the alignment servo's 5 mm tolerance.
+#: only the last few millimetres of jaw travel happen at the part. The gap here
+#: is ~0.071 m, i.e. ~25 mm of clearance per side around the 0.02 m axis the
+#: part is now presented on, which is far wider than the alignment servo's 5 mm
+#: tolerance.
 PRE_CLOSE_RAD = -0.35
 
 #: Incremental close (see :meth:`GraspSequencer.close_on_object`). The jaws
@@ -317,26 +341,33 @@ CLOSE_TRACK_ERROR_RAD = 0.006
 #: cannot be set by the jaw angle. 0.05 rad is kept as the least-bad setting.
 CLOSE_OVERTRAVEL_RAD = 0.05
 
-#: Never command the jaw further closed than this. The pads close to a 0.02 m
-#: gap here, so the servo can never be told to drive the fingers *through* the
-#: thinnest part this capability should grip; the overtravel is what sets the
-#: force, this is only a floor.
-CLOSE_MAX_CLOSE_RAD = -0.10
+#: Never command the jaw further closed than this. ``_jaw_gap`` at -0.045 rad
+#: is ~0.0088 m, so the floor leaves the 0.05 rad of overtravel (above) room to
+#: press on the part this capability grips -- the remote's 0.02 m thin axis --
+#: while still bounding the command: the pads can never be told to close past a
+#: 9 mm gap, and the actuator's own 3 N*m limit caps the force the standing error
+#: can build. The overtravel is what sets the force; this is only a floor.
+CLOSE_MAX_CLOSE_RAD = -0.045
 
 #: Fraction of the overtravel applied per build-up step (a two-step ramp: press,
 #: then press to the target). A single jump to the target is what the earlier
 #: fixed-angle close did -- it lands the whole standing error at once.
 CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 
-#: How far the lift and carry may rotate the tool from the orientation the
-#: grasp was closed at, radians. Kept tight: the pads are flat plates and the
-#: part is held between them, so a tilted wrist is a wedge, not a pinch --
-#: measured (issue #155 resume-7), a 12 deg tilt let the pads climb the part's
-#: faces and squeeze it out (the part stayed at its resting height through a
-#: 57 mm lift), while an orientation-preserving lift to the same point exists
-#: (verified offline against the derived MJCF). The alignment servo leaves this
-#: disabled (0), because it corrects position and must stay free to re-orient.
-GRIP_ORIENTATION_HOLD_RAD = 0.08726646259971647  # 5 deg
+#: How far one lift/carry leg may rotate the tool from the orientation the leg
+#: started with, radians. Kept tight: the pads are flat plates and the part is
+#: held between them, so a tilted wrist is a wedge, not a pinch.
+#:
+#: **2 deg, not 5 (issue #155 resume-11, measured).** 5 deg is per leg and the
+#: lift is three legs, so the budget accumulates: the measured jaw-axis elevation
+#: went 10.3 deg -> 17.7 deg over the lift, i.e. 7 deg of tool tilt, and the part
+#: slid down between the plates at 0.5 mm per mm of pad rise while the tilt grew
+#: (it rode the pads perfectly for the first leg, then lost 7 mm, then 13 mm).
+#: A hinged plate's splay is the wedge; adding tilt to it opens the wedge further.
+#: The pads' own splay at the 20 mm grip is 5.7 deg, so the total stays under
+#: ~8 deg. The alignment servo leaves this disabled (0): it corrects position and
+#: must stay free to re-orient.
+GRIP_ORIENTATION_HOLD_RAD = 0.03490658503988659  # 2 deg
 
 #: How long the pinch settles before the arm moves (R2(b)).
 DWELL_S = 2.0
@@ -377,9 +408,51 @@ BODY_STATE_TIMEOUT_S = 30.0
 
 #: The ``remote``'s physical box, full extents in metres, in its own frame
 #: (``scene_geometry.py``: ``(BOX, (0.18, 0.05, 0.02))``). The pinch is across
-#: the 0.05 m axis (local ``y``), which leaves the two contact faces 0.18 m long
-#: and only 0.02 m tall -- the 20 mm that makes the vertical budget +/-5 mm.
+#: the **0.02 m** axis (local ``z``), not the 0.05 m one, and that is the whole
+#: geometry fix: the jaws are hinged plates, so the pad faces splay by the jaw
+#: angle, and the opening needed scales with the part's thickness. Across 0.05 m
+#: the pads sit 27.4 deg apart and meet the part on its edges (each contact
+#: normal ~13-15 deg off the face normal, with a -0.24 z component that presses
+#: the part into the table); across 0.02 m they sit 11.5 deg apart and the
+#: measured contact normal is **0.6 deg** off the face normal with nz = +0.003.
+#: The orientation the fixture presents is the consequence: the part is rolled
+#: upright so its thin axis is horizontal and its 0.18 x 0.05 m faces -- 50 mm
+#: tall, not 20 mm -- are what the pads press.
 REMOTE_DIMS = (0.18, 0.05, 0.02)
+
+#: How far above the part's centre the pads are aimed, metres. The pads' own
+#: box reaches ~19 mm below their midpoint (30 mm plate seen along the finger
+#: axis), and a part standing on its 0.18 x 0.02 m edge has its centre only
+#: 25 mm above the support pad -- so a *centred* pinch leaves the fingertip
+#: corners within a couple of millimetres of the table. Measured (issue #155
+#: resume-11): at a 37 mm jaw gap, on the way in, the lower fingertip grazed the
+#: support pad and the reaction spun the free-jointed base **12 deg**, which
+#: swung the pads 9 cm off the part -- the grasp was lost before it started.
+#: Aiming 8 mm high on the part's 50 mm face keeps the plates on it (they span
+#: -7..+23 mm of the face, all inside the 50 mm) and lifts the fingertips clear.
+GRASP_HEIGHT_OFFSET = 0.008
+
+#: The fingertip pad box's half-extents, metres (30 x 20 x 10 mm, the URDF's
+#: ``fingertip_x/y/z``; the same number ``robot_description`` emits as
+#: ``<geom size="0.015 0.01 0.005">``). Used by the close's diagnostics to say
+#: where the lowest fingertip corner is -- the table clearance the offset above
+#: exists for is not visible in the pads' centres alone.
+PAD_HALF_EXTENTS = (0.015, 0.01, 0.005)
+
+#: What "the grasp actually happened" means, in the sequence's own words. These
+#: mirror the acceptance (#155 / R6) and are what
+#: :meth:`GraspSequencer.grasp_and_carry` now *fails* on: a sequence that
+#: reported `success=True` with every stage "ok" while the jaws closed on air
+#: (and the part never moved) is exactly the bug these verdicts close. The
+#: acceptance test states the same numbers independently -- they are the
+#: manager's, not this module's.
+MIN_PART_DISPLACEMENT_M = 0.10
+MAX_TRACK_DRIFT_M = 0.015
+MAX_PART_ROTATION_DEG = 15.0
+#: How far the part has to rise for "carried" to mean lifted rather than
+#: dragged: the lift alone is 0.06 m, so a third of it is the least that shows
+#: the pads carried the part's weight instead of pushing it along its support.
+MIN_PART_RISE_M = 0.03
 
 
 class SequenceError(RuntimeError):
@@ -399,9 +472,9 @@ class GripGeometry:
 
     ``midpoint`` is where the pads will pinch (evaluated at the pinch angle
     while the jaws sit at another one), ``jaw_axis`` is the unit vector between
-    the two pad plates (the part's 0.05 m axis has to lie along it) and
-    ``upper_pad``/``lower_pad`` are the two plate centres in the world, for the
-    bearing check (:func:`pad_bearing`).
+    the two pad plates (the part's **0.02 m** axis has to lie along it -- see
+    :data:`REMOTE_DIMS`) and ``upper_pad``/``lower_pad`` are the two plate
+    centres in the world, for the bearing check (:func:`pad_bearing`).
     """
 
     def __init__(self, midpoint, jaw_axis, upper_pad, lower_pad):
@@ -415,17 +488,28 @@ class GripGeometry:
         """Return ``(position, quaternion)`` for a ``remote`` at this grip.
 
         The fixture pose that makes the pinch exact *by construction*: the
-        part's centre goes to the measured midpoint, its 0.05 m axis to the
-        measured jaw axis' horizontal projection (its local ``+y``), and it
-        stays flat (local ``z`` vertical) so its own derived support pad can
-        hold it at that height. ``dims`` is unused today -- the part lies flat
-        whichever way its long axis is yawed -- but is taken so the caller reads
-        the same helper as the geometry it belongs to.
+        part's centre goes to the measured midpoint, the axis the pads separate
+        along becomes the part's **thin** axis (its local ``z``, 0.02 m), and
+        the part's local ``y`` is vertical -- i.e. the part is rolled upright
+        and the pads meet its 0.18 x 0.05 m faces, 50 mm tall, not the 20 mm
+        edge the flat pose offers. ``dims`` documents the axis lengths that
+        choice is based on; the rotation itself only needs the jaw axis.
+
+        Why the thin axis: the jaws are hinged plates, so the pad faces splay
+        by the jaw angle and the opening needed is the part's thickness across
+        the grip. 0.05 m -> 27.4 deg of splay (edge contact, a -0.24 z contact
+        normal); 0.02 m -> 11.5 deg (measured contact normal 0.6 deg off the
+        face normal). See :data:`REMOTE_DIMS`.
         """
         yaw = grip_yaw(self.jaw_axis)
+        # The part's local +y is vertical and its local +z lies on the jaw axis'
+        # horizontal projection: a yaw that puts local +y on the jaw axis,
+        # followed by a 90 deg roll about the part's own x.
         half = math.sin(yaw / 2.0)
-        return (tuple(float(v) for v in self.midpoint),
-                (0.0, 0.0, half, math.cos(yaw / 2.0)))
+        cosine = math.cos(yaw / 2.0)
+        root = math.sqrt(0.5)
+        quaternion = (root * cosine, root * half, root * half, root * cosine)
+        return (tuple(float(v) for v in self.midpoint), quaternion)
 
     def as_dict(self):
         """Return a JSON-friendly summary (for the test's evidence output)."""
@@ -475,16 +559,30 @@ def _yaw_deg(quaternion):
                                    1.0 - 2.0 * (qy * qy + qz * qz)))
 
 
+def _tilt_deg(quaternion):
+    """Return the base's tilt off vertical (deg) for ``(qx, qy, qz, qw)``. Pure.
+
+    Yaw is what :func:`_yaw_deg` reports; *tilt* is the other half of the same
+    story: the base rides on three wheel servos with no pose hold, so a moment
+    on the arm pitches it, and 5 deg of pitch at the pads' 0.35 m radius is
+    3 cm of height -- enough to walk a fingertip into the support pad.
+    """
+    qx, qy, qz, qw = quaternion
+    up_z = 1.0 - 2.0 * (qx * qx + qy * qy)
+    return math.degrees(math.acos(max(-1.0, min(1.0, up_z))))
+
+
 def _jaw_gap(jaw_angle):
     """Return the pads' inner-face separation, metres, at ``jaw_angle``. Pure.
 
     Each jaw's pad is a lever: the inner face sits ``PAD_REACH_LOCAL`` along the
     jaw from its pivot, so the separation is
     ``2*(PAD_PIVOT_Z - PAD_REACH_LOCAL*sin(q) - PAD_PIVOT_Z*cos(q))`` -- 0 when
-    closed, ~0.02 m at -0.10 rad (the thinnest part this should grip) and
-    ~0.05 m at -0.25 rad (the remote's 50 mm axis). Reported so a close that
-    never met the part (a gap still open), or one driven through it (a gap
-    smaller than the part), is visible in the log.
+    closed, ~0.0197 m at -0.10 rad (the remote's 0.02 m thin axis -- what is
+    gripped) and ~0.0506 m at -0.25 rad (its 0.05 m axis, the grip that put the
+    pads 27.4 deg apart on the part's edges). Reported so a close that never met
+    the part (a gap still open), or one driven through it (a gap smaller than
+    the part), is visible in the log.
     """
     return 2.0 * (PAD_PIVOT_Z - PAD_REACH_LOCAL * math.sin(jaw_angle)
                   - PAD_PIVOT_Z * math.cos(jaw_angle))
@@ -527,55 +625,87 @@ def pad_midpoint(upper_pose, lower_pose, jaw_delta=0.0):
     return (upper + lower) / 2.0
 
 
-def pad_bearing(upper_pad, lower_pad, object_pose, dims=REMOTE_DIMS):
+def pad_bearing(upper_pad, lower_pad, object_pose, dims=REMOTE_DIMS,
+                pinch_axis=None):
     """Return ``(bears, report)``: do BOTH pads bear on the part? Pure.
 
     A friction pinch needs the two fingertip plates to press on the part's two
     *faces* -- not on its top corners, and not one pad on the part while the
-    other closes on air. Each pad is a 20 x 20 x 10 mm plate, so "bearing" is a
-    box-vs-face overlap test, and it is worth checking from the sim because the
-    failure it catches (the pads a centimetre high, riding over the part's top
-    face) looks identical to a good close in every other number.
+    other closes on air. Each pad is a plate, so "bearing" is a box-vs-face
+    overlap test, and it is worth checking from the sim because the failure it
+    catches (the pads a centimetre high, riding over the part's short faces)
+    looks identical to a good close in every other number.
 
     ``upper_pad``/``lower_pad`` are the two pad *centres* in the world (see
     :meth:`GraspSequencer.grip_geometry`), ``object_pose`` the part's world
-    pose; the pad centres are expressed in the part's own frame and each must:
+    pose. ``pinch_axis`` is the world direction the jaws separate along (the
+    measured jaw axis); it is taken into the part's own frame to identify which
+    of the box's three axes is being pinched, so the check does not assume the
+    part lies flat -- the shipped fixture grips it across its 0.02 m axis, and
+    that axis is horizontal. When omitted, the pads' own separation is used,
+    which is the same direction whenever the pads really straddle the part.
 
-    * lie over the part's length (``|x| <= dims[0]/2`` plus the plate's own
-      half-length, so an edge contact still counts as contact but a miss does
-      not),
-    * overlap the part's 0.02 m face vertically (``|z| <= dims[2]/2`` plus the
-      plate's half-height -- above that, the plate is past the top of the face),
-    * sit *outside* its own face but within a plate thickness of it in the pinch
-      direction (``dims[1]/2 <= |y| <= dims[1]/2 + plate``), and the two pads
-      must be on opposite sides.
+    Each pad must:
+
+    * sit *outside* the pinched face but within a plate thickness of it along
+      the pinch axis (``on_its_side``), on **opposite** sides from the other;
+    * overlap the part along its remaining two axes -- the longer of them
+      (``over_length``, the part's length) and the shorter (``over_face``, the
+      face height the pads have to sit within).
+
+    A pinch axis that is not aligned with one of the part's faces (cosine
+    >= 0.99) is reported as ``axis_alignment`` and fails: an edge contact on a
+    tilted plate is not the face pinch this check exists to certify.
     """
     import numpy as np
 
-    half_x, half_y, half_z = (dims[0] / 2.0, dims[1] / 2.0, dims[2] / 2.0)
+    half = np.asarray(dims, dtype=float) / 2.0
+    matrix = _quaternion_matrix(object_pose[1])
+    origin = np.asarray(object_pose[0], dtype=float)
+    local = {'upper': matrix.T @ (np.asarray(upper_pad, dtype=float) - origin),
+             'lower': matrix.T @ (np.asarray(lower_pad, dtype=float) - origin)}
+    if pinch_axis is None:
+        axis_local = local['upper'] - local['lower']
+    else:
+        axis_local = matrix.T @ np.asarray(pinch_axis, dtype=float)
+    norm = float(np.linalg.norm(axis_local))
+    if norm < 1e-9:
+        return False, {'pads': [], 'opposite_sides': False,
+                       'pinch_index': None, 'axis_alignment': 0.0}
+    axis_local = axis_local / norm
+    index = int(np.argmax(np.abs(axis_local)))
+    alignment = float(abs(axis_local[index]))
+    # The two axes that are not being pinched: the longer half-extent is the
+    # part's length, the shorter is the face height the plates must sit within.
+    others = [i for i in range(3) if i != index]
+    others.sort(key=lambda i: half[i], reverse=True)
+    length_index, face_index = others
     #: The fingertip plate: 0.02 (grip direction) x 0.02 (tuck) x 0.01 (pinch).
     plate_half_long = 0.01
-    plate_half_tall = 0.01
     plate_half_thick = 0.005
-    matrix = _quaternion_matrix(object_pose[1])
     report = []
-    for label, pad in (('upper', upper_pad), ('lower', lower_pad)):
-        local = matrix.T @ (np.asarray(pad, dtype=float)
-                            - np.asarray(object_pose[0], dtype=float))
-        over_length = abs(local[0]) <= half_x + plate_half_long
-        over_face = abs(local[2]) <= half_z + plate_half_tall
-        on_its_side = (half_y - 0.005 <= abs(local[1])
-                       <= half_y + plate_half_thick + 0.015)
-        report.append({'pad': label, 'local': local.tolist(),
-                       'over_length': bool(over_length),
-                       'over_face': bool(over_face),
-                       'on_its_side': bool(on_its_side)})
-    opposite_sides = bool(np.sign(report[0]['local'][1])
-                          * np.sign(report[1]['local'][1]) < 0)
-    bears = bool(opposite_sides and all(
+    for label in ('upper', 'lower'):
+        here = local[label]
+        on_its_side = (half[index] - plate_half_thick <= abs(here[index])
+                       <= half[index] + plate_half_thick + 0.015)
+        report.append({
+            'pad': label,
+            'local': here.tolist(),
+            'pinch_index': index,
+            'axis_alignment': round(alignment, 4),
+            'over_length': bool(abs(here[length_index])
+                                <= half[length_index] + plate_half_long),
+            'over_face': bool(abs(here[face_index])
+                              <= half[face_index] + plate_half_long),
+            'on_its_side': bool(on_its_side),
+        })
+    opposite_sides = bool(np.sign(report[0]['local'][index])
+                          * np.sign(report[1]['local'][index]) < 0)
+    bears = bool(opposite_sides and alignment >= 0.99 and all(
         entry['over_length'] and entry['over_face'] and entry['on_its_side']
         for entry in report))
-    return bears, {'pads': report, 'opposite_sides': opposite_sides}
+    return bears, {'pads': report, 'opposite_sides': opposite_sides,
+                   'pinch_index': index, 'axis_alignment': round(alignment, 4)}
 
 
 def grip_yaw(jaw_axis):
@@ -674,11 +804,42 @@ class GraspResult:
         return not self.failures
 
     def relative_delta(self):
-        """Return ``(translation_m, rotation_deg)`` drift across lift+carry."""
+        """Return ``(translation_m, rotation_deg)`` drift across lift+carry.
+
+        The translation is R6's slip metric -- the part's pose *in the gripper
+        frame*, so a part left behind while the arm moves shows up directly.
+        The rotation is **not** a rotation of the part: the two numbers it
+        differences are each the unsigned angle of the part in the gripper
+        frame, so a gripper that turns while the part stays put changes it just
+        as much as a part that spins in the hand. It is kept as a diagnostic;
+        the acceptance's rotation is :meth:`part_rotation_deg`.
+        """
         if self.relative_after_close is None or self.relative_after_carry is None:
             return None
         return (abs(self.relative_after_carry[0] - self.relative_after_close[0]),
                 abs(self.relative_after_carry[1] - self.relative_after_close[1]))
+
+    def part_rotation_deg(self):
+        """Return how far the **part itself** rotated, world frame, degrees.
+
+        The relative transform between the part's pose right after the close and
+        after the carry: both are the sim's world pose of the same body, so this
+        is the part's own rotation -- what the acceptance bounds at 15 deg. It
+        is *not* the same quantity as ``relative_after_carry[1] -
+        relative_after_close[1]`` (see :meth:`relative_delta`), which moves when
+        the gripper turns even if the part never did: the diagnosis for #155
+        found a "part rotation" of ~17.5 deg reported on a part that had moved
+        at most 2.7 deg.
+        """
+        if (self.object_pose_after_close is None
+                or self.object_pose_after_carry is None):
+            return None
+        return _relative_pose(self.object_pose_after_close,
+                              self.object_pose_after_carry)[1]
+
+    def part_world_displacement(self):
+        """Return the part's world displacement from after-close to after-carry."""
+        return self.object_displacement()
 
     def object_displacement(self):
         """Return the object's world displacement from after-close to after-carry."""
@@ -1088,11 +1249,14 @@ class GraspSequencer:
         The pre-lift gate: a pinch only exists if *both* plates are on the
         part's two faces, and a close that rides over the top face (or catches
         one edge) otherwise looks indistinguishable in the numbers. ``geometry``
-        defaults to a fresh measurement at the pinch angle.
+        defaults to a fresh measurement at the pinch angle; its measured jaw
+        axis is handed to :func:`pad_bearing` as the pinch direction so the
+        check knows which of the part's axes is being gripped.
         """
         geometry = geometry or self.grip_geometry()
         return pad_bearing(geometry.upper_pad, geometry.lower_pad,
-                           self.object_world_pose())
+                           self.object_world_pose(),
+                           pinch_axis=geometry.jaw_axis)
 
     def achieved_arm_joints(self):
         """Return the arm's *measured* joint vector (``/joint_states``).
@@ -1232,10 +1396,19 @@ class GraspSequencer:
                   % (tuple(round(float(v), 5) for v in world_point),))
         response = self.move_to_world(world_point, **scaling)
         try:
-            self._log('grip-preserving move done (%s): pads=%s'
+            self._log('grip-preserving move done (%s): pads=%s obj=%s '
+                      'obj-pads=%s jaw=%.4f axis=%s'
                       % (response.message,
                          tuple(round(float(v), 5)
-                               for v in self.pad_midpoint_world())))
+                               for v in self.pad_midpoint_world()),
+                         tuple(round(float(v), 5)
+                               for v in self.object_world_point()),
+                         tuple(round(float(self.object_world_point()[i]
+                                           - self.pad_midpoint_world()[i]), 5)
+                               for i in range(3)),
+                         self.jaw_angle(),
+                         tuple(round(float(v), 4)
+                               for v in self.grip_geometry().jaw_axis)))
         except SequenceError as exc:
             self._log('grip-preserving move done (%s); pads unavailable (%s)'
                       % (response.message, exc))
@@ -1302,15 +1475,25 @@ class GraspSequencer:
             self._spin(settle)
             pads = self.pad_midpoint_world(aim_angle)
             target = self._sim_body_pose(target_id)[0]
+            # Grip slightly *high* on the part's face: see
+            # GRASP_HEIGHT_OFFSET -- a centred pinch puts the fingertips against
+            # the support pad, and the base is not held well enough to shrug a
+            # grazing contact off.
+            target = (target[0], target[1], target[2] + GRASP_HEIGHT_OFFSET)
             error = (float(target[0] - pads[0]),
                      float(target[1] - pads[1]),
                      float(target[2] - pads[2]))
             norm = math.sqrt(sum(component * component for component in error))
             history.append((index, round(norm, 5)))
-            self._log('alignment %d: pads=%s object=%s error=%.4f m'
+            self._log('alignment %d: pads=%s object=%s error=%.4f m base=%s '
+                      'yaw=%.2f tilt=%.1f deg'
                       % (index,
                          tuple(round(float(v), 4) for v in pads),
-                         tuple(round(float(v), 4) for v in target), norm))
+                         tuple(round(float(v), 4) for v in target), norm,
+                         tuple(round(float(v), 4)
+                               for v in self.base_world_pose()[0]),
+                         _yaw_deg(self.base_world_pose()[1]),
+                         _tilt_deg(self.base_world_pose()[1])))
             if best is None or norm < best[0]:
                 best = (norm, goal)
             if norm <= tolerance:
@@ -1405,11 +1588,25 @@ class GraspSequencer:
                 result, 'measure_after_close', self._measure_close)
             result.object_pose_after_close = self.object_pose_after_close
             result.close = (self.contact_angle, self.contact_detected)
+            # A close that never stalled closed on air: the pads met nothing and
+            # every later "the part tracked the gripper" number would be about a
+            # part lying on its support. Recorded as a verdict, not a stage, so
+            # the run still produces the lift/carry evidence.
+            self._verdict(
+                result, 'jaws_stalled_on_part',
+                lambda: (self.contact_angle, self.contact_detected),
+                lambda value: (
+                    value[1] is not None,
+                    'jaw stalled at %.4f' % value[0]
+                    if value[1] is not None else
+                    'the jaw reached the commanded angle without stalling -- '
+                    'it closed on air'))
             # Both plates have to be on the part *before* it is loaded: a close
             # that rode over the top face presses nothing, and the lift then
             # leaves the part on its support.
-            result.pad_bearing = self._stage(
-                result, 'pad_bearing', self.pad_bearing)
+            result.pad_bearing = self._verdict(
+                result, 'pad_bearing', self.pad_bearing,
+                lambda value: (value[0], _describe(value)))
             self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
             # The lift/carry offsets are measured from where the fingers
             # *actually are*, not from the alignment's returned goal point.
@@ -1453,6 +1650,9 @@ class GraspSequencer:
             result.relative_after_carry = self._stage(
                 result, 'measure_after_carry', self._measure_carry)
             result.object_pose_after_carry = self.object_pose_after_carry
+            self._stage(result, 'trace_after_carry',
+                        lambda: self._trace('after_carry'))
+            self._record_grasp_checks(result)
         except SequenceError as exc:
             result.stages.append(('aborted', False, str(exc)))
         finally:
@@ -1524,6 +1724,31 @@ class GraspSequencer:
         self._trace('close')
         return target, contact, contact is not None
 
+    def _pad_lowest_corners(self):
+        """Return ``[(centre_z, lowest_corner_z), ...]`` for the two pad boxes.
+
+        The fingertip's clearance from the support pad is what decides whether a
+        close grazes the table (see :data:`GRASP_HEIGHT_OFFSET`), and the pads'
+        *centres* do not show it: the plate is 30 mm along the finger axis, so
+        its lowest corner sits ~19 mm below the midpoint. Read from the sim's
+        jaw bodies, with the pad box's own half-extents.
+        """
+        import numpy as np
+
+        out = []
+        for body, local in ((UPPER_JAW_BODY % self._side, PAD_UPPER_LOCAL),
+                            (LOWER_JAW_BODY % self._side, PAD_LOWER_LOCAL)):
+            position, quaternion = self._sim_body_pose(body)
+            matrix = _quaternion_matrix(quaternion)
+            centre = np.asarray(position, dtype=float) + matrix @ np.asarray(
+                local, dtype=float)
+            half = np.asarray(PAD_HALF_EXTENTS, dtype=float)
+            low = min(
+                centre[2] + (matrix @ (half * np.array([sx, sy, sz])))[2]
+                for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1))
+            out.append((float(centre[2]), float(low)))
+        return out
+
     def _close_step(self, commanded, actual):
         """Log one close step's pads/object/base (the close's play-by-play).
 
@@ -1538,18 +1763,20 @@ class GraspSequencer:
             pads = self.pad_midpoint_world()
             object_point = self.object_world_point()
             base = self.base_world_pose()
+            tips = self._pad_lowest_corners()
         except SequenceError as exc:
             self._log('close step cmd=%.4f jaw=%.4f unavailable (%s)'
                       % (commanded, actual, exc))
             return
         offset = tuple(float(object_point[i] - pads[i]) for i in range(3))
         self._log('close step cmd=%.4f jaw=%.4f lag=%.4f pads=%s obj-pads=%s '
-                  'base=%s yaw=%.2f'
+                  'base=%s yaw=%.2f tilt=%.1f deg tip_low=%s'
                   % (commanded, actual, commanded - actual,
                      tuple(round(float(v), 4) for v in pads),
                      tuple(round(float(v), 4) for v in offset),
                      tuple(round(float(v), 4) for v in base[0]),
-                     _yaw_deg(base[1])))
+                     _yaw_deg(base[1]), _tilt_deg(base[1]),
+                     tuple(round(tip, 4) for _, tip in tips)))
 
     def _trace(self, label):
         """Log the sim's pads/object/base at one moment (diagnostics, R7).
@@ -1602,6 +1829,75 @@ class GraspSequencer:
         """Measure the object's relative pose (and world pose) after the carry."""
         self.object_pose_after_carry = self.object_world_pose()
         return self.relative_to_gripper()
+
+    def _record_grasp_checks(self, result):
+        """Append the "the part actually came along" verdicts (R6/#155).
+
+        This is the fix for the second measurement bug: ``grasp_and_carry``
+        used to report ``success=True`` with every stage "ok" while the part
+        never left its support, because every stage only asked whether a goal
+        planned. The verdicts below are read from the sim and use the same
+        numbers the acceptance does (:data:`MIN_PART_DISPLACEMENT_M`,
+        :data:`MAX_TRACK_DRIFT_M`, :data:`MAX_PART_ROTATION_DEG`):
+
+        * the part's **world** displacement across the carry (it has to travel
+          with the pads, not stay behind),
+        * that it went **up** as well as across (a part shoved along the table
+          also moves),
+        * its **own** rotation (not the gripper's -- see
+          :meth:`GraspResult.part_rotation_deg`), and
+        * the gripper-frame drift, which is what a slip looks like.
+
+        They are recorded after the run rather than raised, so a failing grasp
+        still carries its full trace in the audit trail.
+        """
+        displacement = result.part_world_displacement()
+        rotation = result.part_rotation_deg()
+        drift = result.relative_delta()
+        if (displacement is None or rotation is None or drift is None
+                or result.object_pose_after_close is None
+                or result.object_pose_after_carry is None):
+            result.stages.append(
+                ('part_followed', False,
+                 'no after-carry measurement: the sequence did not reach it'))
+            self._log('verdict part_followed: FAIL (no measurement)')
+            return
+        rise = (result.object_pose_after_carry[0][2]
+                - result.object_pose_after_close[0][2])
+        ok = bool(displacement >= MIN_PART_DISPLACEMENT_M
+                  and rise >= MIN_PART_RISE_M
+                  and rotation <= MAX_PART_ROTATION_DEG
+                  and drift[0] <= MAX_TRACK_DRIFT_M)
+        detail = ('displacement %.4f m (need >= %.2f), rise %.4f m (need >= '
+                  '%.2f), part rotation %.1f deg (limit %.0f), gripper-frame '
+                  'drift %.4f m (limit %.3f)'
+                  % (displacement, MIN_PART_DISPLACEMENT_M, rise,
+                     MIN_PART_RISE_M, rotation, MAX_PART_ROTATION_DEG,
+                     drift[0], MAX_TRACK_DRIFT_M))
+        result.stages.append(('part_followed', ok, detail))
+        self._log('verdict part_followed: %s (%s)'
+                  % ('ok' if ok else 'FAIL', detail))
+
+    def _verdict(self, result, name, action, acceptable):
+        """Run a check and record ``(name, ok, detail)`` **without** aborting.
+
+        :meth:`_stage` records every returned value as "ok"; that is how a
+        close on air ended up as a successful sequence. A verdict is the
+        opposite: its boolean is part of :attr:`GraspResult.success`, and a
+        failure is logged loudly but does not stop the sequence -- the later
+        stages are what produce the evidence explaining the failure.
+        """
+        try:
+            value = action()
+        except Exception as exc:  # noqa: BLE001 - reported as a verdict
+            result.stages.append((name, False, str(exc)))
+            self._log('verdict %s: FAIL (could not measure: %s)' % (name, exc))
+            return None
+        ok, detail = acceptable(value)
+        result.stages.append((name, bool(ok), str(detail)))
+        self._log('verdict %s: %s (%s)'
+                  % (name, 'ok' if ok else 'FAIL', detail))
+        return value
 
     def _stage(self, result, name, action):
         """Run one stage, recording ``(name, ok, detail)`` and its value."""
