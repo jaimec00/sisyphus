@@ -1,0 +1,29 @@
+# Grab object_id and place it at a world target (issue #149, PR 3 / R3).
+# The target is exactly one of target_pose (use_target_pose=true) or a named
+# target_location resolved read-only from the world service, mirroring
+# CartesianGoal.srv's explicit switch. target_pose is the object CENTRE in the
+# world frame at its resting height on the support (for the shipped remote
+# fixture: z = 0.66773, not the document pose 0.65273). arm is 'right' (empty
+# defaults to 'right').
+
+string object_id
+bool use_target_pose
+geometry_msgs/Pose target_pose
+string target_location
+string arm
+---
+bool success
+string error
+geometry_msgs/Pose placed_pose
+float64 position_error_m
+float64 orientation_error_deg
+float64 jaw_angle
+bool gripper_open
+bool object_at_target
+bool jaws_stalled
+bool pads_bearing
+bool part_tracked
+string message
+---
+string stage
+string detail

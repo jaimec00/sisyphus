@@ -9,18 +9,19 @@ project(robot_moveit_ros_interfaces)
 
 find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
-# CartesianGoal.srv carries a geometry_msgs/Pose field; rosidl needs the
-# package found so its interfaces are in the include map.
+# CartesianGoal.srv and PickAndPlace.action carry a geometry_msgs/Pose field;
+# rosidl needs the package found so its interfaces are in the include map.
 find_package(geometry_msgs REQUIRED)
 
-# Only the srv definitions live here -- the same interfaces-package split as
-# robot_world_ros_interfaces (D35/R1): the node package (robot_moveit) is
-# ament_python, and ament_python cannot generate custom interfaces in this
-# environment (its build task is a plain setuptools build that copies the .srv
-# and generates no Python module). This is the canonical ROS 2 layout and the
-# one place ament_cmake is genuinely required.
+# The service and action definitions live here -- the same interfaces-package
+# split as robot_world_ros_interfaces (D35/R1): the node package (robot_moveit)
+# is ament_python, and ament_python cannot generate custom interfaces in this
+# environment (its build task is a plain setuptools build that copies the
+# definitions and generates no Python module). This is the canonical ROS 2
+# layout and the one place ament_cmake is genuinely required.
 rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/CartesianGoal.srv"
+  "action/PickAndPlace.action"
   DEPENDENCIES geometry_msgs
 )
 

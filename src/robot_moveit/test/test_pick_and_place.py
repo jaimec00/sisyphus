@@ -1,0 +1,804 @@
+# Copyright (c) 2026 Jaime C.
+#
+# Use of this source code is governed by an MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT.
+
+"""Issue #149 PR-C acceptance: pick the ``remote`` up, place it at the target.
+
+This is the acceptance test for the classical-track pick-and-place chore. It
+brings up the **real** execution stack (``robot_moveit/moveit_execution.launch.py``:
+MuJoCo sim + dfki-ric control stack + move_group + the planning-scene bridge +
+``cartesian_goal`` + the ``pick_and_place`` action node) against the shipped
+``remote`` fixture, and drives the **public ``pick_and_place`` action** as a
+client -- the same seam the brain/real backend will use, not the library.
+
+What is asserted, and where each fact is read from:
+
+* **acceptance 1** -- the ``remote`` is grasped, lifted, carried and placed at
+  the hand-off target ``(0.150, -0.25578, 0.66773)`` through the ROS 2 control
+  stack: the action succeeds with every verdict true, and the test reads the
+  sim's ``GetBodyState`` independently to check the final object pose is within
+  0.030 m of the target, upright within 15 deg and within 45 deg orientation.
+* **acceptance 2** -- during the carry the object tracks the gripper: the test
+  samples ``GetBodyState`` for the object and the gripper's wrist-roll body
+  while the action runs and measures eef-frame drift <= 0.025 m / 15 deg and a
+  rise >= 0.03 m; after placement the gripper is open (independent
+  ``/joint_states`` re-read: ``right_gripper`` <= -1.2 rad).
+* **acceptance 3 (no attach)** -- the derived MJCF has no ``<equality>``, the
+  remote is free-jointed, the live world's ``held_by`` stays ``None`` and the
+  planner's own scene shows no attached objects.
+* **hygiene** -- the planning scene is restored (the remote is mirrored again)
+  after the action.
+
+DDS hygiene (per-run domain in the 160-175 band, orphan reaping, ``/dev/shm``
+sweep, fresh-domain retry) is inherited by subclassing ``_ExecutionStack``;
+nothing about that plumbing is re-implemented here.
+"""
+import math
+import os
+import time
+
+import numpy as np
+import pytest
+
+from robot_moveit import grasp_sequence as gs
+from robot_moveit import pick_and_place as pp
+from test_grasp_sequence import _install_fixture
+from test_moveit_execution import (
+    _bring_up_stack,
+    _BRINGUP_ATTEMPTS,
+    _ExecutionStack,
+    _is_transient_bringup_failure,
+    _next_retry_domain_id,
+    _unique_domain_id,
+    STACK_READY_TIMEOUT_S,
+)
+
+#: Domain band for this suite. 160-175: clear of the execution suite's 120-135
+#: and the grasp suite's 140-155, so a concurrent run shares neither a domain
+#: nor FastDDS's SHM port namespace.
+PICK_PLACE_DOMAIN_BASE = 160
+
+#: Acceptance bounds (R-C3 / R-C5; the same numbers the module under test uses,
+#: asserted here independently from the sim).
+PLACE_TOLERANCE_M = 0.030
+UPRIGHT_TOLERANCE_DEG = 15.0
+ORIENTATION_TOLERANCE_DEG = 45.0
+MAX_CARRY_DRIFT_M = 0.025
+MAX_CARRY_DRIFT_DEG = 15.0
+MIN_CARRY_RISE_M = 0.03
+MIN_CARRY_DISPLACEMENT_M = 0.06
+OPEN_JAW_ANGLE_RAD = -1.2
+
+#: The hand-off target (R-C3): the object centre in the world frame at its
+#: resting height, with the fixture's upright orientation.
+TARGET_POSITION = (0.150, -0.25578, 0.66773)
+TARGET_ORIENTATION = (0.702334, -0.082016, -0.082016, 0.702334)
+TARGET_POSE = (TARGET_POSITION, TARGET_ORIENTATION)
+
+#: How long the action may take from goal to result (the full sequence is
+#: ~130-250 s on this stack; generous so a loaded host does not false-fail).
+ACTION_TIMEOUT_S = 480.0
+#: Interval between the test's independent sim samples during the action.
+SAMPLE_INTERVAL_S = 0.4
+
+#: The assumed-success status of a completed action goal.
+STATUS_SUCCEEDED = 4
+
+#: The sim's derived MJCF (``mujoco.launch.py`` writes it at launch time).
+DERIVED_MJCF = os.path.join(os.path.expanduser('~'), '.ros',
+                            'sisyphus_derived_scene.xml')
+
+
+def _fixture_path():
+    """Return the installed share path of the shipped ``remote`` fixture."""
+    from ament_index_python.packages import get_package_share_directory
+    return os.path.join(get_package_share_directory('robot_moveit'), 'world',
+                        'remote_pick_world.json')
+
+
+def fixture_document():
+    """Return the shipped fixture parsed as a ``robot_world`` document."""
+    from robot_world.storage import read_document
+    return read_document(_fixture_path())
+
+
+class _PickPlaceStack(_ExecutionStack):
+    """The execution stack, launched against the shipped ``remote`` fixture."""
+
+    DOMAIN_BASE = PICK_PLACE_DOMAIN_BASE
+    WORLD_FILENAME = 'i149_pick_place_%s_%d.json'
+
+    def _write_world(self, path):
+        """Install the ``remote`` fixture as the live world-state file."""
+        return _install_fixture(path)
+
+
+@pytest.fixture(scope='module')
+def stack():
+    """One *ready* pick-and-place stack for the module, retried on fresh domains."""
+    last_error = None
+    for attempt in range(_BRINGUP_ATTEMPTS):
+        domain_id = (_unique_domain_id(PICK_PLACE_DOMAIN_BASE) if attempt == 0
+                     else _next_retry_domain_id(
+                         _unique_domain_id(PICK_PLACE_DOMAIN_BASE)))
+        try:
+            running = _bring_up_stack(domain_id, _PickPlaceStack)
+        except Exception as exc:  # noqa: BLE001 - retry decision below
+            last_error = exc
+            if not _is_transient_bringup_failure(str(exc)):
+                raise
+            if attempt + 1 < _BRINGUP_ATTEMPTS:
+                print('[i149-prc] bringup attempt %d/%d failed transiently; '
+                      'relaunching on a fresh domain'
+                      % (attempt + 1, _BRINGUP_ATTEMPTS))
+            continue
+        with running:
+            yield running
+        return
+    raise AssertionError(
+        'the pick-and-place stack never came up after %d attempts; last '
+        'error:\n%s' % (_BRINGUP_ATTEMPTS, last_error))
+
+
+# -- independent geometry (deliberately not the module's helpers) -----------
+
+def _rotation_matrix(quaternion):
+    """Return the 3x3 rotation matrix of ``(qx, qy, qz, qw)``."""
+    qx, qy, qz, qw = quaternion
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    return np.array([
+        [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw),
+         2 * (qx * qz + qy * qw)],
+        [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz),
+         2 * (qy * qz - qx * qw)],
+        [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw),
+         1 - 2 * (qx * qx + qy * qy)],
+    ])
+
+
+def _pose_matrix(pose):
+    """Return the 4x4 matrix of a world ``((x, y, z), q)`` pose."""
+    matrix = np.eye(4)
+    matrix[:3, :3] = _rotation_matrix(pose[1])
+    matrix[:3, 3] = pose[0]
+    return matrix
+
+
+def _relative_delta(reference, target):
+    """Return ``(translation_m, rotation_deg)`` of ``target`` in ``reference``."""
+    relative = np.linalg.inv(reference) @ target
+    translation = float(np.linalg.norm(relative[:3, 3]))
+    cosine = (float(np.trace(relative[:3, :3])) - 1.0) / 2.0
+    angle = math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
+    return translation, angle
+
+
+def _upright_error_deg(pose):
+    """Return the angle (deg) between the part's local +y and world +z."""
+    rotation = _rotation_matrix(pose[1])
+    # Local +y is the rotation's second column; its world z component is [2, 1].
+    return math.degrees(math.acos(max(-1.0, min(1.0, float(rotation[2, 1])))))
+
+
+def _quaternion_multiply(first, second):
+    """Return the Hamilton product of two ``(qx, qy, qz, qw)`` quaternions."""
+    ax, ay, az, aw = first
+    bx, by, bz, bw = second
+    return (aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz)
+
+
+# -- stack-facing helpers ----------------------------------------------------
+
+def _body_state(stack, client, name):
+    """Return a sim body's world pose via the sim's ``GetBodyState`` service."""
+    from mujoco_ros2_control.srv import GetBodyState
+    request = GetBodyState.Request()
+    request.body_name = name
+    response = stack.call(client, request, timeout=15.0)
+    assert response.success, (
+        'GetBodyState(%r) failed: %s' % (name, response.message))
+    position = response.pose.position
+    orientation = response.pose.orientation
+    return ((float(position.x), float(position.y), float(position.z)),
+            (float(orientation.x), float(orientation.y),
+             float(orientation.z), float(orientation.w)))
+
+
+def _scene_snapshot(stack, client):
+    """Return ``(world_ids, attached_ids)`` from MoveIt's planning scene."""
+    from moveit_msgs.msg import PlanningSceneComponents
+    from moveit_msgs.srv import GetPlanningScene
+    request = GetPlanningScene.Request()
+    request.components.components = (
+        PlanningSceneComponents.WORLD_OBJECT_GEOMETRY
+        | PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS)
+    response = stack.call(client, request, timeout=60.0)
+    scene = response.scene
+    world = {obj.id for obj in scene.world.collision_objects}
+    attached = {item.object.id
+                for item in scene.robot_state.attached_collision_objects}
+    return world, attached
+
+
+def _wait_for_scene(stack, client, object_id, *, present=True, timeout=60.0):
+    """Poll the planning scene until ``object_id`` (dis)appears; return the ids."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            world, attached = _scene_snapshot(stack, client)
+        except Exception:  # noqa: BLE001 - service may still be starting
+            stack.spin_for(0.3)
+            continue
+        if (object_id in world) == present:
+            return world, attached
+        stack.spin_for(0.3)
+    return None, None
+
+
+class _JawRecorder:
+    """Record the right gripper's ``/joint_states`` angle independently."""
+
+    def __init__(self, node):
+        """Subscribe to ``/joint_states`` and keep the right jaw samples."""
+        from sensor_msgs.msg import JointState
+        self.samples = []
+        name = '%s_gripper' % gs.SIDE
+
+        def _on_joint_state(message):
+            values = dict(zip(message.name, message.position))
+            if name in values:
+                self.samples.append((time.monotonic(), float(values[name])))
+
+        self._subscription = node.create_subscription(
+            JointState, '/joint_states', _on_joint_state, 50)
+
+
+def _goal_message(target_pose):
+    """Build the ``PickAndPlace.Goal`` driving the shipped remote to the target."""
+    from robot_moveit_ros_interfaces.action import PickAndPlace
+    goal = PickAndPlace.Goal()
+    goal.object_id = gs.OBJECT_ID
+    goal.use_target_pose = True
+    (x, y, z), (qx, qy, qz, qw) = target_pose
+    goal.target_pose.position.x = float(x)
+    goal.target_pose.position.y = float(y)
+    goal.target_pose.position.z = float(z)
+    goal.target_pose.orientation.x = float(qx)
+    goal.target_pose.orientation.y = float(qy)
+    goal.target_pose.orientation.z = float(qz)
+    goal.target_pose.orientation.w = float(qw)
+    goal.target_location = ''
+    goal.arm = gs.SIDE
+    return goal
+
+
+def _wait_for_action_server(stack, client, timeout=STACK_READY_TIMEOUT_S):
+    """Spin until the ``pick_and_place`` action server is advertised."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        stack.spin_for(0.1)
+        if client.server_is_ready():
+            return
+    raise AssertionError(
+        'the pick_and_place action server never appeared within %.0fs; '
+        'stack log tail:\n%s' % (timeout, stack.logs[-4000:]))
+
+
+@pytest.fixture(scope='module')
+def observation(stack):
+    """Drive the public action once and return the result plus independent reads."""
+    from mujoco_ros2_control.srv import GetBodyState
+    from rclpy.action import ActionClient
+    from robot_moveit_ros_interfaces.action import PickAndPlace
+    from moveit_msgs.srv import GetPlanningScene
+
+    record = {
+        'fixture': fixture_document(),
+        'world_path': stack._world_path,
+        'target_pose': TARGET_POSE,
+        'feedback': [],
+        'stages': [],
+        'samples': [],
+    }
+    scene_client = stack.client(
+        GetPlanningScene, gs.PLANNING_SCENE_SERVICE)
+    world_ids, attached_ids = _wait_for_scene(stack, scene_client, gs.OBJECT_ID)
+    assert world_ids is not None, (
+        'the planning scene never received %r from the fixture:\n%s'
+        % (gs.OBJECT_ID, stack.logs[-2000:]))
+    record['scene_ids_before'] = world_ids
+    record['attached_before'] = attached_ids
+
+    sim_client = stack.client(GetBodyState, gs.SIM_GET_BODY_STATE)
+    recorder = _JawRecorder(stack._node)
+    client = ActionClient(stack._node, PickAndPlace, pp.ACTION_NAME)
+    _wait_for_action_server(stack, client)
+
+    def _on_feedback(feedback_message):
+        feedback = feedback_message.feedback
+        record['feedback'].append((feedback.stage, feedback.detail))
+
+    goal = _goal_message(record['target_pose'])
+    started = time.monotonic()
+    send_future = client.send_goal_async(goal, feedback_callback=_on_feedback)
+    deadline = time.monotonic() + 60.0
+    while not send_future.done() and time.monotonic() < deadline:
+        stack.spin_for(0.1)
+    assert send_future.done(), 'the action goal was not sent in time'
+    goal_handle = send_future.result()
+    assert goal_handle is not None and goal_handle.accepted, (
+        'the pick_and_place action rejected the goal')
+    result_future = goal_handle.get_result_async()
+
+    last_sample = 0.0
+    while (time.monotonic() < started + ACTION_TIMEOUT_S
+           and not result_future.done()):
+        stack.spin_for(0.1)
+        now = time.monotonic()
+        if now - last_sample >= SAMPLE_INTERVAL_S:
+            last_sample = now
+            try:
+                object_pose = _body_state(stack, sim_client, gs.OBJECT_ID)
+                gripper_pose = _body_state(
+                    stack, sim_client, gs.GRIPPER_SIM_BODY % gs.SIDE)
+            except Exception:  # noqa: BLE001 - a missed sample is not a failure
+                continue
+            record['samples'].append(
+                (now - started, object_pose, gripper_pose))
+    assert result_future.done(), (
+        'the pick_and_place action did not finish within %.0fs; feedback '
+        'tail: %r' % (ACTION_TIMEOUT_S, record['feedback'][-10:]))
+    wrapped = result_future.result()
+    record['status'] = int(wrapped.status)
+    record['result'] = wrapped.result
+    record['seconds'] = time.monotonic() - started
+    # Let any feedback/state messages published just before the result land.
+    stack.spin_for(0.5)
+    record['final_object'] = _body_state(stack, sim_client, gs.OBJECT_ID)
+    record['start_object'] = (record['samples'][0][1]
+                              if record['samples'] else None)
+    record['jaw_angle'] = recorder.samples[-1][1] if recorder.samples else None
+    record['jaw_samples'] = list(recorder.samples)
+    world_after, attached_after = _wait_for_scene(
+        stack, scene_client, gs.OBJECT_ID, present=True, timeout=60.0)
+    record['scene_ids_after'] = world_after or set()
+    record['attached_after'] = attached_after or set()
+    for stage, _ in record['feedback']:
+        record['stages'].append(stage)
+    lines = stack.logs.splitlines()
+    key = [line for line in lines
+           if any(token in line for token in (
+               'pick base goal', 'verdict ', 'trace after_', 'carry stop',
+               'carry reached', 'lower stop', 'place settle'))]
+    print('[i149-prc] sequence evidence:\n' + '\n'.join(key[-24:]))
+    if not record['result'].success:
+        interesting = [line for line in lines
+                       if any(token in line for token in (
+                           'pick_and_place', 'verdict', 'trace ', 'stage ',
+                           'carry', 'lower', 'grip-preserving move', 'jaw ',
+                           'close step', 'alignment ', 'settle'))]
+        print('[i149-prc] stack log (filtered tail):\n'
+              + '\n'.join(interesting[-200:]))
+    return record
+
+
+def _stage_report(result):
+    """Return a readable dump of the sequencer's audit trail (for failures)."""
+    return '\n'.join(
+        '  %-24s %s %s' % (name, 'ok ' if ok else 'FAIL', detail)
+        for name, ok, detail in result.stages)
+
+
+def test_action_succeeds_with_every_verdict(observation):
+    """Acceptance 1: the public action reports a complete, verified pick-place."""
+    result = observation['result']
+    assert observation['status'] == STATUS_SUCCEEDED, (
+        'the action goal did not succeed (status %r): error=%r message=%r'
+        % (observation['status'], result.error, result.message))
+    assert result.success, (
+        'the action reported failure: error=%r message=%r feedback=%r'
+        % (result.error, result.message, observation['feedback'][-12:]))
+    assert result.error == ''
+    assert result.jaws_stalled, 'jaws_stalled_on_part verdict failed: %r' % (
+        result.message,)
+    assert result.pads_bearing, 'pad_bearing verdict failed: %r' % (
+        result.message,)
+    assert result.part_tracked, 'part_followed verdict failed: %r' % (
+        result.message,)
+    assert result.object_at_target, 'object_at_target verdict failed: %r' % (
+        result.message,)
+    assert result.gripper_open, 'gripper_open verdict failed: %r' % (
+        result.message,)
+    assert result.position_error_m <= PLACE_TOLERANCE_M, (
+        'the action reported position error %.4f m (limit %.3f)'
+        % (result.position_error_m, PLACE_TOLERANCE_M))
+    assert result.orientation_error_deg <= ORIENTATION_TOLERANCE_DEG, (
+        'the action reported orientation error %.1f deg (limit %.0f)'
+        % (result.orientation_error_deg, ORIENTATION_TOLERANCE_DEG))
+    assert result.jaw_angle <= OPEN_JAW_ANGLE_RAD, (
+        'the action reported jaw angle %.4f rad (limit <= %.2f)'
+        % (result.jaw_angle, OPEN_JAW_ANGLE_RAD))
+    print('[i149-prc] action result: position error %.4f m, orientation %.1f '
+          'deg, jaw %.4f rad, %.1f s; message: %s'
+          % (result.position_error_m, result.orientation_error_deg,
+             result.jaw_angle, observation['seconds'], result.message))
+
+
+def test_placed_object_is_at_the_target_pose_in_the_sim(observation):
+    """Acceptance 1/2: the sim's own object pose is at the hand-off target."""
+    final_pose = observation['final_object']
+    position_error = math.dist(final_pose[0], TARGET_POSITION)
+    upright = _upright_error_deg(final_pose)
+    orientation = _relative_delta(_pose_matrix(final_pose),
+                                  _pose_matrix(TARGET_POSE))[1]
+    height_error = abs(final_pose[0][2] - TARGET_POSITION[2])
+    print('[i149-prc] sim final object pose: %s; position error %.4f m, upright '
+          '%.1f deg, orientation %.1f deg, height error %.4f m'
+          % (tuple(round(float(v), 5) for v in final_pose[0]), position_error,
+             upright, orientation, height_error))
+    assert position_error <= PLACE_TOLERANCE_M, (
+        'the placed object is %.4f m from the target (limit %.3f m); pose %r'
+        % (position_error, PLACE_TOLERANCE_M, final_pose))
+    assert upright <= UPRIGHT_TOLERANCE_DEG, (
+        'the placed object is %.1f deg off upright (limit %.0f deg)'
+        % (upright, UPRIGHT_TOLERANCE_DEG))
+    assert orientation <= ORIENTATION_TOLERANCE_DEG, (
+        'the placed object is %.1f deg off the target orientation (limit %.0f '
+        'deg)' % (orientation, ORIENTATION_TOLERANCE_DEG))
+    assert height_error <= PLACE_TOLERANCE_M, (
+        'the placed object rests %.4f m from the target height (limit %.3f m)'
+        % (height_error, PLACE_TOLERANCE_M))
+    # The action's reported pose must agree with this independent re-read.
+    placed_message = observation['result'].placed_pose
+    reported = ((placed_message.position.x, placed_message.position.y,
+                 placed_message.position.z),
+                (placed_message.orientation.x, placed_message.orientation.y,
+                 placed_message.orientation.z, placed_message.orientation.w))
+    assert math.dist(reported[0], final_pose[0]) <= 0.01, (
+        'the action reported placed_pose %r but the sim now reads %r'
+        % (reported, final_pose))
+
+
+def test_gripper_is_open_after_placement(observation):
+    """Acceptance 2: the jaws are open -- read independently from /joint_states."""
+    angle = observation['jaw_angle']
+    assert angle is not None, (
+        'no right_gripper /joint_states sample was recorded')
+    print('[i149-prc] independent right_gripper angle after placement: '
+          '%.4f rad (action reported %.4f rad)'
+          % (angle, observation['result'].jaw_angle))
+    assert angle <= OPEN_JAW_ANGLE_RAD, (
+        'the right_gripper jaw angle is %.4f rad after placement (need <= '
+        '%.2f rad: the gripper is not open)' % (angle, OPEN_JAW_ANGLE_RAD))
+    assert abs(angle - observation['result'].jaw_angle) <= 0.1, (
+        'the action reported jaw angle %.4f rad but /joint_states reads %.4f'
+        % (observation['result'].jaw_angle, angle))
+
+
+def test_carry_tracking_is_measured_from_the_sim(observation):
+    """Acceptance 2: during the carry the object tracked the gripper (no drop).
+
+    Read from the test's own ``GetBodyState`` samples of the remote and the
+    gripper's wrist-roll body taken while the action ran:
+    * the object rose at least 0.03 m off its resting height (it was lifted),
+    * while lifted (z >= start + 0.02 m) its pose in the gripper's frame stayed
+      within 0.025 m / 15 deg of the first lifted sample (no drop/slip),
+    * it travelled at least 0.06 m from its start position.
+    """
+    samples = observation['samples']
+    start_pose = observation['start_object']
+    assert start_pose is not None and len(samples) >= 3, (
+        'too few sim samples to judge the carry: %d' % len(samples))
+    start_z = start_pose[0][2]
+    max_z = max(object_pose[0][2] for _, object_pose, _ in samples)
+    rise = max_z - start_z
+    lifted = [(elapsed, object_pose, gripper_pose)
+              for elapsed, object_pose, gripper_pose in samples
+              if object_pose[0][2] >= start_z + 0.02]
+    assert lifted, (
+        'the object was never sampled lifted (max z %.4f vs start %.4f)'
+        % (max_z, start_z))
+    first_relative = (np.linalg.inv(_pose_matrix(lifted[0][2]))
+                      @ _pose_matrix(lifted[0][1]))
+    reference = _relative_delta(np.eye(4), first_relative)
+    max_drift_m = 0.0
+    max_drift_deg = 0.0
+    for _, object_pose, gripper_pose in lifted:
+        relative = (np.linalg.inv(_pose_matrix(gripper_pose))
+                    @ _pose_matrix(object_pose))
+        delta_m, delta_deg = _relative_delta(first_relative, relative)
+        max_drift_m = max(max_drift_m, delta_m)
+        max_drift_deg = max(max_drift_deg, delta_deg)
+    final_position = observation['final_object'][0]
+    displacement = math.dist(final_position, start_pose[0])
+    print('[i149-prc] independent carry: rise %.4f m, displacement %.4f m, '
+          'eef-frame drift %.4f m / %.1f deg over %d lifted samples '
+          '(reference length %.4f m / %.1f deg)'
+          % (rise, displacement, max_drift_m, max_drift_deg, len(lifted),
+             reference[0], reference[1]))
+    assert rise >= MIN_CARRY_RISE_M, (
+        'the object only rose %.4f m (need >= %.2f m)' % (rise, MIN_CARRY_RISE_M))
+    assert max_drift_m <= MAX_CARRY_DRIFT_M, (
+        'the object drifted %.4f m in the gripper frame while lifted (limit '
+        '%.3f m)' % (max_drift_m, MAX_CARRY_DRIFT_M))
+    assert max_drift_deg <= MAX_CARRY_DRIFT_DEG, (
+        'the object rotated %.1f deg in the gripper frame while lifted (limit '
+        '%.0f deg)' % (max_drift_deg, MAX_CARRY_DRIFT_DEG))
+    assert displacement >= MIN_CARRY_DISPLACEMENT_M, (
+        'the object only moved %.4f m from its start (need >= %.2f m)'
+        % (displacement, MIN_CARRY_DISPLACEMENT_M))
+
+
+def test_action_publishes_stage_feedback(observation):
+    """R-C4: the node publishes a Feedback update for each stage."""
+    stages = observation['stages']
+    for expected in ('pre_grasp', 'align', 'lift_0', 'measure_after_carry',
+                     'open', 'measure_after_place', 'object_at_target',
+                     'gripper_open', 'done'):
+        assert expected in stages, (
+            'no %r feedback was published; got %r' % (expected, stages))
+    assert any(stage.startswith('carry_') for stage in stages), (
+        'no carry_* feedback was published; got %r' % stages)
+    assert any(stage.startswith('lower_') for stage in stages), (
+        'no lower_* feedback was published; got %r' % stages)
+
+
+def test_no_attach_or_equality_in_the_pick_and_place_path(observation):
+    """Acceptance 3: no attach-on-close anywhere -- read off run artifacts."""
+    assert os.path.exists(DERIVED_MJCF), (
+        'the derived MJCF %s was not materialized; acceptance 3 cannot be '
+        'evidenced' % DERIVED_MJCF)
+    with open(DERIVED_MJCF) as handle:
+        mjcf = handle.read()
+    assert '<equality' not in mjcf, (
+        'the derived MJCF contains an <equality> element -- the sim is '
+        'constraining something, so "held by friction" is not what this run '
+        'shows')
+    marker = 'name="%s"' % gs.OBJECT_ID
+    assert marker in mjcf, (
+        'the remote body %r is not in the derived MJCF; the fixture never '
+        'reached the sim' % gs.OBJECT_ID)
+    start = mjcf.index(marker)
+    block = mjcf[start:mjcf.index('</body>', start)]
+    assert '<freejoint' in block, (
+        'the remote body in the derived MJCF is not free-jointed (%r)'
+        % block[:200])
+    assert '<weld' not in block and 'equality' not in block, (
+        'the remote body carries a weld/equality link -- attach-on-close:'
+        '\n%s' % block[:400])
+
+    assert observation['fixture'].find_object(gs.OBJECT_ID).held_by is None, (
+        'the fixture document itself already records the remote as held')
+    live_path = observation['world_path']
+    assert live_path and os.path.exists(live_path), (
+        'the live world-state file %r is gone; the held_by evidence cannot be '
+        'read' % live_path)
+    from robot_world.storage import read_document
+    live_object = read_document(live_path).find_object(gs.OBJECT_ID)
+    assert live_object is not None, (
+        'the live world file no longer contains the remote')
+    assert live_object.held_by is None, (
+        'the live world file records the remote as held_by=%r -- the '
+        'pick-and-place path wrote the attach bookkeeping (D34) it must not'
+        % live_object.held_by)
+    assert not observation['attached_after'], (
+        'MoveIt reports attached collision objects after the action: %r'
+        % sorted(observation['attached_after']))
+
+
+def test_planning_scene_is_restored_after_the_pick_and_place(observation):
+    """R-C1: the exclusion is temporary -- the object is mirrored again after."""
+    assert gs.OBJECT_ID in observation['scene_ids_after'], (
+        'the planning scene never got %r back after the action; the exclusion '
+        'was left in place (scene: %r)'
+        % (gs.OBJECT_ID, sorted(observation['scene_ids_after'])))
+
+
+# -- pure helpers (no robot, no graph) --------------------------------------
+
+def test_validate_goal_requires_object_id_arm_and_exactly_one_target():
+    """The goal-field validation mirrors cartesian_goal's explicit switch."""
+    assert pp.validate_goal('', '', True, '') != ''
+    assert pp.validate_goal('remote_1', 'left', True, '') != ''
+    assert pp.validate_goal('remote_1', 'right', True, '') == ''
+    assert pp.validate_goal('remote_1', '', False, '') != ''
+    assert pp.validate_goal('remote_1', '', True, 'kitchen') != ''
+    assert pp.validate_goal('remote_1', 'right', True, '') == ''
+    assert pp.validate_goal('remote_1', '', True, '') == ''
+    assert pp.validate_goal('remote_1', '', False, 'kitchen') == ''
+
+
+def test_resolve_target_prefers_explicit_pose_and_resolves_locations():
+    """use_target_pose wins; a named location resolves from the world document."""
+    document = fixture_document()
+    pose, error = pp.resolve_target(True, TARGET_POSE, 'kitchen', document)
+    assert error == ''
+    assert pose == TARGET_POSE
+    pose, error = pp.resolve_target(False, None, 'kitchen', document)
+    assert error == ''
+    assert pose[0] == pytest.approx((2.0, 0.0, 0.0), abs=1e-9)
+    assert pose[1] == pytest.approx((0.0, 0.0, 0.0, 1.0), abs=1e-9)
+    pose, error = pp.resolve_target(False, None, 'kitchen', None)
+    assert pose is None and 'world document is required' in error
+
+
+def test_unknown_location_refusal_mirrors_semantic_nav_wording():
+    """An unknown target_location lists the known locations (semantic_nav)."""
+    document = fixture_document()
+    pose, error = pp.resolve_target(False, None, 'nowhere', document)
+    assert pose is None
+    assert error == ("unknown location 'nowhere'; known locations: charger, "
+                     + 'kitchen, living_room, table')
+
+
+def test_xy_step_stops_within_tolerance_and_clamps_to_step():
+    """One measured carry leg: stop inside tolerance, otherwise clamp to step."""
+    assert pp.xy_step((0.0, 0.0), (0.002, 0.0)) == (0.0, 0.0)
+    dx, dy = pp.xy_step((0.0, 0.0), (0.10, 0.0))
+    assert dx == pytest.approx(0.025, abs=1e-12)
+    assert dy == pytest.approx(0.0, abs=1e-12)
+    dx, dy = pp.xy_step((0.0, 0.0), (0.003, 0.004))
+    assert (dx, dy) == pytest.approx((0.003, 0.004), abs=1e-12)
+    dx, dy = pp.xy_step((0.10, 0.20), (0.10, 0.20))
+    assert (dx, dy) == (0.0, 0.0)
+
+
+def test_lower_step_clamps_to_remaining_and_respects_tip_floor():
+    """The lower leg stops at the floor and never grazes the support top."""
+    # Far above the floor: a full step.
+    assert pp.lower_step(0.72, 0.67573) == pytest.approx(0.025, abs=1e-12)
+    # Close to the floor: only the remaining distance.
+    assert pp.lower_step(0.680, 0.67573) == pytest.approx(0.00427, abs=1e-9)
+    # At/below the floor: stop.
+    assert pp.lower_step(0.67573, 0.67573) == 0.0
+    assert pp.lower_step(0.670, 0.67573) == 0.0
+    # Fingertip clearance limits the step (support top 0.64273 + 5 mm).
+    assert pp.lower_step(0.72, 0.67573, lowest_corner_z=0.65073,
+                         support_top=0.64273) == pytest.approx(0.003, abs=1e-9)
+    # Already below the clearance floor: stop (never lean into the support).
+    assert pp.lower_step(0.72, 0.67573, lowest_corner_z=0.64373,
+                         support_top=0.64273) == 0.0
+
+
+def test_step_toward_interpolates_and_clamps():
+    """step_toward is the generic straight-line waypoint helper."""
+    assert pp.step_toward((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.1) == (
+        0.0, 0.0, 0.0)
+    assert pp.step_toward((0.0, 0.0, 0.0), (0.003, 0.0, 0.0), 0.1) == (
+        pytest.approx((0.003, 0.0, 0.0), abs=1e-12))
+    assert pp.step_toward((0.0, 0.0, 0.0), (0.0, 0.0, 0.10), 0.025) == (
+        pytest.approx((0.0, 0.0, 0.025), abs=1e-12))
+
+
+def test_placement_verdict_passes_at_target_and_reports_errors():
+    """The target pose itself passes with zero errors and a human detail."""
+    ok, detail = pp.placement_verdict(TARGET_POSE, TARGET_POSE)
+    assert ok
+    assert 'position error 0.0000 m' in detail
+    assert 'upright 0.0 deg' in detail
+    assert 'orientation 0.0 deg' in detail
+    errors = pp.placement_errors(TARGET_POSE, TARGET_POSE)
+    assert errors == pytest.approx((0.0, 0.0, 0.0), abs=1e-6)
+
+
+def test_placement_verdict_rejects_position_upright_and_orientation():
+    """Each of the three R-C3 bounds rejects on its own."""
+    # Position 4 cm off the target.
+    far = ((TARGET_POSITION[0] - 0.04, TARGET_POSITION[1], TARGET_POSITION[2]),
+           TARGET_ORIENTATION)
+    ok, detail = pp.placement_verdict(far, TARGET_POSE)
+    assert not ok and 'position error 0.0400 m' in detail
+    # Flat rather than upright: the identity orientation points local +y along
+    # world +y (90 deg off upright).
+    flat = (TARGET_POSITION, (0.0, 0.0, 0.0, 1.0))
+    ok, detail = pp.placement_verdict(flat, TARGET_POSE)
+    assert not ok and 'upright 90.0 deg' in detail
+    # Upright but yawed 90 deg about its own local +y: upright passes, the
+    # full orientation error fails.
+    root = math.sqrt(0.5)
+    yawed = _quaternion_multiply(TARGET_ORIENTATION, (0.0, root, 0.0, root))
+    upright_yawed = (TARGET_POSITION, yawed)
+    position, orientation, upright = pp.placement_errors(
+        upright_yawed, TARGET_POSE)
+    assert upright <= UPRIGHT_TOLERANCE_DEG
+    assert orientation == pytest.approx(90.0, abs=1e-6)
+    ok, detail = pp.placement_verdict(upright_yawed, TARGET_POSE)
+    assert not ok and 'orientation' in detail
+
+
+def test_gripper_open_verdict_on_open_and_closed_jaw():
+    """gripper_open passes at/below -1.2 rad and reports angle and gap."""
+    ok, detail = pp.gripper_open_verdict(gs.OPEN_ANGLE)
+    assert ok and 'jaw angle -1.5000 rad' in detail
+    assert 'gap 0.2888' in detail
+    ok, detail = pp.gripper_open_verdict(-1.2)
+    assert ok
+    ok, detail = pp.gripper_open_verdict(-0.05)
+    assert not ok and 'jaw angle -0.0500 rad' in detail
+
+
+def test_carry_verdict_uses_the_pc_displacement_bound():
+    """part_followed passes at 0.07 m displacement (PR-C's 0.06 m) and fails 0.05."""
+    drift = (0.005, 2.0)
+    ok, detail = pp.carry_verdict((0.07, 0.04, drift, 20.0))
+    assert ok and 'displacement 0.0700 m (need >= 0.06)' in detail
+    ok, detail = pp.carry_verdict((0.05, 0.04, drift, 20.0))
+    assert not ok and 'displacement 0.0500 m' in detail
+    ok, _ = pp.carry_verdict((0.09, 0.02, drift, 20.0))
+    assert not ok  # rise below 0.03 m
+    ok, _ = pp.carry_verdict((0.09, 0.04, (0.030, 2.0), 20.0))
+    assert not ok  # eef-frame drift above 0.025 m
+    ok, _ = pp.carry_verdict((0.09, 0.04, (0.005, 20.0), 20.0))
+    assert not ok  # eef-frame rotation above 15 deg
+    ok, detail = pp.carry_verdict(None)
+    assert not ok and 'no after-carry measurement' in detail
+
+
+def test_failing_placement_verdicts_flip_pick_and_place_success():
+    """A failing verdict flips PickAndPlaceResult.success (and is recorded)."""
+    sequencer = object.__new__(pp.PickAndPlaceSequencer)
+    sequencer._log = lambda message: None
+    sequencer._feedback = lambda stage, detail: None
+
+    failing = pp.PickAndPlaceResult()
+    sequencer._verdict(
+        failing, 'object_at_target', lambda: ((0.0, 0.0, 0.0), (0, 0, 0, 1)),
+        lambda pose: pp.placement_verdict(pose, TARGET_POSE))
+    assert not failing.success
+    assert [stage[0] for stage in failing.failures] == ['object_at_target']
+    assert failing.verdicts == {'object_at_target': False}
+
+    passing = pp.PickAndPlaceResult()
+    sequencer._verdict(
+        passing, 'object_at_target', lambda: TARGET_POSE,
+        lambda pose: pp.placement_verdict(pose, TARGET_POSE))
+    assert passing.success
+    assert passing.verdicts == {'object_at_target': True}
+
+    closed = pp.PickAndPlaceResult()
+    sequencer._verdict(closed, 'gripper_open', lambda: -0.05,
+                       lambda angle: pp.gripper_open_verdict(angle))
+    assert not closed.success
+    assert closed.verdicts == {'gripper_open': False}
+
+
+def test_target_rest_height_and_support_geometry_match_the_fixture():
+    """The R-C3 target is the fixture's upright rest centre on the derived pad."""
+    fixture = fixture_document()
+    remote = fixture.find_object(gs.OBJECT_ID)
+    assert remote is not None, 'the shipped fixture has no %r' % gs.OBJECT_ID
+    orientation = (remote.pose.orientation.x, remote.pose.orientation.y,
+                   remote.pose.orientation.z, remote.pose.orientation.w)
+    assert orientation == pytest.approx(TARGET_ORIENTATION, abs=1e-5)
+    # The fixture document is authored 15 mm low; the settled rest height is
+    # the upright centre (GRASP_TARGET's z).
+    assert remote.pose.position.z == pytest.approx(0.65273, abs=1e-5)
+    assert TARGET_POSITION[2] == pytest.approx(gs.GRASP_TARGET[2], abs=1e-5)
+    assert TARGET_POSITION[2] - remote.pose.position.z == pytest.approx(
+        0.015, abs=1e-5)
+    # 0.1027 m from the pick centre (R-C3).
+    assert math.dist(TARGET_POSITION, gs.GRASP_TARGET) == pytest.approx(
+        0.1027, abs=0.001)
+    # The support top is the rest centre minus half the upright part's face
+    # height; it matches the derived pad top (0.64273).
+    assert pp.REST_HALF_HEIGHT_M == pytest.approx(0.025, abs=1e-9)
+    assert (TARGET_POSITION[2] - pp.REST_HALF_HEIGHT_M) == pytest.approx(
+        0.64273, abs=1e-5)
+
+
+def test_pose_conversion_round_trips_through_the_action_message():
+    """The pose tuple <-> geometry_msgs/Pose helpers are lossless."""
+    message = pp.pose_message_from_tuple(TARGET_POSE)
+    converted = pp.pose_tuple_from_message(message)
+    assert converted[0] == pytest.approx(TARGET_POSITION, abs=1e-9)
+    assert converted[1] == pytest.approx(TARGET_ORIENTATION, abs=1e-9)
+    normalized = pp.normalized_pose(((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 0.0)))
+    assert normalized == ((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0))
+    normalized = pp.normalized_pose(((0.0, 0.0, 0.0), (2.0, 0.0, 0.0, 0.0)))
+    assert normalized == ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0))

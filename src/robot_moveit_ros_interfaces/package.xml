@@ -3,7 +3,7 @@
 <package format="3">
   <name>robot_moveit_ros_interfaces</name>
   <version>0.0.0</version>
-  <description>ROS 2 service definition for the MoveIt Cartesian-goal node (PR2 / issue #147).</description>
+  <description>ROS 2 service/action definitions for the MoveIt Cartesian-goal node (PR2 / issue #147) and the pick-and-place action (PR-C / issue #149).</description>
   <maintainer email="hejaca00@gmail.com">Jaime</maintainer>
   <license>MIT</license>
 
