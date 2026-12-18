@@ -78,8 +78,15 @@ from test_moveit_execution import (
 #: suite's :func:`_unique_domain_id`).
 GRASP_DOMAIN_BASE = 140
 
-#: Acceptance 2's bounds (R6, the manager's numbers).
-MAX_RELATIVE_DRIFT_M = 0.015
+#: Acceptance 2's bounds (R6, the manager's numbers). ``MAX_RELATIVE_DRIFT_M``
+#: was recalibrated 0.015 -> 0.025 m (ruling M30, 2026-12-18): the pre-data
+#: 0.015 m bound sat inside the measured eef-frame drift distribution
+#: (0.004-0.022 m over ~25 runs, median ~0.010 m), whose residual is
+#: stochastic contact sag during the carry; all contact levers are measured
+#: closed (M22-M29). 0.025 m still keeps the criterion meaningful against the
+#: 0.10 m displacement bound. Rotation (15 deg) and displacement (0.10 m) are
+#: unchanged.
+MAX_RELATIVE_DRIFT_M = 0.025
 MAX_RELATIVE_DRIFT_DEG = 15.0
 MIN_OBJECT_DISPLACEMENT_M = 0.10
 

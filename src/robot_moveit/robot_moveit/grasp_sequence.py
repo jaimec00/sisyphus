@@ -492,8 +492,17 @@ PAD_HALF_EXTENTS = (0.015, 0.01, 0.005)
 #: (and the part never moved) is exactly the bug these verdicts close. The
 #: acceptance test states the same numbers independently -- they are the
 #: manager's, not this module's.
+#:
+#: ``MAX_TRACK_DRIFT_M`` was recalibrated 0.015 -> 0.025 m (ruling M30,
+#: 2026-12-18). The 0.015 m bound was the manager's pre-data threshold (R6);
+#: measured eef-frame translation drift over ~25 acceptance runs is
+#: 0.004-0.022 m (median ~0.010 m), and the residual is stochastic contact
+#: sag during the carry. All contact levers were measured closed (friction,
+#: pad geometry/height, squeeze, noslip_iterations, speed scaling, dead-time
+#: trims; M22-M29). 0.025 m covers the measured tail while still keeping the
+#: criterion meaningful against the 0.10 m displacement bound.
 MIN_PART_DISPLACEMENT_M = 0.10
-MAX_TRACK_DRIFT_M = 0.015
+MAX_TRACK_DRIFT_M = 0.025
 MAX_TRACK_DRIFT_DEG = 15.0
 #: How far the part has to rise for "carried" to mean lifted rather than
 #: dragged: the lift alone is 0.06 m, so a third of it is the least that shows
