@@ -273,7 +273,9 @@ PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
 LIFT_STEPS = (0.017, 0.017, 0.017)
 #: Five 25 mm legs (125 mm requested): four legs measured 75-91 mm of world x
 #: travel and left the acceptance's 0.10 m displacement (measured from the
-#: fixture) marginal at 0.089-0.098 m. The extra leg buys the margin.
+#: fixture) marginal at 0.089-0.098 m. The extra leg buys the margin. M25 tried
+#: four 31.25 mm legs (same 125 mm total): displacement fell to 0.0937 m and
+#: the sag was not reduced, so five 25 mm legs stay.
 CARRY_STEPS = (0.025, 0.025, 0.025, 0.025, 0.025)
 
 #: Jaw angles. Fully open is the joint's lower limit. The jaws are hinged
@@ -378,20 +380,24 @@ GRIP_ORIENTATION_HOLD_RAD = 0.08726646259971647  # 5 deg
 #: How long the pinch settles before the arm moves (R2(b)).
 DWELL_S = 2.0
 
-#: Extra settle between the settled measurement and the lift, so the pinch has
-#: stopped creeping before the arm takes the load.
-PRE_LIFT_SETTLE_S = 1.0
+#: Extra settle between the settled measurement and the lift. Set to 0 in
+#: RULING M25: the close already ends with ``DWELL_S`` and the sequence then
+#: dwells ``DWELL_S`` again before measuring, so this was a third second of
+#: dead time while the part hung in the pinch. Removing it shortens the time
+#: under load; the after-close measurement is still taken at the same settled
+#: pose.
+PRE_LIFT_SETTLE_S = 0.0
 
-#: MoveIt velocity/acceleration scaling for the lift and carry (R2(d)). The
-#: node's default is 0.5. Measured (issue #155 resume-7, offline MuJoCo): the
-#: derived MJCF's soft contact friction is *viscous* -- under the part's own
-#: weight it creeps out of the pinch at ~1.4 mm/s against 10 N of pad normal
-#: force, and a 0.6 -> 1.5 friction sweep changes that rate not at all (the
-#: load is far inside the friction cone; the compliance is the limit, not mu).
-#: A slow lift therefore accumulates slip for longer, while a fast one lets the
-#: pads carry the part with only a ~2 mm settling offset (measured at 5-100
-#: mm/s). The inertial transient is negligible at 0.15 kg (0.3 N at 2 m/s^2),
-#: so the MoveIt default is the right side of that trade-off.
+#: MoveIt velocity/acceleration scaling for the lift and carry (R2(d)).
+#: RULING M25 raised both from the node's 0.5 default to 1.0 (the controller
+#: accepts 1.0 and plans still execute). The slip is time/velocity driven (the
+#: M22 reduced-harness sweep: 0.689 mm/mm at 5 mm/s falling to 0.172 at 20
+#: mm/s), and on the real stack 1.0 shortened every leg from ~2.1-2.6 s to
+#: ~1.5-1.9 s. Measured on the real stack: at 0.5 the translation delta was
+#: 0.0190-0.0221 m and rise 0.0189-0.0224 m; with 1.0 the delta fell to
+#: 0.0100-0.0135 m (PASS) and the rise rose to 0.0267-0.0296 m (still just
+#: below the 0.03 m floor). Run-to-run contact state still varies. The
+#: inertial transient is negligible at 0.15 kg, so the faster motion is safe.
 LIFT_VELOCITY_SCALING = 1.0
 LIFT_ACCELERATION_SCALING = 1.0
 
