@@ -700,11 +700,19 @@ def load_mjcf_model_with_scene(world_bodies: str) -> mujoco.MjModel:
 #: stiff contact and the commanded wheel speeds are followed exactly.  Set only
 #: on the free-jointed sim path, so the welded :func:`load_mjcf_model` model
 #: (and the in-process backend) are unchanged.
-_DRIVE_INTEGRATOR_OPTION = '<option integrator="implicit"/>'
+#: RULING M23 (2026-12-18): ``noslip_iterations="1"`` is a solver-level fix for
+#: the residual pad-part tangential creep measured in the M22 probe -- the
+#: default soft-contact solver slips under a tangential load far below the
+#: friction cap (steady slip velocity ~ tangential load / contact damping,
+#: ~3.44 mm/s at the real 0.15 kg part).  It changes no material, geometry or
+#: contact compliance; the reduced harness measured slip 0.002 mm/mm vs 0.344
+#: mm/mm (stationary-pad carry -3.44 -> +0.02 mm/s).  Drivable sim path only.
+_DRIVE_INTEGRATOR_OPTION = (
+    '<option integrator="implicit" noslip_iterations="1"/>')
 
 
 def _inject_integrator(merged: str) -> str:
-    """Insert the drivable-model ``<option integrator="implicit"/>`` first.
+    """Insert the drivable-model ``<option>`` (implicit + noslip) first.
 
     MuJoCo allows exactly one ``<option>``; the overlay does not author one, so
     the element is spliced as the first child of ``<mujoco>``.  Only

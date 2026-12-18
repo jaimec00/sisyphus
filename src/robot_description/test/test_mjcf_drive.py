@@ -297,6 +297,32 @@ def test_write_mjcf_model_free_joint_but_no_floor():
         assert len(children) == ROLLER_COUNT, (link, len(children))
 
 
+def test_write_mjcf_model_drivable_option_adds_noslip_only_to_drive():
+    """RULING M23: the drivable option adds ``noslip_iterations="1"``.
+
+    The drivable sim path carries the implicit integrator plus the noslip
+    solver option (solver-level; no material/geometry change).  MuJoCo allows
+    exactly one ``<option>``, and the welded escape hatch
+    (``base_free_joint=False, floor=False``) is unchanged: no ``<option>``
+    is spliced there.
+    """
+    path, drivable_text = _write_to_tmp()
+    assert ('<option integrator="implicit" noslip_iterations="1"/>'
+            in drivable_text)
+    assert drivable_text.count('<option') == 1
+    # The compiled model actually carries the option.
+    model = mujoco.MjModel.from_xml_path(str(path))
+    assert model.opt.noslip_iterations == 1, model.opt.noslip_iterations
+    assert model.opt.integrator == int(mujoco.mjtIntegrator.mjINT_IMPLICIT)
+
+    # Welded escape hatch: no <option> spliced (unchanged PR8b model).
+    welded_path, welded_text = _write_to_tmp(
+        base_free_joint=False, floor=False)
+    assert '<option' not in welded_text
+    welded = mujoco.MjModel.from_xml_path(str(welded_path))
+    assert welded.opt.noslip_iterations == 0, welded.opt.noslip_iterations
+
+
 def test_write_mjcf_model_returns_the_text_it_wrote():
     """The return value is exactly the file contents (the caller-inspection seam)."""
     path, text = _write_to_tmp()
