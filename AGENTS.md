@@ -46,20 +46,21 @@ open questions: `docs/design/PROJECT.md`. Read those before any non-trivial work
 
 ## Roles (hierarchy)
 - **Jaime** — product owner. High-level features; final authority on design forks.
-- **Sisyphus (Pi, OpenClaw)** — top manager / product manager. Talks to Jaime,
+- **Sisyphus (OpenClaw, the laptop gateway)** — top manager / product manager. Talks to Jaime,
   decomposes features into worktree-sized briefs with acceptance criteria,
   dispatches per-worktree runs, monitors GitHub, and **owns merges**. Does not
   edit code.
-- **Worktree manager (laptop node `olivia`, OpenClaw)** — engineering manager for
-  one worktree. Runs the loop below, dispatching worker subagents. Reports
-  "ready". (D32: the manager is an OpenClaw subagent on the laptop node.)
+- **Worktree manager (OpenClaw subagent on the laptop)** — engineering manager
+  for one worktree. Runs the loop below, dispatching worker subagents. Reports
+  "ready". (D32: the manager is an OpenClaw subagent on the laptop — which is
+  the gateway host itself, not a separate node.)
 - **Worker subagents (laptop)** — `context-explorer`, `implementer`, `red-team`,
   `test-runner`.
 - **Operational agent (laptop)** — one-shot agent for bypass-the-loop
   operational/meta changes; see *Operational changes* below.
 
-Model assignment per role lives on the Pi gateway (D32 role map:
-manager=deepseek-reasoner, workers=deepseek-chat); it is not hardcoded here.
+Model assignment per role lives in the gateway config (D32 role map; the fleet
+default is deepseek-flash for every role); it is not hardcoded here.
 
 ## Worker role contracts
 
@@ -190,8 +191,8 @@ latest `origin/main`:
 1. **Brief** — Sisyphus opens a **GitHub issue** whose body *is* the brief (goal,
    owned paths, acceptance criteria, required tests). No brief file.
 2. **Trigger** — Sisyphus dispatches a worktree-manager subagent on the laptop
-   node `olivia` (D32). No tmux, no `EXIT=` marker, no backstop cron — completion
-   is native to the node.
+   (the gateway host) (D32). No tmux, no `EXIT=` marker, no backstop cron —
+   completion is native.
 3. **Context** — `context-explorer` explores the repo → `context.md`.
 4. **Rule** — the manager decides context-explorer's open questions as explicit
    **manager rulings**, recorded in `status.md`, *before* dispatching the
@@ -266,7 +267,7 @@ fork. Workers escalate **in-process to their worktree manager** (same session).
 PR/issue describing the question and pauses. Sisyphus reads it, replies via
 comment (relaying genuine design forks to Jaime), and the manager **resumes on
 the reply**. Record escalations in `status.md`; keep them rare. Chain: worker →
-worktree manager → Sisyphus (Pi) → Jaime.
+worktree manager → Sisyphus → Jaime.
 
 ## Feedback routing (manager-only, outward)
 Only the worktree manager comments outward; workers escalate to it in-process.
@@ -282,7 +283,7 @@ Operational/meta changes bypass the full loop (no context-explorer / red-team /
 test-runner rounds). Scope: `docs/`, root `*.md`, `scripts/`, ops tooling —
 **never `src/`**, and never `docs/design/decisions.md` unless the brief
 explicitly instructs it. Sisyphus writes a change prompt and dispatches an
-**operational agent** (an OpenClaw subagent on the laptop node) that authors the
+**operational agent** (an OpenClaw subagent on the laptop) that authors the
 change and opens the PR; the agent **does not merge**. The agent verifies any
 "current behavior" fact the brief asserts against the live code/docs before
 relying on it, commits in small `ops: <what/why>` increments, opens a squash-merge
