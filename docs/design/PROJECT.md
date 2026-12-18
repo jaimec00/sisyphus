@@ -18,6 +18,7 @@ stack, or packaging fact lives in exactly one of the docs below; this file
 | **What the robot currently is** — body, brain, seams, stack, packaging | [`spec.md`](spec.md) |
 | **Why** any of it is that way — the append-only decision log (D1–D28) | [`decisions.md`](decisions.md) |
 | **How the body gets built** — URDF/MJCF roadmap + PR sequence | [`urdf-mjcf-pr-breakdown.md`](urdf-mjcf-pr-breakdown.md) |
+| **What to buy for the first body** — the v1 hardware BOM | [`hardware-bom.md`](hardware-bom.md) |
 | How we work — agents, loop, worktrees, merges | [`../../AGENTS.md`](../../AGENTS.md) |
 
 `decisions.md` is the source of truth: **where any doc disagrees with it,
@@ -53,12 +54,16 @@ both the differentiators and the real risks (D22).
   under `dfki-ric/mujoco_ros2_control` (D33); the MuJoCo `RobotBackend`
   (Mock → Sim swap, D9/D34 — all 5 PRs merged); `robot_world` wrapped in a ROS 2
   query service (D35 — PR1/PR2/PR3 merged).
-- **In flight:** MoveIt pick-and-place — step 5's manipulation half (D39). The
+- **Done:** MoveIt pick-and-place — step 5's manipulation half (D39). The
   base-navigation half (Nav2, D36) is done (PR1/PR2/PR3 merged, incl. the
-  semantic `navigate_to` bridge). Sequence and per-PR acceptance in
+  semantic `navigate_to` bridge). MoveIt PR1/PR2, PR-A, PR-B (#155, PR #165:
+  real-contact pinch holds through lift + carry) and PR-C (#149, PR #166: the
+  `pick_and_place` action — grasp → lift → carry → lower → release → verify) are
+  all merged; sequence and per-PR acceptance in
   [`moveit-pick-place-pr-breakdown.md`](moveit-pick-place-pr-breakdown.md).
 - **Not started:** perception on the real/detector path; any real hardware
-  (nothing purchased).
+  (nothing purchased). The v1 hardware BOM is recommended and ready to buy:
+  [`hardware-bom.md`](hardware-bom.md) (2026-12-18 — the sim gate above is met).
 
 ## Open questions (still genuinely open)
 - **Brain LLM choice** (which hosted model) + when/if to move to a self-hosted
@@ -95,6 +100,10 @@ depth-camera class, base geometry — all settled by D26.)*
 4. **~~Wrap `robot_world` in a ROS 2 query service~~ — done** (D35; PR1/PR2/PR3
    merged).
 5. **Classical skills first** (D22): base navigation via Nav2 (D36 — done), then
-   MoveIt pick-and-place of rigid objects (D39, in flight — see
+   MoveIt pick-and-place of rigid objects (D39 — done, see
    [`moveit-pick-place-pr-breakdown.md`](moveit-pick-place-pr-breakdown.md));
    learned skills only where unavoidable.
+6. **Buy and build the first body** — the v1 hardware BOM
+   ([`hardware-bom.md`](hardware-bom.md)) is recommended as of 2026-12-18, with
+   the classical chore proven in sim; then the real-hardware phase (perception
+   on the real path, Real backend).
