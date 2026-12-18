@@ -47,6 +47,8 @@ rulings R-PR8b-6/11/12):
    driven command via the URDF <mimic> tag.
 """
 
+import math
+
 import mujoco
 import numpy as np
 
@@ -262,3 +264,157 @@ def test_jaw_joints_carry_the_stabilising_joint_damping():
     # Left and right are the same mechanism (mirrored macro), so the term agrees.
     assert (model.dof_damping[model.joint('left_gripper').dofadr[0]]
             == model.dof_damping[model.joint('right_gripper').dofadr[0]])
+
+
+def test_gripper_pad_faces_follow_the_grip_axis():
+    """RULING M20/M27: each pad FACE is parallel to the axis the pads separate along.
+
+    The jaws are hinged, so a pad whose box axes are the jaw body's axes turns
+    *with* the hinge: at the 20 mm opening each face sat 5.69 deg off the
+    separation axis, and the two plates formed a V that squeezed a part down it
+    instead of pinching it (issue #155, measured slide 0.5-0.7 mm per mm of pad
+    rise). ``mjcf_model`` therefore rotates each pad box about the hinge by
+    ``_GRIPPER_PAD_FACE_ANGLE_DEG`` -- without touching its size, material or
+    the jaw shell. M27 moves the boxes 2 mm outward for closed-jaw clearance,
+    which moves the 20 mm opening to ~-0.082 rad; the face angle follows it.
+    """
+    model = load_mjcf_model()
+    data = mujoco.MjData(model)
+    opening = -0.082                    # physical 20 mm opening after M27
+    for pan in ('right_gripper', 'right_gripper_mirror'):
+        data.qpos[model.joint(pan).qposadr[0]] = (
+            opening if pan == 'right_gripper' else -opening)
+    mujoco.mj_kinematics(model, data)
+    pads = {}
+    for jaw in ('upper', 'lower'):
+        body = model.body('right_gripper_%s_jaw_link' % jaw).id
+        geom = [g for g in range(model.ngeom)
+                if model.geom_bodyid[g] == body
+                and model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX][0]
+        pads[jaw] = (data.geom_xpos[geom].copy(),
+                     data.geom_xmat[geom].reshape(3, 3)[:, 2].copy(),
+                     model.geom_quat[geom])
+    axis = pads['upper'][0] - pads['lower'][0]
+    axis /= np.linalg.norm(axis)
+    for jaw in ('upper', 'lower'):
+        normal = pads[jaw][1]
+        off = math.degrees(math.acos(min(1.0, abs(float(normal @ axis)))))
+        assert off < 1.0, (
+            '%s pad face is %.2f deg off the grip axis; the M20 correction did '
+            'not apply' % (jaw, off))
+    # The correction is the hinge angle at that opening, mirrored per jaw.
+    half = math.radians(4.7) / 2.0
+    np.testing.assert_allclose(pads['upper'][2], (math.cos(half), 0.0,
+                                                  math.sin(half), 0.0),
+                               atol=1e-6)
+    np.testing.assert_allclose(pads['lower'][2], (math.cos(half), 0.0,
+                                                  -math.sin(half), 0.0),
+                               atol=1e-6)
+
+
+def test_gripper_pads_never_self_contact_through_the_jaw_range():
+    """M20/M27: the tilted pad boxes must clear each other at every jaw angle.
+
+    Rotating each pad box 5.7 deg about its own centre (M20) grows its
+    projected half-thickness along the separation axis from 5.0 mm to
+    6.47 mm. With the pad centres the pad thickness apart at q=0 (10 mm),
+    the two tilted boxes interpenetrated by 2.9 mm there, producing two
+    pad/pad contacts, a chattering closed-jaw rest and a failed bringup jaw
+    tracking test. M27 moves each box 2 mm outward along the separation axis.
+
+    Sweeps the full jaw range in 0.01 rad steps and asserts the pad/pad
+    signed distance stays >= 0 (with a real margin at the closed stop) and
+    that the closed stop produces no pad/pad contact. This is the check that
+    would have caught the M20 overlap.
+    """
+    model = load_mjcf_model()
+    data = mujoco.MjData(model)
+    pads = {}
+    for jaw in ('upper', 'lower'):
+        body = model.body('right_gripper_%s_jaw_link' % jaw).id
+        pads[jaw] = [g for g in range(model.ngeom)
+                     if model.geom_bodyid[g] == body
+                     and model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX][0]
+    driven = model.joint('right_gripper')
+    mirror = model.joint('right_gripper_mirror')
+    minimum = None
+    for step in range(151):
+        jaw_angle = -0.01 * step
+        data.qpos[:] = 0.0
+        data.qpos[driven.qposadr[0]] = jaw_angle
+        data.qpos[mirror.qposadr[0]] = -jaw_angle
+        mujoco.mj_kinematics(model, data)
+        distance = mujoco.mj_geomDistance(
+            model, data, pads['upper'], pads['lower'], 0.05, None)
+        minimum = distance if minimum is None else min(minimum, distance)
+        assert distance >= 0.0, (
+            'pad/pad signed distance %.6f m at jaw %.2f rad: the pads '
+            'interpenetrate (M20 rotation without M27 clearance offset)'
+            % (distance, jaw_angle))
+    assert minimum >= 5e-4, (
+        'closed-jaw pad clearance only %.6f m; expected the M27 outward '
+        'offset to leave >= 0.5 mm at q=0' % minimum)
+    # The closed stop must not generate a pad/pad contact at all.
+    data.qpos[:] = 0.0
+    mujoco.mj_kinematics(model, data)
+    mujoco.mj_collision(model, data)
+    pad_contacts = [contact for contact in data.contact
+                    if {int(contact.geom1), int(contact.geom2)}
+                    == {pads['upper'], pads['lower']}]
+    assert not pad_contacts, (
+        'closed jaw still produces %d pad/pad contact(s)'
+        % len(pad_contacts))
+
+
+def test_gripper_pad_boxes_carry_explicit_rubber_contact():
+    """The four fingertip pad boxes carry an explicit pad contact material.
+
+    Issue #155, RULINGS M17 (friction, condim) and M19 (pad height; the M18
+    per-pad ``solref`` is reverted). The pads are the only geoms that can
+    touch a grasped part (the jaw shell meshes sit behind them: ``|z| >=
+    0.01 m`` off the grip plane, ``x <= 0.0114 m``), and the grasp must hold
+    by friction. The URDF has no such fields, so
+    ``mjcf_model._set_gripper_pad_friction`` stamps the pad box geoms -- and
+    only those: the jaw shell mesh beside each box must keep the overlay
+    default, which is the proof the ``<default>`` (inherited by wheels, floor
+    and objects) was not edited.
+
+    The pad geometry assertion is M19's: the pad boxes are 30 x 20 x 10 mm
+    (``gripper.xacro`` ``fingertip_x``), so the extent along the finger --
+    the near-vertical lift axis at the grasp -- exceeds the 20 mm contact
+    face of the part. The 20 mm width and the 10 mm closed-gap thickness
+    (which sets the grip aperture) are unchanged, and with the M18 revert the
+    pads carry the overlay's ``solref = (0.01, 1.0)`` like the jaw shell.
+    """
+    model = load_mjcf_model()
+    for side in ('left', 'right'):
+        for jaw in ('upper', 'lower'):
+            body_id = model.body(
+                '%s_gripper_%s_jaw_link' % (side, jaw)).id
+            geoms = [g for g in range(model.ngeom)
+                     if model.geom_bodyid[g] == body_id]
+            pads = [g for g in geoms
+                    if model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX]
+            shells = [g for g in geoms
+                      if model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH]
+            assert len(pads) == 1 and len(shells) == 1, (
+                '%s/%s: expected one pad box and one jaw shell, got %r'
+                % (side, jaw, geoms))
+            pad = pads[0]
+            np.testing.assert_allclose(
+                model.geom_friction[pad], (1.1, 0.05, 0.002), atol=1e-12)
+            # The rotational components only exist for a condim >= 4 contact.
+            assert model.geom_condim[pad] == 6
+            # M19: 30 mm along the finger (the lift axis), 20 mm wide,
+            # 10 mm thick (the closed-gap / aperture axis, unchanged).
+            np.testing.assert_allclose(
+                model.geom_size[pad], (0.015, 0.01, 0.005), atol=1e-12)
+            # M19 revert: the pad keeps the overlay's contact softness (10 ms
+            # time constant); the M18 2 ms override is gone.
+            np.testing.assert_allclose(
+                model.geom_solref[pad], (0.01, 1.0), atol=1e-12)
+            # The jaw shell keeps the overlay default (0.4 / 0.02 / 10 ms).
+            np.testing.assert_allclose(
+                model.geom_friction[shells[0]], (1.0, 0.4, 0.02), atol=1e-12)
+            np.testing.assert_allclose(
+                model.geom_solref[shells[0]], (0.01, 1.0), atol=1e-12)

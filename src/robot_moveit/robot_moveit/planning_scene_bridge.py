@@ -65,6 +65,7 @@ import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from robot_moveit.scene_geometry import BOX, CYLINDER
 from robot_moveit.world_to_scene import (
     scene_objects_from_world_json,
@@ -84,6 +85,23 @@ _PRIMITIVE_DIMENSIONS = {
     # the only place it happens.
     CYLINDER: lambda dims: [float(dims[1]), float(dims[0])],
 }
+
+
+def _parameter_or_none(node, name):
+    """Return a declared parameter's value, or ``None`` while it is uninitialized.
+
+    ``excluded_object_ids`` is declared by *type* (rclpy infers ``BYTE_ARRAY``
+    from an empty-list default, which would refuse the ``STRING_ARRAY`` a holder
+    sets -- verified). A type-only declaration has no value until someone sets
+    one, and rclpy answers ``get_parameter`` with
+    ``ParameterUninitializedException``; "unset" is the documented "exclude
+    nothing" state, so it is translated to ``None``.
+    """
+    from rclpy.exceptions import ParameterUninitializedException
+    try:
+        return node.get_parameter(name).value
+    except ParameterUninitializedException:
+        return None
 
 
 def collision_object_for(scene_object: SceneObject) -> CollisionObject:
@@ -146,6 +164,17 @@ class PlanningSceneBridge(Node):
         # and the apply service is a full-scene diff -- faster would be chatter.
         self.declare_parameter('poll_period_s', 2.0)
         self.declare_parameter('service_timeout_s', 10.0)
+        # Issue #155 / R3: world object ids to keep OUT of the planning scene.
+        # While a skill holds an object the *static* scene copy of it would
+        # wrongly block the lift/carry plan (the arm cannot collide with
+        # something it is holding), and #155's ruling forbids attaching it. The
+        # exclusion is planning-only bookkeeping: the sim body stays a free
+        # joint, untouched. Unset by default, so every existing caller is
+        # unchanged; a holder sets it for the grasp's duration and clears it.
+        # Declared by *type*, not by an empty-list default: rclpy infers
+        # BYTE_ARRAY from `[]` and would then refuse the STRING_ARRAY a caller
+        # sets (verified against the installed rclpy).
+        self.declare_parameter('excluded_object_ids', Parameter.Type.STRING_ARRAY)
 
         world_service = self.get_parameter('world_service').value
         apply_service = self.get_parameter('apply_service').value
@@ -225,6 +254,16 @@ class PlanningSceneBridge(Node):
 
     # -- loop ---------------------------------------------------------------
 
+    def _excluded_ids(self):
+        """Return the current set of world ids to keep out of the scene (R3).
+
+        Read fresh every tick (not cached in ``__init__``): the exclusion is a
+        *runtime* switch a holder flips -- a cached copy would ignore it, and
+        the holder's object would be re-added on the next poll.
+        """
+        value = _parameter_or_none(self, 'excluded_object_ids') or []
+        return {str(item) for item in value}
+
     def _tick(self):
         world_json = self._read_world_json()
         if world_json is None:
@@ -236,6 +275,20 @@ class PlanningSceneBridge(Node):
             # reported, never guessed at, and never allowed to clear the scene.
             self.get_logger().error('could not parse world document: %s' % error)
             return
+
+        # The exclusion is applied as a *filter*, before the diff: an excluded
+        # object is simply not in ``current_ids``, so ``diff_scene`` emits a
+        # REMOVE for it on the first tick after it is excluded (it was in
+        # ``self._applied_ids``) and never re-ADDs it while it stays excluded.
+        excluded = self._excluded_ids()
+        if excluded:
+            kept = [d for d in descriptors if d.object_id not in excluded]
+            if len(kept) != len(descriptors):
+                self.get_logger().info(
+                    'excluding %r from the planning scene (R3: held object) '
+                    % sorted({d.object_id for d in descriptors}
+                             & excluded))
+            descriptors = kept
 
         self._log_estimated_labels(descriptors)
 

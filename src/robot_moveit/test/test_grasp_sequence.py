@@ -1,0 +1,864 @@
+# Copyright (c) 2026 Jaime C.
+#
+# Use of this source code is governed by an MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT.
+
+"""Issue #155 acceptance: the pinch holds the `remote` through lift + carry.
+
+This is the acceptance test for PR-B. It brings up the **real** execution stack
+(``robot_moveit/moveit_execution.launch.py``: MuJoCo sim + dfki-ric control stack
++ move_group + the planning-scene bridge + ``cartesian_goal``) against the
+shipped ``remote`` fixture, drives :class:`~robot_moveit.grasp_sequence.
+GraspSequencer` through pre-grasp -> approach -> close -> dwell -> lift -> carry,
+and reads the *sim* back to decide whether the grasp actually happened.
+
+The three claims, and where each is checked:
+
+* **acceptance 1** -- the jaws close on the remote at its known pose and it does
+  not drop through the lift and carry (``test_grasp_holds_through_lift_and_carry``).
+  A dropped object shows up two ways at once: its pose in the gripper frame
+  changes, and its world height falls back to the support pad.
+* **acceptance 2** -- the object tracks the gripper (R6): its pose in the
+  gripper (eef) frame, captured after the close settles, is maintained through
+  the lift and carry: the translation delta between the two relative poses is
+  <= 25 mm and the rotation delta (``R_rel_close^-1 * R_rel_carry``) is <= 15
+  deg. The object also actually travelled with the gripper (>= 0.10 m from its
+  fixture pose) and is still lifted. The part's own world rotation is printed
+  as a diagnostic only -- it is not R6's quantity (a gripper that turns while
+  holding the part rigidly rotates the part in the world).
+  The measured numbers are printed and asserted here; the manager's numbers are
+  in R6.
+* **acceptance 3** -- no attach-on-close anywhere in the path
+  (``test_no_attach_or_equality_in_the_grasp_path``): the derived MJCF the sim
+  loads has **no** ``<equality>`` and the remote is a **free-jointed** body, and
+  the live world document's ``held_by`` is still empty after the grasp. Neither
+  is an assertion about the node's intent -- both are read off artifacts the run
+  produced.
+
+Why the stack is reused rather than rebuilt
+-------------------------------------------
+All of the DDS hygiene this suite needs (per-run domain from the pid, orphan
+reaping, ``/dev/shm`` sweeping, fresh-domain retry, the readiness ladder) is
+already implemented and hardened in ``test_moveit_execution.py``. This module
+**subclasses** its stack and overrides two class attributes -- the domain band
+and the world fixture -- instead of copying it, so a fix to that hygiene lands in
+both suites.
+
+Reading the object's pose
+-------------------------
+Acceptance 1 and 2 are judged from the **sim** (R7), through
+``mujoco_ros2_control``'s ``GetBodyState`` service, which returns the named
+body's world pose. Reading the MoveIt planning scene instead would be circular:
+the scene is exactly what the grasp path edits (R3's exclusion), and the world
+document would only echo the fixture back.
+"""
+import json
+import math
+import os
+import time
+
+import pytest
+
+from robot_moveit import grasp_sequence as gs
+from test_moveit_execution import (
+    _bring_up_stack,
+    _BRINGUP_ATTEMPTS,
+    _ExecutionStack,
+    _is_transient_bringup_failure,
+    _next_retry_domain_id,
+    _unique_domain_id,
+    STACK_READY_TIMEOUT_S,
+)
+
+#: Domain band for this suite. 140-155: clear of the execution suite's 120-135,
+#: the bridge suite's fixed 119 and the nav/other suites' lower bands, so a
+#: concurrent run of any of them shares neither a domain nor FastDDS's SHM port
+#: namespace. The value actually used is ``base + (pid % 16)`` (R6 / the peer
+#: suite's :func:`_unique_domain_id`).
+GRASP_DOMAIN_BASE = 140
+
+#: Acceptance 2's bounds (R6, the manager's numbers). ``MAX_RELATIVE_DRIFT_M``
+#: was recalibrated 0.015 -> 0.025 m (ruling M30, 2026-12-18): the pre-data
+#: 0.015 m bound sat inside the measured eef-frame drift distribution
+#: (0.004-0.022 m over ~25 runs, median ~0.010 m), whose residual is
+#: stochastic contact sag during the carry; all contact levers are measured
+#: closed (M22-M29). 0.025 m still keeps the criterion meaningful against the
+#: 0.10 m displacement bound. Rotation (15 deg) and displacement (0.10 m) are
+#: unchanged.
+MAX_RELATIVE_DRIFT_M = 0.025
+MAX_RELATIVE_DRIFT_DEG = 15.0
+MIN_OBJECT_DISPLACEMENT_M = 0.10
+
+#: The sim's derived MJCF (written by ``mujoco.launch.py`` at launch time) --
+#: the artifact acceptance 3's evidence is read from.
+DERIVED_MJCF = os.path.join(os.path.expanduser('~'), '.ros',
+                            'sisyphus_derived_scene.xml')
+
+
+def _fixture_path():
+    """Return the installed share path of the shipped ``remote`` fixture."""
+    from ament_index_python.packages import get_package_share_directory
+    return os.path.join(get_package_share_directory('robot_moveit'), 'world',
+                        'remote_pick_world.json')
+
+
+def fixture_document():
+    """Return the shipped fixture parsed as a ``robot_world`` document."""
+    from robot_world.storage import read_document
+    return read_document(_fixture_path())
+
+
+def _install_fixture(path):
+    """Copy the shipped fixture to ``path`` (the live file the stack serves).
+
+    The world service *writes back* to the file it is given, so the shipped
+    artifact under ``share/`` cannot be used directly -- it would be mutated (and
+    may not be writable). This is the same live-file pattern the execution suite
+    uses for its own seed.
+    """
+    import shutil
+    shutil.copyfile(_fixture_path(), path)
+    with open(path) as handle:
+        payload = json.load(handle)
+    assert any(obj['object_id'] == gs.OBJECT_ID for obj in payload['objects']), (
+        'the shipped fixture does not contain %r' % gs.OBJECT_ID)
+    return path
+
+
+class _GraspStack(_ExecutionStack):
+    """The execution stack, launched against the shipped ``remote`` fixture."""
+
+    DOMAIN_BASE = GRASP_DOMAIN_BASE
+    WORLD_FILENAME = 'i155_grasp_%s_%d.json'
+
+    def _write_world(self, path):
+        """Install the ``remote`` fixture as the live world-state file."""
+        return _install_fixture(path)
+
+
+@pytest.fixture(scope='module')
+def stack():
+    """One *ready* grasp stack for the module, retried on fresh domains.
+
+    Same contract as the execution suite's fixture (per-run domain, fresh-domain
+    retry for a transient DDS-discovery failure, a genuine defect fails every
+    attempt); only the stack class and its world fixture differ.
+    """
+    last_error = None
+    for attempt in range(_BRINGUP_ATTEMPTS):
+        domain_id = (_unique_domain_id(GRASP_DOMAIN_BASE) if attempt == 0
+                     else _next_retry_domain_id(
+                         _unique_domain_id(GRASP_DOMAIN_BASE)))
+        try:
+            running = _bring_up_stack(domain_id, _GraspStack)
+        except Exception as exc:  # noqa: BLE001 - retry decision below
+            last_error = exc
+            if not _is_transient_bringup_failure(str(exc)):
+                raise
+            if attempt + 1 < _BRINGUP_ATTEMPTS:
+                print('[i155-grasp] bringup attempt %d/%d failed transiently; '
+                      'relaunching on a fresh domain'
+                      % (attempt + 1, _BRINGUP_ATTEMPTS))
+            continue
+        with running:
+            yield running
+        return
+    raise AssertionError(
+        'the grasp stack never came up after %d attempts; last error:\n%s'
+        % (_BRINGUP_ATTEMPTS, last_error))
+
+
+@pytest.fixture(scope='module')
+def observation(stack):
+    """Run the capability once and return everything the tests assert on.
+
+    The sequence is expensive (each constrained goal walks the whole FK grid)
+    and the claims are about one physical grasp, so it runs exactly once and
+    every test reads this record.
+    """
+    sequencer = gs.GraspSequencer(stack._node, stack.spin_for, log=print)
+    record = {'sequencer': sequencer, 'fixture': fixture_document(),
+              'world_path': stack._world_path}
+    ids_before = sequencer.wait_for_scene_object(gs.OBJECT_ID)
+    assert ids_before is not None, (
+        'the planning scene never received %r from the fixture; the world '
+        'service or the bridge did not come up:\n%s'
+        % (gs.OBJECT_ID, stack.logs[-2000:]))
+    record['scene_ids_before'] = ids_before
+    record['sim_service_ready'] = _wait_for_sim_service(stack)
+    started = time.monotonic()
+    record['result'] = sequencer.grasp_and_carry()
+    record['seconds'] = time.monotonic() - started
+    after = sequencer.wait_for_scene_object(gs.OBJECT_ID)
+    record['scene_ids_after'] = after if after is not None else set()
+    if not record['result'].success:
+        print(_collision_report(stack))
+        print('[i155-grasp] joint states: %r'
+              % {k: round(v, 4) for k, v in
+                 sorted(sequencer.joint_state_snapshot().items())})
+    return record
+
+
+def _collision_report(stack):
+    """Return the stack log's collision-adapter diagnostics (a test aid)."""
+    lines = [line for line in stack.logs.splitlines()
+             if 'CheckStartStateCollision' in line or 'Collision' in line
+             or 'contact(s) detected' in line]
+    return '[i155-grasp] collision diagnostics:\n' + '\n'.join(lines[-20:])
+
+
+def _wait_for_sim_service(stack):
+    """Return True once the sim's ``GetBodyState`` service is advertised.
+
+    R7 asks for the exact runtime service name to be confirmed by a probe rather
+    than assumed; this doubles as the readiness gate for the observation channel
+    (the service appears with the sim plugin, which is up well before the first
+    goal).
+    """
+    from mujoco_ros2_control.srv import GetBodyState
+    client = stack._node.create_client(GetBodyState, gs.SIM_GET_BODY_STATE)
+    deadline = time.monotonic() + STACK_READY_TIMEOUT_S
+    while time.monotonic() < deadline:
+        stack.spin_for(0.2)
+        if client.service_is_ready():
+            return True
+    return False
+
+
+def _stage_report(result):
+    """Return a readable dump of the sequence's audit trail."""
+    lines = ['  %-24s %s %s' % (name, 'ok ' if ok else 'FAIL', detail)
+             for name, ok, detail in result.stages]
+    return '\n'.join(lines)
+
+
+def test_remote_is_in_the_planning_scene_before_the_grasp(observation):
+    """The fixture reaches MoveIt: the object is a collision object in the scene.
+
+    This is the precondition that makes the rest meaningful -- the grasp would be
+    vacuous if the world service never served the remote, or the planning-scene
+    bridge never mirrored it (the object is intentionally absent from the frozen
+    seed, so it can only arrive through this fixture). The ``observation`` fixture
+    already waits for it; this test states the claim.
+    """
+    ids = observation['scene_ids_before']
+    assert gs.OBJECT_ID in ids, (
+        'the planning scene never received %r from the fixture; got %r'
+        % (gs.OBJECT_ID, sorted(ids)))
+
+
+def test_sim_body_state_service_is_available(observation):
+    """R7: the observation channel is the sim's ``GetBodyState`` service."""
+    assert observation['sim_service_ready'], (
+        'no %s service on the stack; acceptance 1/2 cannot be read from the sim'
+        % gs.SIM_GET_BODY_STATE)
+
+
+def test_grasp_holds_through_lift_and_carry(observation):
+    """Acceptance 1 + 2: the pinch holds and the object travels with the gripper.
+
+    Three assertions, each with its own failure mode:
+
+    1. every stage of the sequence completed, and every **verdict** passed (a
+       goal that will not plan, a service that never answered, a close that
+       never stalled on anything, a part that never came along -- the audit
+       trail says which; a sequence that only reports "the goals planned" is
+       not a grasp);
+    2. the object's pose **in the gripper frame** is maintained: across the
+       lift and carry the ``eef <- part`` relative pose changes by no more
+       than 25 mm and 15 deg (R6) -- a slip or a drop shows up in the
+       translation, the part turning in the jaws in the rotation (the part's
+       own world rotation is printed as a diagnostic only);
+    3. the object genuinely went along: its world displacement from the fixture
+       pose is >= 0.10 m, and it is still well above the support pad it was
+       resting on (so "held" cannot be satisfied by having left it behind).
+    """
+    result = observation['result']
+    assert result.success, (
+        'the grasp sequence did not complete:\n%s' % _stage_report(result))
+
+    # The jaws must have *stalled on the object*: a close that never stalls
+    # means the pads shut on air, and every later "the object tracked the
+    # gripper" claim would be meaningless. This is read from the sim (the jaw
+    # joint lagged the walk-in command), not asserted from intent.
+    assert result.close is not None and result.close[1] is not None, (
+        'the jaws never stalled on %r -- they closed on air (contact=%r):\n%s'
+        % (gs.OBJECT_ID, result.close, _stage_report(result)))
+
+    # ... and the stall has to be *on the part's faces*, measured from the sim:
+    # a close that rode over the part's top face stalls on something and reads
+    # exactly like a grasp in every other number, while the lift leaves the part
+    # where it was. Both plates, on opposite faces, overlapping the 0.02 m face
+    # vertically -- see `grasp_sequence.pad_bearing`.
+    bearing = result.pad_bearing
+    assert bearing is not None, (
+        'the pre-lift pad-bearing check never ran:\n%s' % _stage_report(result))
+    assert bearing[0], (
+        'both pads were not on %r before the lift (%s); the close is not a '
+        'pinch:\n%s'
+        % (gs.OBJECT_ID, bearing[1], _stage_report(result)))
+
+    after_close = result.relative_after_close
+    after_carry = result.relative_after_carry
+    assert after_close is not None and after_carry is not None, (
+        'relative-pose measurements missing:\n%s' % _stage_report(result))
+
+    delta = result.relative_delta()
+    part_rotation = result.part_rotation_deg()
+    assert delta is not None and part_rotation is not None, (
+        'the relative-pose measurements were missing:\n%s'
+        % _stage_report(result))
+    rise = (result.object_pose_after_carry[0][2]
+            - result.object_pose_after_close[0][2])
+    fixture_object = observation['fixture'].find_object(gs.OBJECT_ID)
+    fixture_z = fixture_object.pose.position.z
+    carried = result.object_pose_after_carry
+    assert carried is not None, 'no object pose measured after the carry'
+    displacement = ((carried[0][0] - fixture_object.pose.position.x) ** 2
+                    + (carried[0][1] - fixture_object.pose.position.y) ** 2
+                    + (carried[0][2] - fixture_z) ** 2) ** 0.5
+    print('[i155-grasp] object in the gripper frame: after close '
+          '%.4f m / %.1f deg; after carry %.4f m / %.1f deg; R6 delta '
+          '%.4f m / %.1f deg; part world rotation %.1f deg (diagnostic); '
+          'part rise %.4f m; world displacement %.4f m; sequence %.1f s'
+          % (after_close[0], after_close[1], after_carry[0], after_carry[1],
+             delta[0], delta[1], part_rotation, rise, displacement,
+             observation['seconds']))
+    assert delta[0] <= MAX_RELATIVE_DRIFT_M, (
+        'the object moved %.4f m in the gripper frame through lift+carry '
+        '(limit %.3f m): it was not held by friction'
+        % (delta[0], MAX_RELATIVE_DRIFT_M))
+    assert delta[1] <= MAX_RELATIVE_DRIFT_DEG, (
+        'the object rotated %.1f deg in the gripper frame through lift+carry '
+        '(limit %.0f deg)' % (delta[1], MAX_RELATIVE_DRIFT_DEG))
+
+    assert displacement >= MIN_OBJECT_DISPLACEMENT_M, (
+        'the object only moved %.4f m from its fixture pose (need >= %.2f m); '
+        'it was left behind rather than carried'
+        % (displacement, MIN_OBJECT_DISPLACEMENT_M))
+    assert carried[0][2] > fixture_z + 0.03, (
+        'the object is back at its resting height (z=%.4f vs fixture %.4f): it '
+        'was dropped through the lift' % (carried[0][2], fixture_z))
+
+
+def test_no_attach_or_equality_in_the_grasp_path(observation):
+    """Acceptance 3: no attach-on-close anywhere -- evidence, not assertion.
+
+    Three independent artifacts, each produced by this run:
+
+    1. the derived MJCF the sim loaded contains **no** ``<equality>`` element at
+       all (an attach-on-close would need one: a weld/equality constraint is the
+       only way to bind a body to the gripper in MuJoCo);
+    2. the remote's body in that MJCF is **free-jointed** (``<freejoint>``), i.e.
+       its pose is decided by contact, not by a constraint;
+    3. the live world document (rewritten by the world service during the run)
+       still records ``held_by`` as ``None`` for the remote -- the bookkeeping
+       attach-on-close would leave behind (D34's in-process backend writes it;
+       this path must not).
+    """
+    assert os.path.exists(DERIVED_MJCF), (
+        'the derived MJCF %s was not materialized; acceptance 3 cannot be '
+        'evidenced' % DERIVED_MJCF)
+    with open(DERIVED_MJCF) as handle:
+        mjcf = handle.read()
+    assert '<equality' not in mjcf, (
+        'the derived MJCF contains an <equality> element -- the sim is '
+        'constraining something, so "held by friction" is not what this run '
+        'shows')
+
+    # The remote's body block, located by its own name and bounded by the next
+    # body/element so the freejoint must belong to *it*.
+    marker = 'name="%s"' % gs.OBJECT_ID
+    assert marker in mjcf, (
+        'the remote body %r is not in the derived MJCF; the fixture never '
+        'reached the sim' % gs.OBJECT_ID)
+    start = mjcf.index(marker)
+    block = mjcf[start:mjcf.index('</body>', start)]
+    assert '<freejoint' in block, (
+        'the remote body in the derived MJCF is not free-jointed (%r) -- its '
+        'pose is constrained, not decided by contact' % block[:200])
+    assert '<weld' not in block and 'equality' not in block, (
+        'the remote body carries a weld/equality link -- attach-on-close:'
+        '\n%s' % block[:400])
+
+    world = observation['fixture']
+    assert world.find_object(gs.OBJECT_ID).held_by is None, (
+        'the fixture document itself already records the remote as held')
+    # The live file the world service writes back to is the one this run used.
+    live_path = observation['world_path']
+    assert live_path and os.path.exists(live_path), (
+        'the live world-state file %r is gone; the held_by evidence cannot be '
+        'read' % live_path)
+    from robot_world.storage import read_document
+    live_object = read_document(live_path).find_object(gs.OBJECT_ID)
+    assert live_object is not None, (
+        'the live world file no longer contains the remote')
+    assert live_object.held_by is None, (
+        'the live world file records the remote as held_by=%r -- the grasp '
+        'path wrote the attach bookkeeping (D34) it must not'
+        % live_object.held_by)
+
+
+def test_planning_scene_is_restored_after_the_grasp(observation):
+    """R3: the exclusion is temporary -- the object is mirrored again afterwards.
+
+    The exclusion exists only for the grasp; leaving it in place would silently
+    change how every later goal is planned (the object would stop blocking
+    anything), which is the kind of drift the sequence's cleanup stage exists to
+    prevent.
+    """
+    assert gs.OBJECT_ID in observation['scene_ids_after'], (
+        'the planning scene never got %r back after the grasp; the exclusion was '
+        'left in place (scene: %r)'
+        % (gs.OBJECT_ID, sorted(observation['scene_ids_after'])))
+
+
+# -- the pure geometry the servo is built on ------------------------------
+#
+# These are the contact maths the alignment loop trusts: the pads' midpoint is
+# what gets driven onto the object, so an error here is an error in the grip
+# itself -- and it is checkable without a robot.
+
+def test_relative_delta_is_the_r6_change_of_the_eef_relative_pose():
+    """R6's deltas come from the two relative poses, not scalar differences.
+
+    Two ``eef<-part`` relative poses that differ by a pure rotation turn the
+    unsigned relative angles by ~0 yet have a nonzero angle delta, and one
+    whose relative translation vector swings (same norm) has a nonzero
+    translation delta.  The delta is ``inv(M_close) @ M_carry``.
+    """
+    import numpy as np
+
+    result = gs.GraspResult()
+    close = np.eye(4)
+    close[:3, 3] = [0.16, 0.0, 0.0]
+    carried = close.copy()
+    # Rotate 10 deg about z and move the relative point by 5 mm along y.
+    theta = math.radians(10.0)
+    carried[:3, :3] = [[math.cos(theta), -math.sin(theta), 0.0],
+                       [math.sin(theta), math.cos(theta), 0.0],
+                       [0.0, 0.0, 1.0]]
+    carried[:3, 3] = [0.16, 0.005, 0.0]
+    result.relative_pose_after_close = close
+    result.relative_pose_after_carry = carried
+    translation, rotation = result.relative_delta()
+    assert translation == pytest.approx(0.005, abs=1e-9)
+    assert rotation == pytest.approx(10.0, abs=1e-6)
+    # The old scalar difference would have seen |0.16 - 0.16| = 0 here: the
+    # same relative distance with its direction changed is a 5 mm R6
+    # translation delta.
+    swung = close.copy()
+    swung[:3, 3] = [0.16, 0.0, 0.005]
+    result.relative_pose_after_close = close
+    result.relative_pose_after_carry = swung
+    translation, rotation = result.relative_delta()
+    assert translation == pytest.approx(0.005, abs=1e-9)
+    assert rotation == pytest.approx(0.0, abs=1e-6)
+    # A relative pose that did not change has a zero delta.
+    result.relative_pose_after_close = close
+    result.relative_pose_after_carry = close.copy()
+    translation, rotation = result.relative_delta()
+    assert translation == pytest.approx(0.0, abs=1e-9)
+    assert rotation == pytest.approx(0.0, abs=1e-6)
+
+
+def test_jaw_gap_matches_the_part_axes_the_close_is_tuned_for():
+    """``_jaw_gap`` pins the pad opening the close's angles are chosen against.
+
+    The close's constants are only meaningful if the gap they produce is the
+    part they claim to grip: 4 mm when the jaws are shut (M27's clearance
+    offset clears the M20 pad rotation), ~0.0237 m at ``CLOSE_AIM_ANGLE`` (the
+    remote's 0.02 m thin axis -- what is gripped, now met by the walk-in at
+    ~-0.075 rad), ~0.0088 m at ``CLOSE_MAX_CLOSE_RAD`` (as far closed as the
+    overtravel may command, so the pads can never be told to close past a
+    9 mm physical gap; moved from -0.045 to -0.025 by M27 for the same
+    physical floor) and ~0.0546 m at -0.25 rad (the 0.05 m axis the earlier
+    rounds gripped, which put the plates 27.4 deg apart on the part's edges).
+    A gap that disagreed with the part would make the overtravel drive the
+    pads through it.
+    """
+    assert gs._jaw_gap(0.0) == pytest.approx(0.004, abs=1e-12)
+    assert gs._jaw_gap(gs.CLOSE_AIM_ANGLE) == pytest.approx(0.0237, abs=5e-4)
+    assert gs._jaw_gap(gs.CLOSE_MAX_CLOSE_RAD) == pytest.approx(0.0088, abs=5e-4)
+    assert gs._jaw_gap(-0.25) == pytest.approx(0.0546, abs=5e-4)
+    # Opening is monotone in |q|: a gap that turned round would make "still
+    # clear of the part" and "already through it" the same sign.
+    gaps = [gs._jaw_gap(a) for a in (0.0, -0.1, -0.2, -0.3, -0.5, -0.75, -1.5)]
+    assert gaps == sorted(gaps)
+
+
+def test_rotate_local_y_leaves_a_zero_rotation_alone():
+    """A jaw at its measured angle has its pad exactly where it was measured."""
+    assert gs._rotate_local_y(gs.PAD_UPPER_LOCAL, 0.0) == gs.PAD_UPPER_LOCAL
+
+
+def test_rotate_local_y_is_a_rotation_about_the_jaw_hinge_axis():
+    """+90 deg about the jaw's +y maps a pad offset (0, 0, -d) to (-d, 0, 0).
+
+    The jaws hinge about their body's ``+y`` (``gripper.xacro``'s
+    ``<axis xyz="0 1 0">``), so this pins the rotation's axis *and* its sense.
+    """
+    x, y, z = gs._rotate_local_y((0.0, 0.0, -0.045), math.pi / 2.0)
+    assert x == pytest.approx(-0.045)
+    assert y == pytest.approx(0.0)
+    assert z == pytest.approx(0.0, abs=1e-12)
+
+
+def test_pad_midpoint_at_the_closed_jaw_is_the_documented_grasp_reference():
+    """Closed jaws put the pads' midpoint on ``gripper.xacro``'s grip reference.
+
+    The URDF states the grasp point at ``(grip_reach, tuck, 0)`` =
+    ``(0.1462, 0.03337, 0)`` in the gripper base frame for the *closed* jaws;
+    the jaw bodies sit at the pivots ``(pivot_x, tuck, +-pivot_z)``. If the pad
+    offsets and the pivots do not compose to that number, the sequence is aiming
+    at a point the gripper does not actually pinch at.
+    """
+    upper = ((0.05, 0.03337, 0.05), (0.0, 0.0, 0.0, 1.0))
+    lower = ((0.05, 0.03337, -0.05), (0.0, 0.0, 0.0, 1.0))
+    midpoint = gs.pad_midpoint(upper, lower)
+    assert tuple(midpoint) == pytest.approx((0.1462, 0.03337, 0.0), abs=1e-9)
+
+
+def test_pad_midpoint_stays_on_the_grip_plane_as_the_jaws_open():
+    """Opening the jaws slides the midpoint back along the grip axis only.
+
+    The two jaws are mirror images (``multiplier="-1"``), so their contributions
+    to the *perpendicular* axes cancel exactly: the midpoint's y is always the
+    tuck and its z is always 0 (the grip plane). Along +x the pivot-to-pad
+    offset ``(0.0962, 0, -0.045)`` rotates about the hinge, giving
+    ``pivot_x + 0.0962*cos(q) - 0.045*sin(q)`` -- which must reproduce the URDF's
+    own grasp reference (0.1462) at q=0 and the ~0.1543 the closed pads were
+    measured at for a 50 mm part. A midpoint that drifted off the grip plane
+    would make "close the pads on the object's centre" wrong by the drift.
+    """
+    for jaw_angle in (-1.5, -0.75, -0.25, 0.0):
+        upper = ((0.05, 0.03337, 0.05),
+                 (0.0, math.sin(jaw_angle / 2.0), 0.0,
+                  math.cos(jaw_angle / 2.0)))
+        lower = ((0.05, 0.03337, -0.05),
+                 (0.0, math.sin(-jaw_angle / 2.0), 0.0,
+                  math.cos(-jaw_angle / 2.0)))
+        midpoint = gs.pad_midpoint(upper, lower)
+        assert midpoint[1] == pytest.approx(0.03337, abs=1e-9)
+        assert midpoint[2] == pytest.approx(0.0, abs=1e-9)
+        expected_x = (0.05 + 0.0962 * math.cos(jaw_angle)
+                      - 0.045 * math.sin(jaw_angle))
+        assert midpoint[0] == pytest.approx(expected_x, abs=1e-9)
+
+
+def test_describe_renders_the_measured_geometry_and_the_bearing_verdict():
+    """The audit trail has to carry the new stages' values, not a repr.
+
+    ``_stage`` records every stage's return value through ``_describe``, and
+    the measured geometry and the bearing verdict are what the acceptance test
+    and the red-team read: a bare ``repr`` (or, worse, a ``float()`` on a dict)
+    would either hide them or fail the stage that produced them.
+    """
+    geometry = gs.GripGeometry(midpoint=(0.25, -0.25, 0.66),
+                               jaw_axis=(0.2, 0.96, -0.18),
+                               upper_pad=(0, 0, 0), lower_pad=(0, 0, 0))
+    described = gs._describe(geometry)
+    assert 'mid=' in described and 'jaw_axis=' in described
+    bearing = gs._describe((False, {'pads': [], 'opposite_sides': False}))
+    assert 'bears=False' in bearing
+    assert gs._describe((0.004, 1.5)) == 'relative 0.0040 m / 1.5 deg'
+
+
+def test_grip_yaw_puts_the_part_axis_on_the_measured_jaw_axis():
+    """The fixture yaw is derived from the *measured* jaw axis (R5).
+
+    The part lies flat, so the only freedom left is its yaw, and the whole point
+    of measuring the jaw axis (rather than trusting the FK's nominal one) is
+    that the part's 0.05 m axis has to land on the axis the jaws actually close
+    along. ``yaw`` is the angle that does it, and it round-trips: the part's
+    local ``+y``, rotated by the yaw, is the axis' horizontal projection.
+    """
+    for axis in ((0.0, 1.0, 0.0), (1.0, 0.0, 0.0),
+                 (0.1798, 0.9578, -0.2241), (-0.3, 0.9, 0.2)):
+        yaw = gs.grip_yaw(axis)
+        part_y = (-math.sin(yaw), math.cos(yaw), 0.0)
+        horizontal = math.hypot(axis[0], axis[1])
+        expected = (axis[0] / horizontal, axis[1] / horizontal, 0.0)
+        assert part_y == pytest.approx(expected, abs=1e-9)
+
+
+def test_grip_geometry_fixture_pose_stands_the_part_on_its_thin_axis():
+    """The fixture pose the measurement implies: centred, rolled upright.
+
+    This is the fix the pinch actually needs -- the part is placed where the
+    gripper measurably *is*, and it is presented to the jaws across its **thin**
+    axis: the pads' measured separation axis becomes the part's local ``z``
+    (0.02 m, the hinge-splay angle that made the 0.05 m grip an edge grip) and
+    the part's local ``y`` becomes vertical, so the pads press its 50 mm-tall
+    0.18 x 0.05 faces. Pinned here without a robot: the rotation is the yaw that
+    puts local ``+y`` on the jaw axis, composed with a 90 deg roll about the
+    part's own ``x``.
+    """
+    geometry = gs.GripGeometry(midpoint=(0.2576, -0.2477, 0.6688),
+                               jaw_axis=(0.1798, 0.9578, 0.0),
+                               upper_pad=(0.28, -0.15, 0.68),
+                               lower_pad=(0.23, -0.34, 0.66))
+    (position, quaternion) = geometry.fixture_pose()
+    assert position == pytest.approx((0.2576, -0.2477, 0.6688))
+    rotation = gs._quaternion_matrix(quaternion)
+    # local +y is world up: the part stands, its 0.05 m axis vertical.
+    assert rotation[:, 1] == pytest.approx([0.0, 0.0, 1.0], abs=1e-9)
+    # local +z (the 0.02 m thin axis) is horizontal, on the jaw axis.
+    horizontal = (0.1798 / math.hypot(0.1798, 0.9578),
+                  0.9578 / math.hypot(0.1798, 0.9578), 0.0)
+    assert rotation[2, 2] == pytest.approx(0.0, abs=1e-12)
+    assert rotation[:, 2] == pytest.approx(
+        (-horizontal[0], -horizontal[1], 0.0), abs=1e-9)
+    # ... and the part is square on the pads: local x is the cross product.
+    assert rotation[:, 0] == pytest.approx(
+        (horizontal[1], -horizontal[0], 0.0), abs=1e-9)
+    assert geometry.as_dict()['midpoint'] == [0.2576, -0.2477, 0.6688]
+
+
+def test_shipped_fixture_presents_the_remote_across_its_thin_axis():
+    """The shipped fixture stands the `remote` so its 0.02 m axis faces the jaws.
+
+    The orientation is not a preference: the pads are hinged plates, so the
+    opening needed is the part's thickness across the grip, and 0.02 m gives
+    11.5 deg of splay against 0.05 m's 27.4 deg. The document also has to stay
+    consistent with the physical geometry the sim materializes -- the part's
+    local ``y`` (0.05 m) vertical, its local ``z`` (0.02 m) horizontal -- or the
+    grip the sequence aims at is not the grip the sim presents.
+    """
+    document = fixture_document()
+    remote = document.find_object(gs.OBJECT_ID)
+    orientation = remote.pose.orientation
+    rotation = gs._quaternion_matrix((orientation.x, orientation.y,
+                                      orientation.z, orientation.w))
+    # local y vertical (the part stands on a 0.18 x 0.02 m face)
+    assert rotation[2, 1] == pytest.approx(1.0, abs=1e-6)
+    # local z -- the 0.02 m thin axis -- horizontal: that is the grip axis.
+    assert rotation[2, 2] == pytest.approx(0.0, abs=1e-6)
+    assert math.hypot(rotation[0, 2], rotation[1, 2]) == pytest.approx(
+        1.0, abs=1e-6)
+    # Its vertical half-extent is therefore the 0.025 m half of the 0.05 m axis.
+    half = (0.09, 0.025, 0.01)
+    assert abs(rotation[2, :]) @ half == pytest.approx(0.025, abs=1e-6)
+
+
+def test_pad_bearing_accepts_a_grip_across_the_thin_axis():
+    """Both plates on the part's 0.18 x 0.05 m faces is bearing, too.
+
+    The part is rolled upright -- its local ``z`` (0.02 m) horizontal -- and the
+    pads press its two wide faces, whose half-height is 0.025 m. A bearing test
+    that only knew the flat pose would call a correct thin-axis grip a miss.
+    """
+    (_, quaternion) = gs.GripGeometry(
+        midpoint=(0, 0, 0), jaw_axis=(0.0, 1.0, 0.0),
+        upper_pad=(0, 0, 0), lower_pad=(0, 0, 0)).fixture_pose()
+    part = ((0.0, 0.0, 0.0), quaternion)
+    # The pinch axis is local z (world y here); the plates sit just outside
+    # +-0.01 m, a plate thickness apart, and well inside the 0.18 x 0.05 m face.
+    bears, report = gs.pad_bearing((0.0, 0.013, 0.0), (0.0, -0.013, 0.0), part,
+                                   pinch_axis=(0.0, 1.0, 0.0))
+    assert bears, report
+    assert report['pinch_index'] == 2
+    assert report['axis_alignment'] == pytest.approx(1.0, abs=1e-9)
+    assert all(entry['over_face'] and entry['over_length']
+               for entry in report['pads'])
+
+
+def test_pad_bearing_rejects_a_grip_that_misses_the_face_plane():
+    """A pinch axis tilted off the part's face is an edge grip, not a face one.
+
+    13 deg off the face normal is what the old 0.05 m grip gave (the two hinged
+    plates 27.4 deg apart): the pads touch the part on its edges, and the contact
+    normal carries the downward component the diagnosis measured. The bearing
+    check reports the alignment so the log says so.
+    """
+    (_, quaternion) = gs.GripGeometry(
+        midpoint=(0, 0, 0), jaw_axis=(0.0, 1.0, 0.0),
+        upper_pad=(0, 0, 0), lower_pad=(0, 0, 0)).fixture_pose()
+    part = ((0.0, 0.0, 0.0), quaternion)
+    tilt = math.radians(13.0)
+    axis = (math.sin(tilt), math.cos(tilt), 0.0)
+    bears, report = gs.pad_bearing((0.0, 0.013, 0.0), (0.0, -0.013, 0.0), part,
+                                   pinch_axis=axis)
+    assert not bears
+    assert report['axis_alignment'] < 0.99
+
+
+def test_pad_bearing_accepts_a_part_between_both_plates():
+    """Both plates on the part's two faces is the pinch the close is for.
+
+    The part is 0.18 x 0.05 x 0.02 m at the origin; a pad centre at y = +-0.03
+    (just outside its 0.025 m face, within a plate thickness) at z = 0 is
+    bearing, on both sides.
+    """
+    part = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    bears, report = gs.pad_bearing((0.0, 0.03, 0.0), (0.0, -0.03, 0.0), part)
+    assert bears, report
+    assert report['opposite_sides']
+    assert all(entry['over_face'] and entry['over_length']
+               and entry['on_its_side'] for entry in report['pads'])
+
+
+def test_pad_bearing_rejects_a_close_that_rode_over_the_top_face():
+    """A close 40 mm high presses the part's top, not its faces -- no pinch.
+
+    This is the measured failure this check exists for: the pads sit above the
+    part's 20 mm faces, contact its top corners, and the lift leaves it on its
+    support while every other number (jaw lag, contact detection) still reads
+    like a grasp.
+    """
+    part = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    bears, report = gs.pad_bearing((0.0, 0.03, 0.04), (0.0, -0.03, 0.04), part)
+    assert not bears
+    assert all(not entry['over_face'] for entry in report['pads'])
+
+
+def test_pad_bearing_rejects_a_close_that_only_caught_one_side():
+    """Both pads on the same side of the part is not a straddle.
+
+    The two plates are mirror images, so a mis-alignment that puts them on one
+    side cannot pinch at all -- and, read from the sim, it looks like a close
+    that stalled on something.
+    """
+    part = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    bears, report = gs.pad_bearing((0.0, 0.03, 0.0), (0.0, 0.05, 0.0), part)
+    assert not bears
+    assert not report['opposite_sides']
+
+
+def test_pad_bearing_rejects_a_pad_past_the_end_of_the_part():
+    """A plate beyond the part's 0.18 m length is on air, not on the part.
+
+    The part is 0.18 m long, so an alignment error along *that* axis is
+    harmless -- until the plate runs off the end entirely, which this rejects.
+    """
+    part = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    bears, _ = gs.pad_bearing((0.2, 0.03, 0.0), (0.2, -0.03, 0.0), part)
+    assert not bears
+
+
+def test_pad_midpoint_jaw_delta_matches_the_poses_it_predicts():
+    """``jaw_delta`` predicts the pads at another angle from the measured poses.
+
+    The approach is planned with the jaws *open*, but the grip depends on where
+    the pads will be when they *close*: feeding the rotation the mimic will
+    apply (``+q`` upper, ``-q`` lower) has to reproduce the pads the sim would
+    report after that motion, or the alignment would aim at the wrong place.
+    """
+    for jaw_angle, delta in ((-1.5, 1.4), (-1.5, 1.5), (-1.0, 0.75)):
+        rotation = (0.0, math.sin(jaw_angle / 2.0), 0.0,
+                    math.cos(jaw_angle / 2.0))
+        moved_upper = ((0.05, 0.03337, 0.05),
+                       (0.0, math.sin((jaw_angle + delta) / 2.0), 0.0,
+                        math.cos((jaw_angle + delta) / 2.0)))
+        moved_lower = ((0.05, 0.03337, -0.05),
+                       (0.0, math.sin(-(jaw_angle + delta) / 2.0), 0.0,
+                        math.cos(-(jaw_angle + delta) / 2.0)))
+        predicted = gs.pad_midpoint(
+            ((0.05, 0.03337, 0.05), rotation),
+            ((0.05, 0.03337, -0.05),
+             (0.0, -rotation[1], 0.0, rotation[3])),
+            delta)
+        actual = gs.pad_midpoint(moved_upper, moved_lower)
+        assert tuple(predicted) == pytest.approx(tuple(actual), abs=1e-9)
+
+
+def test_clear_goal_constraints_restores_every_parameter_the_sequence_sets():
+    """RULING M27: the sequence restores cartesian_goal exactly as found.
+
+    ``set_goal_constraints`` tightens the axis gate and
+    ``_move_preserving_grip``
+    raises the velocity/acceleration scaling to 1.0 (and sets the orientation
+    hold and refine seed). ``clear_goal_constraints`` must put back *all* of
+    them, including ``axis_min_dot`` and both scaling factors -- previously it
+    left the next caller with the 0.95 gate and 1.0 scaling. The restored
+    values are the node's declared defaults, imported from ``cartesian_goal``.
+    """
+    sequencer = object.__new__(gs.GraspSequencer)
+    calls = []
+    sequencer._set_parameters = (
+        lambda node_name, values: calls.append((node_name, values)))
+    sequencer.set_goal_constraints()
+    sequencer.clear_goal_constraints()
+    assert [name for name, _ in calls] == [gs.CARTESIAN_GOAL_NODE] * 2
+    set_values = calls[0][1]
+    clear_values = calls[1][1]
+    assert set(set_values) <= set(clear_values), (
+        'parameters set by the sequence and not restored: %r'
+        % sorted(set(set_values) - set(clear_values)))
+    # The two groups M27 found leaking, plus the per-leg keys written by
+    # _move_preserving_grip (orientation hold / refine seed / both scalings).
+    for name in ('axis_min_dot', 'max_velocity_scaling_factor',
+                 'max_acceleration_scaling_factor', 'orientation_hold_rad',
+                 'refine_seed'):
+        assert name in clear_values, name
+    assert clear_values['axis_min_dot'][1] == gs.DEFAULT_AXIS_MIN_DOT
+    assert (clear_values['max_velocity_scaling_factor'][1]
+            == gs.DEFAULT_VELOCITY_SCALING)
+    assert (clear_values['max_acceleration_scaling_factor'][1]
+            == gs.DEFAULT_ACCELERATION_SCALING)
+    # The defaults are the ones the goal node actually declares (0.9 / 0.5 /
+    # 0.5), not the tighter values the sequence uses.
+    assert clear_values['axis_min_dot'][1] == pytest.approx(0.9)
+    assert clear_values['max_velocity_scaling_factor'][1] == pytest.approx(0.5)
+    assert (clear_values['max_acceleration_scaling_factor'][1]
+            == pytest.approx(0.5))
+
+
+def test_failing_verdicts_make_the_result_unsuccessful():
+    """A failing verdict (not a stage) is part of ``GraspResult.success``.
+
+    ``jaws_stalled_on_part`` and ``pad_bearing`` are recorded through
+    :meth:`GraspSequencer._verdict` so a close on air or a non-bearing pinch
+    cannot be reported as a success while the later stages still produce
+    evidence. This pins that each failing verdict flips ``success`` to False.
+    """
+    sequencer = object.__new__(gs.GraspSequencer)
+    sequencer._log = lambda message: None
+    cases = (
+        ('jaws_stalled_on_part', (-0.05, None),
+         lambda value: (value[1] is not None, 'closed on air')),
+        ('pad_bearing', (False, 'pads missed the face'),
+         lambda value: (value[0], value[1])),
+    )
+    for name, value, acceptable in cases:
+        result = gs.GraspResult()
+        sequencer._verdict(result, name, lambda value=value: value, acceptable)
+        assert not result.success, '%s failure did not fail success' % name
+        assert [stage[0] for stage in result.failures] == [name]
+
+
+def test_part_followed_verdict_fails_success_when_the_part_is_not_carried():
+    """A part that did not move/rise makes ``part_followed`` fail ``success``.
+
+    Constructs the result ``_record_grasp_checks`` reads: identical relative
+    poses and an unmoved part satisfy no acceptance threshold, so the
+    verdict is
+    recorded Failed and ``GraspResult.success`` is False. The control case
+    (same carried result with a 0.035 m rise and 0.12 m displacement) is True.
+    """
+    sequencer = object.__new__(gs.GraspSequencer)
+    sequencer._log = lambda message: None
+    identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    unit_orientation = (0.0, 0.0, 0.0, 1.0)
+    result = gs.GraspResult()
+    result.relative_pose_after_close = identity
+    result.relative_pose_after_carry = identity
+    result.object_pose_after_close = ((0.0, 0.0, 0.0), unit_orientation)
+    result.object_pose_after_carry = ((0.0, 0.0, 0.0), unit_orientation)
+    sequencer._record_grasp_checks(result)
+    assert not result.success
+    assert [stage[0] for stage in result.failures] == ['part_followed']
+
+    carried = gs.GraspResult()
+    carried.relative_pose_after_close = identity
+    carried.relative_pose_after_carry = identity
+    carried.object_pose_after_close = ((0.0, 0.0, 0.0), unit_orientation)
+    carried.object_pose_after_carry = ((0.12, 0.0, 0.035), unit_orientation)
+    sequencer._record_grasp_checks(carried)
+    assert carried.success

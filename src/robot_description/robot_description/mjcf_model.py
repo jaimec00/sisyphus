@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import re
 import tempfile
 from typing import Dict
 
@@ -277,6 +278,173 @@ def _splice_overlay(base_mjcf: str, root_blocks: str, head_camera_block: str,
                          for line in head_camera_block.split('\n'))
     merged = merged[:insert_pos] + indented + '\n' + merged[insert_pos:]
     return merged
+
+
+#: -- Gripper pad friction (issue #155, RULING M17) -------------------------
+#: The derived MJCF gives every geom the overlay's contact default
+#: (``mjcf/overlay.xml``: ``friction="1.0 0.4 0.02"``, ``condim`` unset -> 3),
+#: and the world objects carry their own triple (``world_bodies``
+#: ``DEFAULT_FRICTION = (1.0, 0.005, 0.0001)``). Equal ``priority`` means
+#: MuJoCo takes the element-wise MAX of the two triples and the contact
+#: ``condim`` is the MAX of the two geoms' ``condim`` -- so a pad/part contact
+#: is currently a condim-3 contact with sliding friction 1.0 and **no
+#: torsional or rolling dimension at all** (components 2/3 are unused at
+#: condim 3, whatever the default says).
+#:
+#: The gripper pads are rubber/TPU on the hard-plastic part. ESTIMATED values
+#: for that pair (there is no datasheet for the printed pads):
+#:   * sliding 1.1 -- dry rubber/TPU on ABS/PC is typically mu ~0.8-1.2; 1.1
+#:     is the high but ordinary end for a compliant pad. It must stay above
+#:     the part's 1.0 so the contact maximum is the pad's value.
+#:   * torsional 0.05 -- twisting about the contact normal (the grasp
+#:     measured 20.5 deg of yaw between the plates). A rubber pad resists
+#:     twist far more than the part's own 0.005; 0.05 is 10x that and 8x
+#:     below the overlay default 0.4 (which was inert at condim 3 anyway).
+#:   * rolling 0.002 -- tipping about the tangent axes; 20x the part's
+#:     0.0001 and 10x below the overlay's inert 0.02.
+#: ``condim = 6`` is REQUIRED for the last two to exist: a condim-3 contact
+#: ignores them. This is set per-geom on the four jaw pad boxes only -- NOT on
+#: the ``<default>``, which every geom (wheels, floor, objects) inherits.
+_GRIPPER_PAD_FRICTION = (1.1, 0.05, 0.002)
+_GRIPPER_PAD_CONDIM = 6
+
+#: How far each pad box is rotated about the jaw's hinge axis so that its
+#: **face is parallel to the grip axis** at the opening the grasp closes at,
+#: degrees. Issue #155, RULING M20, adjusted by RULING M27.
+#:
+#: This is a **modelling correction, not a tuning knob.** The jaws are hinged
+#: plates: the pad box is the jaw's inner face, and in the derived MJCF its box
+#: axes are the jaw body's axes, so the pad face rotates *with* the hinge. At
+#: the 20 mm opening the grasp uses each pad face would therefore sit off the
+#: axis the pads separate along (5.69 deg before M27; measured in the compiled
+#: model), so the two plates form a V that opens toward the fingertips and the
+#: part is squeezed down it instead of being pinched flat. A real SO-101-class
+#: fingertip pad is a compliant pad *mounted flat against the jaw's inner
+#: face*, and its contact face is what the workpiece meets -- so the face
+#: should follow the grip axis, not the rotating hinge. After M27's 2 mm
+#: outward clearance offset (below) the pads' physical face gap reaches 20 mm
+#: at jaw ~-0.082 rad (4.7 deg), so 4.7 deg is the hinge angle there:
+#: **ESTIMATED** like the other sim constants, and derived from the URDF's own
+#: pad lever (pivot 0.05 m, reach 0.0962 m).
+#:
+#: Only the pad box's *orientation* changes there: its size, material (M17)
+#: and contact softness (M19) are untouched and the jaw shell mesh is
+#: untouched.
+_GRIPPER_PAD_FACE_ANGLE_DEG = 4.7
+
+#: How far each pad box is moved *outward* along the jaw's separation axis
+#: (body ``+z`` for the lower jaw, ``-z`` for the upper), metres. Issue #155,
+#: RULING M20 / M27.
+#:
+#: Rotating the 30 x 10 mm pad box about its own centre by 5.7 deg (M20's
+#: original angle) grows its projected half-thickness along the separation
+#: axis from 5.0 mm to ``0.015*sin(5.7) + 0.005*cos(5.7) = 6.47 mm``. At jaw
+#: q=0 the two pad centres are only the pad thickness apart (10 mm), so the
+#: tilted boxes interpenetrated by 2.9 mm there (measured:
+#: ``mj_geomDistance = -0.0029 m``, two pad/pad contacts), which chattered the
+#: closed jaw and broke the bringup jaw-tracking test. Moving each box outward
+#: by 2 mm puts the closed pads 14 mm apart centre-to-centre: with the final
+#: 4.7 deg face angle the pad/pad signed distance is **+1.58 mm** at q=0 and
+#: stays positive across the whole jaw range (q in [-1.5, 0]). The cost is
+#: that the physical closed gap becomes 4 mm and the face gap at the -0.10 rad
+#: grasp opening becomes ~23.1 mm instead of 19.7 mm; the 20 mm part is met by
+#: the close at ~-0.082 rad, which is the opening M20's face angle now
+#: matches. The full mj_geomDistance sweep is pinned by
+#: ``test_gripper_pads_never_self_contact_through_the_jaw_range``.
+_GRIPPER_PAD_CLEARANCE_OFFSET = 0.002
+
+#: **Contact stiffness is NOT overridden** (issue #155, RULING M19 -- the M18
+#: per-pad ``solref = (0.002, 1.0)`` attempt is reverted). A 2 ms time
+#: constant made the pad/part pair stiffer than plausible rubber: it measured
+#: 7.09 mm of penetration on a 10 mm-thick pad (70 % compression under 69 N)
+#: and made the drift *worse* (18.5 deg vs 4.5 deg) while the part still did
+#: not lift. The pad boxes therefore keep the overlay default
+#: (``solref="0.01 1.0"``, ``mjcf/overlay.xml``), inherited exactly like every
+#: other geom; the unit test asserts that, and asserts the jaw shell beside
+#: each pad keeps the same default.
+
+#: The jaw bodies whose box geoms are the fingertip pads. The jaw *shell*
+#: (``Fixed_Jaw.stl`` / ``Moving_Jaw.stl``) stays on the overlay default: its
+#: AABB sits behind the pads (|z| >= 0.01 m off the grip plane, x <= 0.0114 m)
+#: while the pad boxes occupy x 0.0812-0.1112 m at the grip plane (30 mm along
+#: the finger since RULING M19), so only the boxes can bear on a part held
+#: between the jaws.
+_GRIPPER_JAW_BODY_RE = re.compile(
+    r'(<body name="(?:left|right)_gripper_(?:upper|lower)_jaw_link"[^>]*>)'
+    r'(.*?)(</body>)', re.DOTALL)
+_GEOM_TAG_RE = re.compile(r'<geom\b[^>]*/>')
+
+
+def _pad_face_quat(sign: float) -> str:
+    """Return the pad geom ``quat`` (MuJoCo ``w x y z``) for one jaw.
+
+    A rotation of ``sign * _GRIPPER_PAD_FACE_ANGLE_DEG`` about the jaw's local
+    ``+y`` -- the hinge axis -- which turns the pad's box so its face is
+    perpendicular to the direction the pads separate along (RULING M20).
+    """
+    half = math.radians(sign * _GRIPPER_PAD_FACE_ANGLE_DEG) / 2.0
+    return '%.8g 0 %.8g 0' % (math.cos(half), math.sin(half))
+
+
+def _set_gripper_pad_friction(merged: str) -> str:
+    """Give the four gripper pad boxes explicit rubber-on-plastic friction.
+
+    Issue #155, RULING M17. The pads are the only geoms that touch a grasped
+    part, and the grasp must hold by friction. The URDF has no friction
+    field, so the derived MJCF is where the pad's material is expressed.
+    Only the ``type="box"`` geom inside each jaw body is rewritten; the jaw
+    shell mesh there keeps the overlay default, and the pads keep its
+    ``solref`` too (RULING M19 reverted M18's stiffer contact). Every pad and
+    its mirror get the same values -- the two grippers are the same mechanism.
+
+    Applied in :func:`_build_merged_mjcf` so **all** paths carry it: the
+    in-process models (:func:`load_mjcf_model` /
+    :func:`load_mjcf_model_with_scene`) and the file the sim loads
+    (:func:`write_mjcf_model`).
+    """
+    friction = ' '.join('%g' % value for value in _GRIPPER_PAD_FRICTION)
+    rewritten = 0
+
+    def _rewrite_geom(sign: float):
+        def rewrite(match: 're.Match') -> str:
+            nonlocal rewritten
+            tag = match.group(0)
+            if 'type="box"' not in tag:
+                return tag
+            rewritten += 1
+            # M27: move the box outward along the jaw's separation axis so the
+            # M20 rotation does not make the closed pads interpenetrate.
+            pos_match = re.search(r'\bpos="([^"]*)"', tag)
+            if pos_match is not None:
+                xyz = [float(value) for value in pos_match.group(1).split()]
+                if len(xyz) == 3 and xyz[2] != 0.0:
+                    xyz[2] -= math.copysign(
+                        _GRIPPER_PAD_CLEARANCE_OFFSET, xyz[2])
+                    tag = (tag[:pos_match.start()]
+                           + 'pos="%.8g %.8g %.8g"' % tuple(xyz)
+                           + tag[pos_match.end():])
+            tag = re.sub(r'\s+(?:condim|friction|quat)="[^"]*"', '', tag)
+            return ('%s condim="%d" friction="%s" quat="%s"/>'
+                    % (tag[:-2].rstrip(), _GRIPPER_PAD_CONDIM, friction,
+                       _pad_face_quat(sign)))
+        return rewrite
+
+    def _rewrite_body(match: 're.Match') -> str:
+        head = match.group(1)
+        # The two jaws are mirrored: each pad is rotated the other way about
+        # the hinge so that both faces end up parallel to the grip axis.
+        sign = -1.0 if '_lower_jaw_link' in head else 1.0
+        inner = _GEOM_TAG_RE.sub(_rewrite_geom(sign), match.group(2))
+        return head + inner + match.group(3)
+
+    out = _GRIPPER_JAW_BODY_RE.sub(_rewrite_body, merged)
+    if rewritten != 4:
+        raise RuntimeError(
+            'expected 4 gripper pad box geoms in the derived MJCF, found %d '
+            '(the jaw-body/box naming changed; RULING M17 friction not '
+            'applied)'
+            % rewritten)
+    return out
 
 
 def _insert_world_bodies(merged: str, world_bodies: str) -> str:
@@ -506,6 +674,7 @@ def _build_merged_mjcf(pkg: Path, world_bodies: str = '',
     base_mjcf = _redirect_meshes(base_mjcf, pkg / 'meshes')
     merged = _splice_overlay(base_mjcf, root_blocks, head_camera_block,
                              _HEAD_CAMERA_PARENT_BODY)
+    merged = _set_gripper_pad_friction(merged)
     if base_free_joint:
         merged = _wrap_base_freejoint(merged)
     return _insert_world_bodies(merged, world_bodies)
@@ -563,11 +732,19 @@ def load_mjcf_model_with_scene(world_bodies: str) -> mujoco.MjModel:
 #: stiff contact and the commanded wheel speeds are followed exactly.  Set only
 #: on the free-jointed sim path, so the welded :func:`load_mjcf_model` model
 #: (and the in-process backend) are unchanged.
-_DRIVE_INTEGRATOR_OPTION = '<option integrator="implicit"/>'
+#: RULING M23 (2026-12-18): ``noslip_iterations="1"`` is a solver-level fix for
+#: the residual pad-part tangential creep measured in the M22 probe -- the
+#: default soft-contact solver slips under a tangential load far below the
+#: friction cap (steady slip velocity ~ tangential load / contact damping,
+#: ~3.44 mm/s at the real 0.15 kg part).  It changes no material, geometry or
+#: contact compliance; the reduced harness measured slip 0.002 mm/mm vs 0.344
+#: mm/mm (stationary-pad carry -3.44 -> +0.02 mm/s).  Drivable sim path only.
+_DRIVE_INTEGRATOR_OPTION = (
+    '<option integrator="implicit" noslip_iterations="1"/>')
 
 
 def _inject_integrator(merged: str) -> str:
-    """Insert the drivable-model ``<option integrator="implicit"/>`` first.
+    """Insert the drivable-model ``<option>`` (implicit + noslip) first.
 
     MuJoCo allows exactly one ``<option>``; the overlay does not author one, so
     the element is spliced as the first child of ``<mujoco>``.  Only

@@ -69,6 +69,28 @@ arm must adopt to get there -- and it is what the Mock backend's reach test (a
 *sphere* around the shoulder) already models. Recorded in implementation.md
 along with the reason R5's literal ``pose_stamped_msg`` form cannot work here.
 
+Optional orientation constraint (issue #155 / R5)
+------------------------------------------------
+A *position-only* goal is orientation-blind: for a given point the FK search
+returns whichever in-tolerance joint state the grid reaches first, and on this
+under-actuated arm that is often a *forward* approach where a *top-down* one is
+needed (a grasp must come down onto the object with the jaws straddling its thin
+axis, else the close pinches nothing). Two optional, backward-compatible
+parameters pin the orientation without touching the goal shape:
+
+* ``approach_axis`` -- the base-frame direction the gripper's approach axis
+  (``<side>_gripper_base_link`` local ``+x``, the direction the jaws point) must
+  have at the goal;
+* ``grasp_axis`` -- the base-frame direction the jaw-separation axis (local
+  ``+z``) must have (compared by absolute value -- the jaws are symmetric).
+
+Both default to empty (disabled) so every existing caller is unchanged. When
+set, a candidate only counts if it is within ``goal_tolerance_m`` *and* every
+requested axis is aligned to at least ``axis_min_dot`` (cosine). The search then
+returns ``NO_IK_SOLUTION`` when no sampled state satisfies both -- honestly
+reporting an unreachable *constrained* goal rather than silently returning a
+mis-oriented one.
+
 Plan -> execute
 ---------------
 ``moveit_py``'s ``PlanningComponent`` plans with the full collision checker (the
@@ -130,6 +152,7 @@ memory (ruling R5's probe):
   lists of ``VariableBounds`` objects (a pybind quirk), read via
   ``entry[0].min_position`` / ``.max_position``.
 """
+import math
 import threading
 
 from geometry_msgs.msg import PoseStamped
@@ -138,6 +161,7 @@ import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from robot_moveit.world_to_scene import scene_objects_from_world_json
 from robot_moveit_ros_interfaces.srv import CartesianGoal
 from robot_world_ros_interfaces.srv import GetWorld
@@ -203,6 +227,101 @@ DEFAULT_PLANNING_TIME_S = 5.0
 #: package does not ship).
 PLANNING_PIPELINE = 'ompl'
 
+#: Minimum cosine between a requested axis (``approach_axis`` / ``grasp_axis``)
+#: and the candidate's actual axis, when the constraint is enabled. 0.9 is ~26
+#: deg: loose enough that a 14-per-joint FK grid (which walks the tool joint
+#: last, so the tool orientation is quantised) still finds candidates, tight
+#: enough to reject a wrong-axis approach. Overridable per node.
+DEFAULT_AXIS_MIN_DOT = 0.9
+
+#: Local-refinement passes applied to the FK grid's winning candidate (issue
+#: #155). 0 (the default) leaves the pre-#155 search byte-for-byte unchanged.
+#: The bare grid is coarse by construction -- 14 samples/joint on a 5-DOF arm
+#: quantises the tip by up to a couple of centimetres, and a *small* change in
+#: the requested point can flip the winner to a neighbouring cell and move the
+#: achieved tip by ~2 cm the other way. That is fine for "plan to roughly
+#: here", but a friction pinch has to place two 20 mm pads around a 50 mm part,
+#: so the sequence turns this on.
+DEFAULT_IK_REFINE_ITERATIONS = 0
+
+#: Default point *within* the goal link that a goal is measured at (metres, in
+#: the link's own frame). Empty (``None``) means "the link origin", i.e. the
+#: pre-#155 behaviour. A grasp measures its goal at the *fingertip pads'*
+#: midpoint instead: that point sits ~0.15 m out along the link's +x, so a tilt
+#: of theta moves it by 0.15*theta -- an orientation error of a few degrees is
+#: centimetres of pad misplacement, and the pads are what has to close on the
+#: part. Asking the search for the pad point directly makes orientation error
+#: second-order instead of the dominant positioning error.
+DEFAULT_GOAL_OFFSET = None
+
+#: ``refine_seed``: a joint vector (the arm's active joints, in group order) to
+#: refine *from*, instead of walking the global FK grid. Empty means the grid.
+#: This is what turns the search into a **continuous** local solver: the grid's
+#: winner is quantised, so a few millimetres of change in the request can flip
+#: it to a neighbouring cell and move the achieved point by ~2 cm the other way
+#: (measured, issue #155). A caller that can supply the joint vector the robot is
+#: *actually* at -- read from `/joint_states` -- gets a local descent whose
+#: answer moves smoothly with the request, which is what makes a measured
+#: alignment loop converge instead of oscillating.
+DEFAULT_REFINE_SEED = None
+
+#: Damped-least-squares settings for the continuous local solve (see
+#: ``_joint_goal_for_position._solve``). ``DLS_POSITION_TOL_M`` is the point
+#: accuracy the descent aims for -- 0.1 mm, two orders below the ~5 mm the
+#: pinch's +/-5 mm budget allows, so the *search* is no longer what limits the
+#: grasp. The damping starts small (a good seed is already close) and follows
+#: the usual accept-halve / reject-double schedule.
+DLS_ITERATIONS = 200
+DLS_STEP_EPS_RAD = 1e-5
+DLS_DAMPING0 = 1e-3
+DLS_DAMPING_MIN = 1e-7
+DLS_DAMPING_MAX = 1e3
+DLS_POSITION_TOL_M = 1e-4
+
+#: Halvings of the raw Gauss-Newton step allowed per DLS iteration. The raw
+#: step can be right in position but overshoot the orientation hold; halving it
+#: shrinks the rotation too, so a smaller step is often acceptable where the
+#: full one is not (see ``_solve``). 12 halvings = 1/4096 of the step.
+DLS_BACKTRACK_STEPS = 12
+
+#: Axis quality (worst requested axis cosine) a *seed* may have before it is
+#: refused. 0.85 is ~32 deg. A seed is the robot's real configuration -- read
+#: from ``/joint_states`` -- and the sim's position servos settle a few degrees
+#: away from the commanded pose under gravity, so the strict gate the grid must
+#: satisfy can be just outside at the seed. Refusing it then hands the
+#: correction to the quantised FK grid, which is precisely what made the pad
+#: alignment fail to converge (measured, issue #155 resume-6: seed at 0.93 vs
+#: the 0.95 gate -> grid fallback -> a correction that moved the pads the wrong
+#: way). The descent is now held by the ``orientation_hold_rad``
+#: parameter instead of an axis-quality floor: the orientation cannot move far enough to
+#: change the axis family, and the quality floor itself stalled small
+#: corrections (see the seeded branch). The strict axis gate continues to apply
+#: to every grid-resolved goal.
+SEED_AXIS_MIN_DOT = 0.85
+
+#: Lever arm (m) converting an orientation error into metres of misplacement of
+#: the grasped object (it hangs ~0.15 m past the goal link), used as the mild
+#: tie-break between two candidates that are equally close to the request.
+#: Deliberately SMALL: the orientation is a *preference*, and letting it outweigh
+#: position is what made a 0.02 m-off grid cell win over a 0.001 m one.
+REFINE_LEVER_ARM_M = 0.02
+
+#: Orientation *gate* (rad) for the preference. A candidate further than this
+#: from the preferred orientation is treated as a different wrist family and
+#: penalised by :data:`ORIENTATION_GATE_PENALTY_M`, which no real position error
+#: can outbid. The two families this disambiguates are ~180 deg apart (the
+#: wrist-roll flip), so a 0.5 rad (~29 deg) gate keeps the family without
+#: constraining the pose inside it.
+ORIENTATION_GATE_RAD = 0.5
+ORIENTATION_GATE_PENALTY_M = 1.0
+
+#: Default MoveIt velocity/acceleration scaling for a plan's execution. The
+#: original PR2 value (0.5) is kept as the default so existing callers are
+#: unchanged; a caller that carries a grasped object can lower it (issue #155
+#: R2(c): inertia must not break a friction hold).
+DEFAULT_VELOCITY_SCALING = 0.5
+DEFAULT_ACCELERATION_SCALING = 0.5
+
 #: Service-call / TF wait budget inside a request handler.
 _SERVICE_TIMEOUT_S = 5.0
 
@@ -266,6 +385,176 @@ def _orientation_is_unset(quaternion):
 def _distance(a, b):
     """Euclidean distance between two 3-vectors."""
     return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2) ** 0.5
+
+
+def _matrix_to_quaternion(rotation):
+    """Return ``(x, y, z, w)`` for a 3x3 rotation given as rows of a list.
+
+    Shepperd's method (largest diagonal term first, for numerical stability).
+    Pure, so the orientation tie-break is unit-testable without a robot model.
+    """
+    m = rotation
+    trace = m[0][0] + m[1][1] + m[2][2]
+    if trace > 0.0:
+        scale = (trace + 1.0) ** 0.5 * 2.0
+        w = 0.25 * scale
+        x = (m[2][1] - m[1][2]) / scale
+        y = (m[0][2] - m[2][0]) / scale
+        z = (m[1][0] - m[0][1]) / scale
+    elif m[0][0] > m[1][1] and m[0][0] > m[2][2]:
+        scale = (1.0 + m[0][0] - m[1][1] - m[2][2]) ** 0.5 * 2.0
+        w = (m[2][1] - m[1][2]) / scale
+        x = 0.25 * scale
+        y = (m[0][1] + m[1][0]) / scale
+        z = (m[0][2] + m[2][0]) / scale
+    elif m[1][1] > m[2][2]:
+        scale = (1.0 + m[1][1] - m[0][0] - m[2][2]) ** 0.5 * 2.0
+        w = (m[0][2] - m[2][0]) / scale
+        x = (m[0][1] + m[1][0]) / scale
+        y = 0.25 * scale
+        z = (m[1][2] + m[2][1]) / scale
+    else:
+        scale = (1.0 + m[2][2] - m[0][0] - m[1][1]) ** 0.5 * 2.0
+        w = (m[1][0] - m[0][1]) / scale
+        x = (m[0][2] + m[2][0]) / scale
+        y = (m[1][2] + m[2][1]) / scale
+        z = 0.25 * scale
+    return (x, y, z, w)
+
+
+def _orientation_error(rotation, preferred_quaternion):
+    """Return the rotation angle (radians) between ``rotation`` and a quaternion.
+
+    Compared up to sign (a rotation and its negation are the same orientation),
+    so the result is the *smallest* angle taking one to the other -- what an
+    orientation tie-break wants. Pure.
+    """
+    qx, qy, qz, qw = _matrix_to_quaternion(rotation)
+    px, py, pz, pw = preferred_quaternion
+    dot = abs(qx * px + qy * py + qz * pz + qw * pw)
+    return 2.0 * math.acos(min(1.0, max(-1.0, dot)))
+
+
+def _parameter_or_none(node, name):
+    """Return a declared parameter's value, or ``None`` while it is uninitialized.
+
+    A parameter declared by *type* (see :class:`CartesianGoalNode.__init__`) has
+    no value until someone sets one, and rclpy answers ``get_parameter`` with
+    ``ParameterUninitializedException`` rather than a default. "Unset" is the
+    documented disabled state for the issue #155 switches, so it is translated to
+    ``None`` here instead of leaking an exception out of a service handler.
+    """
+    from rclpy.exceptions import ParameterUninitializedException
+    try:
+        return node.get_parameter(name).value
+    except ParameterUninitializedException:
+        return None
+
+
+def _as_axis(value):
+    """Return ``value`` as a normalised 3-tuple, or ``None`` when disabled.
+
+    A parameter array that is empty (the default) or not three numbers means
+    "no constraint" -- the pre-#155 behaviour -- rather than an error, so an
+    unset parameter can never turn a valid goal into a failure. A non-zero
+    vector is normalised so a caller may pass any scale.
+    """
+    if value is None:
+        return None
+    try:
+        numbers = [float(component) for component in value]
+    except (TypeError, ValueError):
+        return None
+    if len(numbers) != 3:
+        return None
+    norm = (numbers[0] ** 2 + numbers[1] ** 2 + numbers[2] ** 2) ** 0.5
+    if norm == 0.0:
+        return None
+    return tuple(component / norm for component in numbers)
+
+
+def _as_offset(value):
+    """Return ``value`` as a 3-tuple offset in metres, or ``None`` when unset.
+
+    Unlike :func:`_as_axis` this must NOT normalise: the offset's *length* is
+    the point (it says where on the tool the goal is measured). An unset or
+    malformed parameter means "the link origin" -- the pre-#155 behaviour -- so
+    a bad value can never turn a valid goal into a failure.
+    """
+    if value is None:
+        return None
+    try:
+        numbers = [float(component) for component in value]
+    except (TypeError, ValueError):
+        return None
+    if len(numbers) != 3:
+        return None
+    return tuple(numbers)
+
+
+def _as_seed(value):
+    """Return ``value`` as a joint vector (any length), or ``None`` when unset.
+
+    A seed is one number per arm joint, so unlike :func:`_as_offset` -- a
+    *point on the tool*, which must be exactly three numbers -- its length is
+    the joint group's. Routing it through ``_as_offset`` was a real bug (found
+    by probe, issue #155 resume-6): a five-joint seed came back ``None``, so the
+    seeded continuous path never ran and *every* goal silently fell back to the
+    quantised FK grid. An unset or malformed value means "no seed" -- the
+    caller asked for the grid -- so a bad value can only fall back, never
+    mis-aim. Pure, so it is unit-testable without a robot model.
+    """
+    if value is None:
+        return None
+    try:
+        numbers = [float(component) for component in value]
+    except (TypeError, ValueError):
+        return None
+    if not numbers:
+        return None
+    return tuple(numbers)
+
+
+def _axis_dots(rotation, approach_axis, grasp_axis):
+    """Return the candidate's alignment with each requested axis (cosines).
+
+    ``rotation`` is the goal link's 3x3 rotation (column 0 = the link's local
+    ``+x`` in the base frame, column 2 = its local ``+z``). The approach axis is
+    the link's local ``+x`` (the direction the jaws point) and the
+    jaw-separation axis its local ``+z``; the gripper is symmetric about the
+    grasp plane, so the grasp axis is compared by absolute value while the
+    approach axis is signed (a gripper pointing *up* is not a top-down
+    approach). Only the constrained axes are reported. Pure.
+    """
+    dots = []
+    if approach_axis is not None:
+        dots.append(sum(rotation[i][0] * approach_axis[i] for i in range(3)))
+    if grasp_axis is not None:
+        dots.append(abs(sum(rotation[i][2] * grasp_axis[i] for i in range(3))))
+    return dots
+
+
+def _axis_quality(rotation, approach_axis, grasp_axis):
+    """Return the candidate's worst requested-axis cosine (``inf`` = none).
+
+    One number for "how aligned is this configuration", which is what both the
+    hard gate (:func:`_axes_match`) and the seeded solve's relaxed floor need.
+    Pure.
+    """
+    dots = _axis_dots(rotation, approach_axis, grasp_axis)
+    return float('inf') if not dots else min(dots)
+
+
+def _axes_match(rotation, approach_axis, grasp_axis, min_dot):
+    """Return True iff ``rotation`` puts the gripper's axes where asked.
+
+    See :func:`_axis_dots` for the convention. With both constraints absent
+    this is always True -- the caller's unconstrained path. Pure, so it is
+    unit-testable without a robot model.
+    """
+    if approach_axis is None and grasp_axis is None:
+        return True
+    return _axis_quality(rotation, approach_axis, grasp_axis) >= min_dot
 
 
 #: A goal is *identified* either by a world object id or by an explicit pose.
@@ -346,8 +635,43 @@ class CartesianGoalNode(Node):
         self.declare_parameter('goal_tolerance_m', DEFAULT_GOAL_TOLERANCE_M)
         self.declare_parameter('ik_samples_per_joint', DEFAULT_IK_SAMPLES)
         self.declare_parameter('ik_max_candidates', DEFAULT_IK_MAX_CANDIDATES)
+        self.declare_parameter('ik_refine_iterations',
+                               DEFAULT_IK_REFINE_ITERATIONS)
+        # Declared by *type* for the same reason as the axis constraints: an
+        # empty-list default would be inferred as BYTE_ARRAY and then refuse
+        # the DOUBLE_ARRAY a grasp caller sets.
+        self.declare_parameter('goal_offset', Parameter.Type.DOUBLE_ARRAY)
+        self.declare_parameter('refine_seed', Parameter.Type.DOUBLE_ARRAY)
+        # Issue #155: how far a *seeded* descent may rotate the tool from the
+        # seed's own orientation (0/unset = disabled). The grasp sequence turns
+        # it on for the lift and carry only (see grasp_sequence), because those
+        # must not change the pinch orientation; the alignment servo corrects
+        # position and must stay free to re-orient. Measured (issue #155
+        # resume-7): a 60 mm lift reached the point in a configuration whose jaw
+        # axis was 12 deg off the grasp's -- the pads climb the part's faces and
+        # squeeze it out -- although a zero-tilt lift to the same point exists
+        # (verified offline against the same derived MJCF). The position-only
+        # DLS is under-constrained here: the axis gates allow ~20 deg and
+        # nothing else pins the roll.
+        self.declare_parameter('orientation_hold_rad', 0.0)
         self.declare_parameter('start_tolerance_rad',
                                DEFAULT_START_TOLERANCE_RAD)
+        # Issue #155 / R5: optional orientation constraints (empty = disabled,
+        # the pre-#155 behaviour). See the module docstring.
+        # Issue #155 / R5: optional orientation constraints. Declared by *type*
+        # (not by an empty-list default): rclpy infers BYTE_ARRAY from an empty
+        # list, which would then refuse the DOUBLE_ARRAY a caller sets (verified:
+        # "Wrong parameter type, expected 'Type.BYTE_ARRAY'"). Declaring by type
+        # leaves the value unset until a caller sets one, which is exactly the
+        # "no constraint" default.
+        self.declare_parameter('approach_axis', Parameter.Type.DOUBLE_ARRAY)
+        self.declare_parameter('grasp_axis', Parameter.Type.DOUBLE_ARRAY)
+        self.declare_parameter('axis_min_dot', DEFAULT_AXIS_MIN_DOT)
+        self.declare_parameter('prefer_orientation', Parameter.Type.DOUBLE_ARRAY)
+        self.declare_parameter('max_velocity_scaling_factor',
+                               DEFAULT_VELOCITY_SCALING)
+        self.declare_parameter('max_acceleration_scaling_factor',
+                               DEFAULT_ACCELERATION_SCALING)
 
         self._reach_radius = float(self.get_parameter('reach_radius').value)
         self._planning_time = float(
@@ -364,6 +688,9 @@ class CartesianGoalNode(Node):
             self.get_parameter('ik_samples_per_joint').value)
         self._ik_max_candidates = int(
             self.get_parameter('ik_max_candidates').value)
+        # `ik_refine_iterations` is deliberately NOT cached -- it is read per
+        # request (see `_joint_goal_for_position`), because the grasp caller
+        # switches it on and off at runtime.
         self._start_tolerance_rad = float(
             self.get_parameter('start_tolerance_rad').value)
 
@@ -421,6 +748,35 @@ class CartesianGoalNode(Node):
         self.get_logger().info(
             'cartesian_goal ready (reach_radius=%.2f m, frame=%s, world=%s)'
             % (self._reach_radius, BASE_FRAME, self._world_service))
+
+    def _current_constraints(self):
+        """Return the *live* orientation constraints (issue #155 / R5).
+
+        Read from the parameter server on every request rather than cached in
+        ``__init__``: a grasp caller narrows the search for its own goals (and
+        widens it back afterwards) by setting these at runtime, and a cached
+        copy would ignore that -- the failure mode the exclusion parameter in
+        ``planning_scene_bridge`` is written to avoid too.
+
+        Returns ``(approach_axis, grasp_axis, min_dot, prefer_orientation)``.
+        """
+        prefer = _parameter_or_none(self, 'prefer_orientation') or []
+        quaternion = None
+        if len(prefer) == 4:
+            norm = sum(float(v) ** 2 for v in prefer) ** 0.5
+            if norm > 0.0:
+                quaternion = tuple(float(v) / norm for v in prefer)
+        return (_as_axis(_parameter_or_none(self, 'approach_axis')),
+                _as_axis(_parameter_or_none(self, 'grasp_axis')),
+                float(self.get_parameter('axis_min_dot').value),
+                quaternion)
+
+    def _current_scaling(self):
+        """Return the live MoveIt velocity/acceleration scaling factors."""
+        return (float(self.get_parameter(
+                    'max_velocity_scaling_factor').value),
+                float(self.get_parameter(
+                    'max_acceleration_scaling_factor').value))
 
     # -- MoveIt backend ----------------------------------------------------
 
@@ -490,6 +846,12 @@ class CartesianGoalNode(Node):
             'moveit_node_name', 'goal_tolerance_m',
             'ik_samples_per_joint', 'ik_max_candidates',
             'start_tolerance_rad',
+            # Issue #155: the orientation constraints and the execution scaling
+            # are this node's own switches, not MoveIt config -- they must not
+            # be replayed into MoveItPy's parameter set.
+            'approach_axis', 'grasp_axis', 'axis_min_dot',
+            'prefer_orientation',
+            'max_velocity_scaling_factor', 'max_acceleration_scaling_factor',
         }
         params = {name: value for name, value in overrides.items()
                   if name not in own_switches}
@@ -641,7 +1003,10 @@ class CartesianGoalNode(Node):
 
     # -- Cartesian -> joint-space goal (see the module docstring) ---------
 
-    def _joint_goal_for_position(self, moveit, side, target_xyz):
+    def _joint_goal_for_position(self, moveit, side, target_xyz,
+                                 approach_axis=None, grasp_axis=None,
+                                 min_dot=DEFAULT_AXIS_MIN_DOT,
+                                 prefer_orientation=None):
         """Return a joint-space goal state reaching ``target_xyz``, or ``None``.
 
         A bounded forward-kinematics search: discretise the arm's five active
@@ -650,6 +1015,11 @@ class CartesianGoalNode(Node):
         candidate whose tip is closest to the target. Coarse by design -- it
         only has to land inside ``goal_tolerance_m``; the planner smooths the
         path from there.
+
+        ``approach_axis`` / ``grasp_axis`` optionally require the goal link's
+        local ``+x`` / ``+-z`` to point along the given base-frame directions
+        (see the module docstring's orientation section); a candidate must
+        satisfy every requested axis as well as the position tolerance.
 
         Why not IK: see the module docstring. The arm is 5-DOF, KDL's IK targets
         a full pose, and no single orientation covers the workspace; the FK
@@ -680,6 +1050,13 @@ class CartesianGoalNode(Node):
 
         link_name = GOAL_LINK % side
         samples = self._ik_samples_per_joint
+        # Read live, not cached: a grasp caller turns the refinement on for its
+        # own goals and off again afterwards (same reason as
+        # `_current_constraints`). Reading `self._ik_refine_iterations` here
+        # would silently keep the value the node started with.
+        refine_iterations = int(
+            _parameter_or_none(self, 'ik_refine_iterations') or 0)
+        goal_offset = _as_offset(_parameter_or_none(self, 'goal_offset'))
         state = MoveItRobotState(robot_model)
         # Zero every joint before searching: a fresh RobotState leaves the
         # non-arm joints (notably the prismatic column) at their uninitialized
@@ -690,21 +1067,297 @@ class CartesianGoalNode(Node):
         state.set_to_default_values()
         state.update()
 
-        def _distance_for(positions):
+        def _offset_point(positions):
+            """Return ``(point, rotation)`` for ``positions`` (see `goal_offset`).
+
+            `get_global_link_transform` returns a 4x4 numpy matrix (verified),
+            not a pose object -- the translation is its last column and the
+            first three columns of the top-left 3x3 are the link's local x/y/z
+            axes in the base frame (what the optional axis constraints read).
+            When ``goal_offset`` is set the point is measured *on the tool*
+            rather than at the link origin, so a goal can name the fingertip
+            pads' midpoint (issue #155) instead of the wrist.
+            """
             state.set_joint_group_positions(group_name, positions)
             state.update()
-            # `get_global_link_transform` returns a 4x4 numpy matrix (verified),
-            # not a pose object -- the translation is its last column.
             transform = state.get_global_link_transform(link_name)
-            return _distance(
-                (float(transform[0][3]), float(transform[1][3]),
-                 float(transform[2][3])), target_xyz)
+            tip = (float(transform[0][3]), float(transform[1][3]),
+                   float(transform[2][3]))
+            rotation = [[float(transform[i][j]) for j in range(3)]
+                        for i in range(3)]
+            if goal_offset is None:
+                return tip, rotation
+            point = tuple(
+                tip[i] + sum(rotation[i][j] * goal_offset[j]
+                             for j in range(3))
+                for i in range(3))
+            return point, rotation
+
+        def _pose_for(positions):
+            """Return ``(distance, rotation, axes_ok)`` for ``positions``.
+
+            The distance is measured at ``goal_offset`` when one is set (see
+            that parameter), so a goal can name a point on the tool rather than
+            the link origin.
+            The tolerance is deliberately *not* baked in here: the grid walk
+            wants the raw distance, and the refiners need to see a candidate
+            that has stepped back out of tolerance rather than a bare 'False'.
+            """
+            point, rotation = _offset_point(positions)
+            return (_distance(point, target_xyz), rotation,
+                    _axes_match(rotation, approach_axis, grasp_axis, min_dot))
+
+        def _solve(seed, axis_floor=None, orientation_hold=None):
+            """Damped-least-squares descent on the offset point from ``seed``.
+
+            The same algorithm `robot_backends`' IK uses on this arm (a
+            forward-difference numeric Jacobian of the position error, solved
+            with Levenberg-Marquardt damping and joint-limit clamping), and the
+            reason it is needed here: the FK grid samples the whole URDF range
+            at 14 points/joint, so under the grasp's axis constraints -- the
+            feasible set is a *thin* manifold (approach axis down, jaws across
+            the part) -- its nearest cell can sit centimetres from a plainly
+            reachable point. Measured (issue #155 resume-6): the base-frame
+            goals the alignment servo asks for came back "no arm configuration
+            within 0.02 m" while the point was reachable, and the servo's
+            corrections then walked out of the search's reachable set. A
+            Jacobian step converges to the exact point instead of quantising
+            it, and the achieved point then moves *with* the request.
+
+            ``orientation_hold`` (radians, ``None`` = no limit) caps how far a
+            step may rotate the tool from the seed's own orientation.
+            ``axis_floor`` is the minimum axis quality (see
+            :func:`_axis_quality`) a step must keep; ``None`` means the strict
+            :data:`min_dot` gate. It is itself a candidate, so the descent can
+            never return a worse or wrong-axis configuration than where it
+            started: a stalled descent returns the seed unchanged. A step may
+            also not rotate the tool more than
+            ``orientation_hold`` away from the seed's own
+            orientation. Returns ``(positions, distance)``.
+            """
+            import numpy as np
+
+            floor = min_dot if axis_floor is None else float(axis_floor)
+            hold = (math.pi if orientation_hold is None
+                    else float(orientation_hold))
+            count = len(names)
+            q = [min(max(float(value), low), high)
+                 for value, (low, high) in zip(seed, bounds)]
+            point, seed_rotation = _offset_point(q)
+            seed_quaternion = _matrix_to_quaternion(seed_rotation)
+            error = np.asarray(target_xyz, dtype=float) - np.asarray(point, dtype=float)
+            best = (list(q), float(np.linalg.norm(error)))
+            damping = DLS_DAMPING0
+            for iteration in range(DLS_ITERATIONS):
+                step_length = float(np.linalg.norm(error))
+                if step_length <= DLS_POSITION_TOL_M:
+                    break
+                jacobian = np.zeros((3, count))
+                for column in range(count):
+                    low, high = bounds[column]
+                    delta = DLS_STEP_EPS_RAD
+                    trial = list(q)
+                    trial[column] += delta
+                    if trial[column] > high:
+                        trial[column] = q[column] - delta
+                        delta = -delta
+                        if trial[column] < low:
+                            continue
+                    moved, _ = _offset_point(trial)
+                    jacobian[:, column] = (
+                        np.asarray(moved, dtype=float)
+                        - np.asarray(point, dtype=float)) / delta
+                step = jacobian.T @ np.linalg.solve(
+                    jacobian @ jacobian.T + (damping * damping) * np.eye(3),
+                    error)
+                # Backtracking line search. The raw Gauss-Newton step can be
+                # right in position but swing the tool past
+                # the orientation hold -- measured (issue #155 resume-7): a
+                # 60 mm lift's first step reached 12 mm of residual with an
+                # 18.5 deg rotation; halving the step kept the tilt under the
+                # hold and still cut the residual from 79 mm to ~20 mm. Damping
+                # alone does NOT shrink such a step: at this Jacobian the
+                # damping term is negligible next to J^T J, so the damping
+                # schedule is kept only for steps that genuinely stop helping.
+                accepted = False
+                for attempt in range(DLS_BACKTRACK_STEPS):
+                    scale = 0.5 ** attempt
+                    candidate = [min(max(q[i] + scale * float(step[i]), low),
+                                     high)
+                                 for i, (low, high) in enumerate(bounds)]
+                    moved, rotation = _offset_point(candidate)
+                    candidate_error = (np.asarray(target_xyz, dtype=float)
+                                       - np.asarray(moved, dtype=float))
+                    if (float(np.linalg.norm(candidate_error)) < step_length
+                            and _axis_quality(rotation, approach_axis,
+                                              grasp_axis) >= floor
+                            and _orientation_error(
+                                rotation, seed_quaternion) <= hold):
+                        accepted = True
+                        break
+                if accepted:
+                    q, point, error = candidate, moved, candidate_error
+                    damping = max(damping / 2.0, DLS_DAMPING_MIN)
+                    if float(np.linalg.norm(error)) < best[1]:
+                        best = (list(q), float(np.linalg.norm(error)))
+                else:
+                    damping = min(damping * 2.0, DLS_DAMPING_MAX)
+            return best
+
+        def _score(distance, rotation):
+            """Rank a candidate: position first, orientation as a family gate.
+
+            The axis constraints already forbid a wrong-axis approach; what is
+            left for the preference to do is keep the winner inside one
+            wrist-roll *family* (the flip is ~180 deg and the grasp axis is
+            compared by absolute value, so it would otherwise be free to flip).
+            A candidate outside :data:`ORIENTATION_GATE_RAD` therefore takes a
+            penalty no position error can outbid, and inside the gate it is
+            ranked on position with a small orientation tie-break. Ranking on a
+            weighted sum of the two (the first cut of this) let a cell 0.02 m
+            off the request win over one 0.001 m off, which is exactly the
+            accuracy a pinch cannot afford. With no preference the score *is*
+            the distance, so the unconstrained ranking is unchanged.
+            """
+            if prefer_orientation is None:
+                return distance
+            angle = _orientation_error(rotation, prefer_orientation)
+            score = distance + REFINE_LEVER_ARM_M * angle
+            if angle > ORIENTATION_GATE_RAD:
+                score += ORIENTATION_GATE_PENALTY_M
+            return score
+
+        def _refine(seed, seed_distance, seed_score, steps, tolerance=None,
+                    rounds=None):
+            """Pattern-search ``seed``: try +-step per joint, halve steps, repeat.
+
+            Coordinate descent with a shrinking step, run for
+            ``refine_iterations`` rounds. A candidate is kept only while it
+            still satisfies every axis constraint and the position tolerance
+            (``tolerance``, default :attr:`_goal_tolerance_m`), so refining can
+            never trade a valid goal for an invalid one; the score is the same
+            one the grid ranked on. A **seeded** refinement passes an unbounded
+            tolerance instead: its seed is the robot's real configuration, so it
+            starts wherever that is and has to be free to descend from there.
+            Returns ``(positions, distance, score)``. Pure apart from
+            ``_pose_for``.
+            """
+            limit = self._goal_tolerance_m if tolerance is None else tolerance
+            count = refine_iterations if rounds is None else rounds
+            best_positions = list(seed)
+            best_d = seed_distance
+            best_s = (seed_score if seed_score is not None
+                      else _score(seed_distance, _pose_for(seed)[1]))
+            for _ in range(count):
+                progressed = True
+                while progressed:
+                    progressed = False
+                    for i in range(len(names)):
+                        for sign in (1.0, -1.0):
+                            trial = list(best_positions)
+                            trial[i] += sign * steps[i]
+                            low, high = bounds[i]
+                            if trial[i] < low or trial[i] > high:
+                                continue
+                            distance, rotation, axes_ok = _pose_for(trial)
+                            if (not axes_ok or distance > limit):
+                                continue
+                            score = _score(distance, rotation)
+                            if score < best_s - 1e-9:
+                                best_positions = trial
+                                best_d = distance
+                                best_s = score
+                                progressed = True
+                steps = [step * 0.5 for step in steps]
+            return best_positions, best_d, best_s
 
         # Global grid over the full URDF range. A 5-DOF grid is expensive, so
         # the loop exits the moment a candidate lands inside tolerance -- a
         # reachable target is usually found well before the grid is exhausted.
+        #
+        # An orientation *preference* (issue #155) changes that: the best
+        # combined position+orientation score is only knowable after the whole
+        # grid is walked, so the early exit is disabled and the ranking becomes
+        # `_score` (position first, orientation as the tie-break) instead of the
+        # bare lowest-position-residual rule. Without a preference the
+        # behaviour is byte-for-byte what it always was.
+        # Seeded refinement (opt-in, issue #155): a caller that knows the joint
+        # vector the robot is actually at gets a *local* descent from it instead
+        # of the global grid's quantised winner -- which is what makes a
+        # measured alignment loop converge (see DEFAULT_REFINE_SEED).
+        seed = _as_seed(_parameter_or_none(self, 'refine_seed'))
+        if seed is not None and len(seed) == len(names):
+            trial = [min(max(float(value), low), high)
+                     for value, (low, high) in zip(seed, bounds)]
+            distance, rotation, axes_ok = _pose_for(trial)
+            # A seed is the robot's REAL configuration (the sim's own
+            # `/joint_states`), not a grid candidate: the strict axis gate below
+            # is what keeps the *search* from returning a wrong-axis approach,
+            # but refusing the real configuration and falling back to the
+            # quantised grid is how the measured alignment loop failed to
+            # converge (see SEED_AXIS_MIN_DOT). Accept the seed down to that
+            # floor and hold the descent to no worse than the seed's own axis
+            # quality -- so the robot's real configuration can never be made
+            # worse, and cannot be silently replaced by a grid cell centimetres
+            # away.
+            quality = _axis_quality(rotation, approach_axis, grasp_axis)
+            if axes_ok or quality >= SEED_AXIS_MIN_DOT:
+                if not axes_ok:
+                    self.get_logger().warn(
+                        '%s: seeded joint vector %s is at axis quality %.3f '
+                        '(gate %.2f); descending from that real configuration '
+                        % (side, [round(float(v), 4) for v in trial],
+                           quality, min_dot))
+                # With the orientation-hold guard in ``_solve`` the descent
+                # cannot leave the seed's own axis family, which is a tighter
+                # guarantee than a per-step quality floor; so when the caller
+                # holds the orientation the floor is off. Without a hold (the
+                # alignment servo) the old "never worse than the seed's own
+                # axis quality" floor stays. A floor at the exact seed value
+                # used to stall on float jitter, but the backtracking line
+                # search now finds a smaller step that satisfies it.
+                # Continuous local solve, not a coordinate descent: the seed is
+                # the joint vector the robot is *actually* at, and the DLS
+                # converges to the exact offset point from there (see `_solve`).
+                orientation_hold = _parameter_or_none(
+                    self, 'orientation_hold_rad')
+                hold_value = (float(orientation_hold)
+                              if orientation_hold else None)
+                refined, best_distance = _solve(
+                    trial,
+                    axis_floor=(0.0 if hold_value is not None else quality),
+                    orientation_hold=hold_value)
+                self.get_logger().info(
+                    '%s seeded joint goal -> residual %.4f m (axis %.3f) %s'
+                    % (side, best_distance, _axis_quality(
+                        _pose_for(refined)[1], approach_axis, grasp_axis),
+                       {name: round(float(value), 4)
+                        for name, value in zip(names, refined)}))
+                # A local descent can stall short of the target (an axis-floor
+                # wall, a local minimum). Returning that state used to report
+                # SUCCESS for a goal the arm never reached -- measured: a lift
+                # goal 60 mm away executed as a 0.3 mm move, with every stage
+                # "ok". The tolerance is the contract, so a short descent falls
+                # through to the global grid, which enforces it.
+                if best_distance <= self._goal_tolerance_m:
+                    state.set_joint_group_positions(group_name, refined)
+                    state.update()
+                    return state
+                self.get_logger().warn(
+                    '%s: seeded joint goal stalled at residual %.4f m '
+                    '(tolerance %.4f); falling back to the global FK grid'
+                    % (side, best_distance, self._goal_tolerance_m))
+            else:
+                self.get_logger().warn(
+                    '%s: seeded joint vector %s violates the approach/grasp '
+                    'axes (quality %.3f, seed floor %.2f); falling back to the '
+                    'global FK grid'
+                    % (side, [round(float(v), 4) for v in trial], quality,
+                       SEED_AXIS_MIN_DOT))
+
         best = None
         best_distance = None
+        best_score = None
         budget = self._ik_max_candidates
         for count, index in enumerate(_product_of_ranges(len(names), samples)):
             if count >= budget:
@@ -717,21 +1370,65 @@ class CartesianGoalNode(Node):
                 low + (high - low) * ((index[i] + 0.5) / samples)
                 for i, (low, high) in enumerate(bounds)
             ]
-            distance = _distance_for(positions)
+            distance, rotation, axes_ok = _pose_for(positions)
+            # An axis-constrained candidate that points the wrong way is not a
+            # goal: skip it (it must never become the returned state, nor stop
+            # the search).
+            if not axes_ok:
+                continue
+            if prefer_orientation is not None:
+                # Rank on position *and* orientation together (see _score):
+                # ranking on the orientation error alone would happily return a
+                # candidate sitting a full tolerance off the target, which is
+                # half the 50 mm part this search is asked to pinch.
+                score = _score(distance, rotation)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best = positions
+                    best_distance = distance
+                continue
             if best_distance is None or distance < best_distance:
                 best_distance = distance
                 best = positions
                 if best_distance <= self._goal_tolerance_m:
                     break
 
+        # Local refinement (opt-in): polish the winning grid cell so the achieved
+        # point lands within ~1 mm of the request instead of wherever the grid
+        # happened to sample. See `ik_refine_iterations`.
+        #
+        # The damped-least-squares solve runs FIRST and is deliberately *not*
+        # gated on the grid having landed inside the goal tolerance: under the
+        # grasp's axis constraints the feasible set is thin, and the case that
+        # matters is precisely the one where the nearest grid sample is a couple
+        # of centimetres off a plainly reachable point (measured: the
+        # base-compensated goals the pad-alignment servo asks for came back "no
+        # arm configuration within 0.02 m" with the best grid sample 0.023 m
+        # away). Gating the polish on "already in tolerance" is what left those
+        # goals unresolvable.
+        if refine_iterations > 0 and best is not None:
+            solved, solved_distance = _solve(best)
+            if solved_distance < best_distance:
+                best, best_distance = solved, solved_distance
+            if best_distance <= self._goal_tolerance_m:
+                steps = [(high - low) / float(samples) for low, high in bounds]
+                best, best_distance, best_score = _refine(
+                    best, best_distance, best_score, steps)
+                solved, solved_distance = _solve(best)
+                if solved_distance < best_distance:
+                    best, best_distance = solved, solved_distance
+
         if best is None or best_distance > self._goal_tolerance_m:
             self.get_logger().warn(
                 '%s: FK search best residual %s for (%.2f, %.2f, %.2f) '
-                '(tolerance %.2f)'
+                '(tolerance %.2f%s)'
                 % (side, ('none' if best_distance is None
                           else '%.4f m' % best_distance),
                    target_xyz[0], target_xyz[1], target_xyz[2],
-                   self._goal_tolerance_m))
+                   self._goal_tolerance_m,
+                   (', approach_axis=%s grasp_axis=%s'
+                    % (approach_axis, grasp_axis))
+                   if (approach_axis or grasp_axis) else ''))
             return None
 
         # `set_goal_state(robot_state=...)` takes moveit_py's OWN
@@ -751,8 +1448,10 @@ class CartesianGoalNode(Node):
         state.update()
 
         self.get_logger().info(
-            '%s Cartesian goal -> joint state (residual %.4f m)'
-            % (side, best_distance))
+            '%s Cartesian goal -> joint state (residual %.4f m) %s'
+            % (side, best_distance,
+               {name: round(float(value), 4)
+                for name, value in zip(names, best)}))
         return state
 
     # -- R3: the shoulder the reach sphere is centred on --------------------
@@ -859,7 +1558,11 @@ class CartesianGoalNode(Node):
 
         target_xyz = (target.pose.position.x, target.pose.position.y,
                       target.pose.position.z)
-        goal_state = self._joint_goal_for_position(moveit, side, target_xyz)
+        approach_axis, grasp_axis, min_dot, prefer = self._current_constraints()
+        goal_state = self._joint_goal_for_position(
+            moveit, side, target_xyz, approach_axis=approach_axis,
+            grasp_axis=grasp_axis, min_dot=min_dot,
+            prefer_orientation=prefer)
         if goal_state is None:
             return self._fail(
                 response, STATUS_FAILURE, MoveItErrorCodes.NO_IK_SOLUTION,
@@ -1001,9 +1704,11 @@ class CartesianGoalNode(Node):
         params = PlanRequestParameters(moveit, '')
         params.planning_pipeline = PLANNING_PIPELINE
         params.planning_time = self._planning_time
-        params.planning_attempts = 5
-        params.max_velocity_scaling_factor = 0.5
-        params.max_acceleration_scaling_factor = 0.5
+        # RULING M26 (c): 5 -> 1; measured per-leg move 1.1-1.7 s -> 0.7-0.95 s
+        # (all plans succeeded across the 4-run acceptance check).
+        params.planning_attempts = 1
+        params.max_velocity_scaling_factor, params.max_acceleration_scaling_factor = (
+            self._current_scaling())
         return params
 
     @staticmethod
