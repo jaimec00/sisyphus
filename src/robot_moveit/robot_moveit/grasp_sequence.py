@@ -392,7 +392,7 @@ PRE_LIFT_SETTLE_S = 1.0
 #: pads carry the part with only a ~2 mm settling offset (measured at 5-100
 #: mm/s). The inertial transient is negligible at 0.15 kg (0.3 N at 2 m/s^2),
 #: so the MoveIt default is the right side of that trade-off.
-LIFT_VELOCITY_SCALING = 0.5
+LIFT_VELOCITY_SCALING = 1.0
 LIFT_ACCELERATION_SCALING = 0.5
 
 #: Names of the stack's standard nodes/endpoints this capability drives. Every
