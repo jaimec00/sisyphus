@@ -1,0 +1,1117 @@
+# Copyright (c) 2026 Jaime C.
+#
+# Use of this source code is governed by an MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT.
+
+"""Pick-and-place: grasp the ``remote``, carry it to a target, lower, release.
+
+This is PR-C of issue #149 -- the manipulation half of PROJECT.md step 5
+(``grasp`` -> ``lift`` -> ``carry`` -> ``lower`` -> ``open``), exposed as the
+public ROS 2 action ``pick_and_place`` (R1/R3). It builds on PR-B's verified
+grasp (``grasp_sequence.GraspSequencer``), which stays untouched: this module
+subclasses it and composes the pick from its inherited primitives, replaces the
+fixed ``-x`` carry legs with a **target-relative measured-leg loop**, and adds
+lower -> open -> settle -> verify.
+
+Why a subclass and not an edit
+------------------------------
+PR-B's ``grasp_and_carry`` proves "the pinch holds through lift + carry" and its
+acceptance test pins that exact path. A pick-and-place needs the same pick and
+lift primitives but a different ending (carry to a measured target, lower to the
+support, release, verify). Subclassing keeps PR-B's code and test byte-identical
+while reusing every verified primitive (constrained goal search, alignment servo,
+close-on-object, grip-preserving measured legs, pad-bearing verdict, cleanup).
+
+The hand-off target
+-------------------
+A goal names the object **centre** pose in the world frame at its resting height
+on the support (R-C3). For the shipped ``remote`` fixture that is
+``(0.150, -0.25578, 0.66773)`` -- the point is in the measured PR-B carry-end
+region, lies on the derived support pad (x >= 0.13267, i.e. the centre projects
+17 mm inside the pad edge) and is 0.1027 m from the pick centre. The sequence
+uses the same thresholds the acceptance test asserts independently:
+
+* position error <= 0.030 m (3D, from the sim's ``GetBodyState``),
+* upright <= 15 deg (the part's local +y vs world +z),
+* full orientation error <= 45 deg (geodesic; the 5-DOF arm's per-leg 5 deg
+  orientation hold accumulates in world -- PR-B measured 18-28 deg across the
+  carry),
+* final resting height covered by the 0.030 m position bound.
+
+``target_pose`` is preferred for the acceptance (no named location in the shipped
+fixture is an arm-reachable hand-off); ``target_location`` resolves a named
+location from the world service read-only (``/world_query/get_world`` +
+``robot_world.WorldDocument.from_dict`` -- no writes, ``held_by`` untouched).
+
+The action node
+---------------
+:class:`PickAndPlaceNode` serves the ``pick_and_place`` action exactly like
+``robot_nav``'s ``semantic_nav`` bridge: a :class:`MultiThreadedExecutor` in
+``main`` and a :class:`ReentrantCallbackGroup` on the action server, so the
+execute callback can block on nested service/action calls while sibling threads
+deliver their responses. The sequencer's ``spin`` callable is a plain sleep --
+this node *is* the node the executor spins, so creating a nested executor here
+would deadlock or race. The sequencer is built lazily on the first goal, and a
+goal lock aborts a concurrent second goal as ``busy`` rather than corrupting the
+running one. Every failure is a verdict recorded in the audit trail (or an
+aborted action with the stack restored).
+"""
+import json
+import math
+import threading
+import time
+
+from geometry_msgs.msg import Pose as RosPose
+import rclpy
+from rclpy.action import ActionServer
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.node import Node
+from robot_moveit.grasp_sequence import (
+    _describe,
+    _jaw_gap,
+    _offset,
+    _quaternion_matrix,
+    _relative_pose,
+    CARRY_STEPS,
+    DWELL_S,
+    GRASP_TARGET,
+    GraspResult,
+    GraspSequencer,
+    LIFT_ACCELERATION_SCALING,
+    LIFT_STEPS,
+    LIFT_VELOCITY_SCALING,
+    MAX_TRACK_DRIFT_DEG,
+    MAX_TRACK_DRIFT_M,
+    MIN_PART_RISE_M,
+    OBJECT_ID,
+    OPEN_ANGLE,
+    PRE_CLOSE_RAD,
+    PRE_GRASP_OFFSET,
+    PRE_LIFT_SETTLE_S,
+    REMOTE_DIMS,
+    SequenceError,
+    SIDE,
+)
+from robot_moveit_ros_interfaces.action import PickAndPlace
+from robot_world import WorldDocument
+from robot_world_ros_interfaces.srv import GetWorld
+
+__all__ = [
+    'ACTION_NAME', 'CARRY_STEP_M', 'GRIPPER_OPEN_RAD', 'LOWER_STEP_M',
+    'PART_FOLLOWED_MIN_DISPLACEMENT_M', 'PLACE_CLEARANCE_M',
+    'PLACE_ORIENTATION_TOL_DEG', 'PLACE_TOLERANCE_M',
+    'PLACE_UPRIGHT_TOL_DEG', 'RELEASE_CLEAR_ANGLE', 'RELEASE_MAX_STEPS',
+    'RELEASE_SETTLE_S', 'RELEASE_STEP_RAD', 'REST_HALF_HEIGHT_M',
+    'TIP_SUPPORT_CLEARANCE_M', 'PickAndPlaceNode', 'PickAndPlaceResult',
+    'PickAndPlaceSequencer', 'carry_verdict', 'gripper_open_verdict',
+    'lower_step', 'main', 'normalized_pose', 'placement_errors',
+    'placement_verdict', 'pose_message_from_tuple', 'pose_tuple_from_message',
+    'release_command', 'resolve_target', 'result_message', 'step_toward',
+    'unknown_location_error', 'validate_goal', 'xy_step',
+]
+
+#: The public action name (R3: a new action, not an overload of the skills).
+ACTION_NAME = 'pick_and_place'
+
+#: The world query service a ``target_location`` is resolved from (D35). Read
+#: only: the pick-and-place path never writes the world document.
+WORLD_SERVICE = '/world_query/get_world'
+
+#: How long the node waits for the world query for a location target.
+WORLD_WAIT_TIMEOUT_S = 30.0
+
+#: Placement acceptance (R-C3, the manager's numbers -- the acceptance test
+#: asserts the same bounds independently from the sim).
+PLACE_TOLERANCE_M = 0.030
+PLACE_UPRIGHT_TOL_DEG = 15.0
+PLACE_ORIENTATION_TOL_DEG = 45.0
+
+#: How far above the target rest height the object centre is lowered before the
+#: jaws unload, metres. Reduced from 0.008 after the full-suite placement flake:
+#: the upright remote stands on its 0.18 x 0.02 m edge with its centre only
+#: 17.3 mm inside the derived support pad's x edge (pad top 0.64273, edge
+#: x = 0.13267, target x = 0.150), so tipping it about that edge takes only
+#: 5.4 mm of COM rise (~0.008 J for the 0.15 kg part). The old 8 mm clearance
+#: left the part 7-8 mm above the pad at the lower stop (measured lower z
+#: 0.6745-0.6759 vs rest 0.6677: drop 0.0068-0.0082 m, ~0.010-0.012 J), so the
+#: release impact alone could exceed the tipping energy. At 1 mm the lower
+#: loop brings the part down to (or onto) the support -- the progress guard
+#: stops it as soon as it bears -- so there is no free-fall kick; the pads
+#: still stay ~16-22 mm above the support (`_pad_lowest_corners` guard, measured
+#: lowest corner 0.659-0.671 vs support top 0.64273).
+PLACE_CLEARANCE_M = 0.001
+
+#: Staged release (after the placement flake): the jaws must unload the part
+#: gently instead of jumping from the pinch's preload straight to the fully
+#: open limit. The close holds a ~0.05 rad standing error (the actuator's 3 N*m
+#: clamp, ~30 N at the pads); ``set_jaw(OPEN_ANGLE)`` in one step releases that
+#: stored elastic force at the clamp and sweeps the pads across/away from the
+#: part. Reduce the standing error at release instead: walk the jaw from its
+#: *measured* angle down to ``RELEASE_CLEAR_ANGLE`` in ``RELEASE_STEP_RAD``
+#: commands (each asks <= ~1 N*m, a third of the clamp; ``set_jaw`` already
+#: settles 0.3 s per command), wait ``RELEASE_SETTLE_S`` for the part to rest
+#: free on the pad, then command ``OPEN_ANGLE`` in free space. At
+#: ``RELEASE_CLEAR_ANGLE`` (-0.25 rad) ``_jaw_gap`` is 0.0546 m -- 17.3 mm
+#: clear per side of the 0.020 m remote.
+RELEASE_CLEAR_ANGLE = -0.25
+RELEASE_STEP_RAD = 0.01
+RELEASE_SETTLE_S = 0.4
+RELEASE_MAX_STEPS = 40
+
+#: Post-open settle: wait at least ``PLACE_SETTLE_S``, then poll until the
+#: object's height is stable to ``PLACE_SETTLE_STABLE_M`` over a
+#: ``PLACE_SETTLE_POLL_S`` interval, capped at ``PLACE_SETTLE_MAX_S``.
+PLACE_SETTLE_S = 0.8
+PLACE_SETTLE_POLL_S = 0.2
+PLACE_SETTLE_STABLE_M = 0.001
+PLACE_SETTLE_MAX_S = 3.0
+
+#: ``gripper_open`` verdict: the jaw angle must be within 0.3 rad of
+#: ``OPEN_ANGLE`` (-1.5 rad), i.e. <= -1.2 rad.
+GRIPPER_OPEN_RAD = -1.2
+
+#: PR-C's carry-tracking displacement bound: the target is ~0.1027 m away and a
+#: 0.030 m placement tolerance could otherwise make a correct placement fail the
+#: 0.10 m PR-B bound, so ``part_followed`` uses 0.06 m (R-C5).
+PART_FOLLOWED_MIN_DISPLACEMENT_M = 0.06
+
+#: Carry/lower leg sizes and loop budgets (R-C5: measured legs, step <= 0.025 m,
+#: stop within ~2 mm or on the last leg).
+CARRY_STEP_M = CARRY_STEPS[0]  # 0.025 m, the verified PR-B carry leg
+CARRY_STOP_TOL_M = 0.002
+CARRY_MAX_LEGS = 12
+#: A carry leg that fails to reduce the xy residual by at least this much is
+#: the last one. Measured on the real stack (PR-C run 3): once the residual is
+#: ~3 mm, extra corrective legs do not deliver it (the pads move but the part
+#: lags in the pinch) and each extra leg slips the part another ~2 mm down in
+#: the grip, pushing the eef-frame drift past its 0.025 m limit for no gain.
+CARRY_MIN_PROGRESS_M = 0.001
+LOWER_STEP_M = 0.025
+LOWER_MAX_LEGS = 10
+LOWER_MIN_STEP_M = 0.0005
+#: How far one lower leg may also correct the held object's horizontal error
+#: toward the target xy. Measured on the real stack: a 25 mm downward leg sags
+#: ~5 mm sideways (the arm's local descent trades x/y for z, and the free base
+#: drifts under the reaction), so without this correction the object lands
+#: ~1 cm short of the target xy. The correction is part of the same
+#: <= ``LOWER_STEP_M`` 3D leg (see ``step_toward``).
+LOWER_XY_CORRECTION_M = 0.02
+#: A lower leg that fails to move the object down by at least this much means
+#: the part has reached the support (it can be resting on a tilt earlier than
+#: the upright rest height); the loop stops instead of pressing the pads
+#: further down around a supported part (measured: that slides the pads off the
+#: part and shoves it off the support pad).
+LOWER_MIN_PROGRESS_M = 0.0005
+
+#: The upright ``remote`` stands on its 0.18 x 0.02 m edge, so its centre is
+#: half its 0.05 m face height (local +y) above the support it rests on
+#: (``REMOTE_DIMS[1] / 2`` = 0.025 m; the fixture document's z is 15 mm low and
+#: the settled rest height is ``GRASP_TARGET``'s z = 0.66773).
+REST_HALF_HEIGHT_M = REMOTE_DIMS[1] / 2.0
+
+#: Minimum clearance between the fingertip pads' lowest corner and the support
+#: top while lowering; the lower loop stops early rather than graze the support
+#: (the same class of contact that PR-B's ``GRASP_HEIGHT_OFFSET`` avoids at the
+#: close).
+TIP_SUPPORT_CLEARANCE_M = 0.005
+
+
+class PickAndPlaceResult(GraspResult):
+    """What :meth:`PickAndPlaceSequencer.pick_and_place` observed.
+
+    Extends PR-B's :class:`GraspResult` (the shared audit trail, relative-pose
+    measurements, close/bearing records) with the placement-specific numbers and
+    the verdict booleans. ``verdicts`` maps each verdict's stage name to its
+    pass/fail so the action node can copy them straight onto the result message.
+    """
+
+    def __init__(self):
+        """Start with an empty audit trail, no measurements, no verdicts."""
+        super().__init__()
+        self.target_pose = None
+        self.target_location = ''
+        #: The object's measured world centre at sequence start (the pick base
+        #: goal, R-C2), and its distance from ``GRASP_TARGET``.
+        self.pick_pose = None
+        self.pick_pose_difference_m = None
+        #: The object's world pose / jaw angle measured after open + settle.
+        self.object_pose_after_place = None
+        self.jaw_angle_after_place = None
+        self.jaw_gap_after_place = None
+        #: Final placement errors (R-C3).
+        self.position_error_m = None
+        self.orientation_error_deg = None
+        self.upright_error_deg = None
+        #: Carry-tracking evidence measured before lowering (R-C5).
+        self.carry_displacement_m = None
+        self.carry_rise_m = None
+        self.carry_drift_m = None
+        self.carry_drift_deg = None
+        self.part_world_rotation_deg = None
+        #: ``{verdict_stage_name: passed}`` for every verdict recorded.
+        self.verdicts = {}
+
+
+def step_toward(current, target, max_step):
+    """Return the next waypoint from ``current`` toward ``target``, pure.
+
+    ``max_step`` bounds the distance travelled: zero error returns ``current``,
+    an error smaller than ``max_step`` reaches ``target``, and a larger error is
+    clamped to one step along the straight line (any dimension count).
+    """
+    error = [float(target[i]) - float(current[i]) for i in range(len(current))]
+    norm = math.sqrt(sum(component * component for component in error))
+    if norm <= 1e-12:
+        return tuple(float(value) for value in current)
+    scale = min(1.0, float(max_step) / norm)
+    return tuple(float(current[i]) + error[i] * scale
+                 for i in range(len(current)))
+
+
+def xy_step(current_xy, target_xy, max_step=CARRY_STEP_M,
+            tolerance=CARRY_STOP_TOL_M):
+    """Return ``(dx, dy)`` for one measured carry leg, pure.
+
+    Returns ``(0.0, 0.0)`` when the object is already within ``tolerance`` of
+    the target's xy (the loop stops there); otherwise one straight-line step of
+    at most ``max_step`` toward the target.
+    """
+    dx = float(target_xy[0]) - float(current_xy[0])
+    dy = float(target_xy[1]) - float(current_xy[1])
+    norm = math.hypot(dx, dy)
+    if norm <= float(tolerance):
+        return (0.0, 0.0)
+    scale = min(1.0, float(max_step) / norm)
+    return (dx * scale, dy * scale)
+
+
+def lower_step(object_z, floor_z, max_step=LOWER_STEP_M,
+               lowest_corner_z=None, support_top=None,
+               tip_clearance=TIP_SUPPORT_CLEARANCE_M,
+               min_step=LOWER_MIN_STEP_M):
+    """Return how far to lower this leg, metres (``0.0`` means stop). Pure.
+
+    ``floor_z`` is the object-centre height the lowering stops at (the target's
+    rest height plus ``PLACE_CLEARANCE_M``). The step never exceeds ``max_step``
+    or the remaining distance, and -- when ``lowest_corner_z``/``support_top``
+    are given -- never takes the fingertip pads' lowest corner below
+    ``support_top + tip_clearance``. A residual smaller than ``min_step``
+    returns ``0.0`` so the measured-leg loop always terminates.
+    """
+    remaining = float(object_z) - float(floor_z)
+    if remaining <= 0.0:
+        return 0.0
+    step = min(float(max_step), remaining)
+    if lowest_corner_z is not None and support_top is not None:
+        allowed = (float(lowest_corner_z)
+                   - (float(support_top) + float(tip_clearance)))
+        step = min(step, allowed)
+    if step < float(min_step):
+        return 0.0
+    return float(step)
+
+
+def release_command(current_angle, clear_angle=RELEASE_CLEAR_ANGLE,
+                    step_rad=RELEASE_STEP_RAD):
+    """Return the next jaw command for the staged release, or ``None``. Pure.
+
+    Opens the jaw from ``current_angle`` toward ``clear_angle`` in steps of at
+    most ``step_rad`` (opening is the decreasing-angle direction toward
+    ``OPEN_ANGLE`` = -1.5 rad) and returns ``None`` once the clear angle is
+    reached. Each command is relative to the *measured* angle, so the servo's
+    standing error -- and therefore the force the pads unload with -- stays
+    bounded by ``kp * step_rad`` however far closed the pinch ended.
+    """
+    current = float(current_angle)
+    clear = float(clear_angle)
+    step = abs(float(step_rad))
+    if step <= 0.0 or current <= clear:
+        return None
+    return max(clear, current - step)
+
+
+def normalized_pose(pose):
+    """Return ``pose`` as ``((x, y, z), (qx, qy, qz, qw))`` with a unit quat.
+
+    Pure. A zero-length quaternion (a default-constructed ``geometry_msgs/Pose``
+    has one) is treated as the identity orientation so a position-only target
+    still has a well-defined orientation.
+    """
+    position, quaternion = pose
+    qx, qy, qz, qw = (float(value) for value in quaternion)
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if norm < 1e-9:
+        qx, qy, qz, qw = 0.0, 0.0, 0.0, 1.0
+    else:
+        qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    return (tuple(float(value) for value in position), (qx, qy, qz, qw))
+
+
+def placement_errors(final_pose, target_pose):
+    """Return ``(position_error_m, orientation_error_deg, upright_deg)``. Pure.
+
+    ``final_pose`` and ``target_pose`` are world ``((x, y, z), quat)`` pairs.
+    The position error is the 3D distance; the orientation error is the
+    geodesic angle taking one rotation to the other; the upright error is the
+    angle between the placed part's local +y (its face-height axis -- the
+    upright ``remote`` stands on its 0.18 x 0.02 edge, so local +y must point
+    at world +z) and world +z.
+    """
+    final_position, final_orientation = final_pose
+    target_position, _ = target_pose
+    position_error = math.sqrt(sum(
+        (float(final_position[i]) - float(target_position[i])) ** 2
+        for i in range(3)))
+    orientation_error = _relative_pose(final_pose, target_pose)[1]
+    matrix = _quaternion_matrix(final_orientation)
+    up_z = float(matrix[:, 1][2])
+    upright_error = math.degrees(math.acos(max(-1.0, min(1.0, up_z))))
+    return (position_error, orientation_error, upright_error)
+
+
+def placement_verdict(final_pose, target_pose,
+                      position_tolerance_m=PLACE_TOLERANCE_M,
+                      upright_tolerance_deg=PLACE_UPRIGHT_TOL_DEG,
+                      orientation_tolerance_deg=PLACE_ORIENTATION_TOL_DEG):
+    """Return ``(ok, detail)`` for "the object was placed at the target". Pure.
+
+    Passes iff the position error is within ``position_tolerance_m``, the part
+    is upright within ``upright_tolerance_deg`` and the full orientation error
+    is within ``orientation_tolerance_deg`` (R-C3).
+    """
+    position_error, orientation_error, upright_error = placement_errors(
+        final_pose, target_pose)
+    ok = bool(position_error <= position_tolerance_m
+              and upright_error <= upright_tolerance_deg
+              and orientation_error <= orientation_tolerance_deg)
+    detail = ('position error %.4f m (limit %.3f), upright %.1f deg (limit '
+              '%.0f), orientation %.1f deg (limit %.0f)'
+              % (position_error, position_tolerance_m, upright_error,
+                 upright_tolerance_deg, orientation_error,
+                 orientation_tolerance_deg))
+    return ok, detail
+
+
+def gripper_open_verdict(jaw_angle, min_open_rad=GRIPPER_OPEN_RAD):
+    """Return ``(ok, detail)`` for "the jaws are open", pure.
+
+    Passes iff the measured jaw angle is at or below ``min_open_rad`` (within
+    0.3 rad of ``OPEN_ANGLE``); the detail reports the angle and the physical
+    inner-face gap from :func:`~robot_moveit.grasp_sequence._jaw_gap`.
+    """
+    angle = float(jaw_angle)
+    gap = _jaw_gap(angle)
+    ok = bool(angle <= float(min_open_rad))
+    detail = ('jaw angle %.4f rad (limit <= %.2f), gap %.4f m'
+              % (angle, float(min_open_rad), gap))
+    return ok, detail
+
+
+def carry_verdict(measurement, min_displacement_m=PART_FOLLOWED_MIN_DISPLACEMENT_M,
+                  min_rise_m=MIN_PART_RISE_M,
+                  max_drift_m=MAX_TRACK_DRIFT_M,
+                  max_drift_deg=MAX_TRACK_DRIFT_DEG):
+    """Return ``(ok, detail)`` for "the part followed the gripper". Pure.
+
+    ``measurement`` is ``(displacement, rise, drift, part_rotation)`` (or
+    ``None`` when the after-carry measurement never happened): the part's world
+    displacement from after-close to after-carry, its rise in z, the eef-frame
+    ``(translation_m, rotation_deg)`` drift, and the part's own world rotation
+    (diagnostic). Passes iff the part travelled at least
+    ``min_displacement_m`` (PR-C's 0.06 m), rose at least ``min_rise_m`` and
+    stayed within the drift limits.
+    """
+    if measurement is None:
+        return False, 'no after-carry measurement: the sequence did not reach it'
+    displacement, rise, drift, rotation = measurement
+    ok = bool(displacement >= min_displacement_m
+              and rise >= min_rise_m
+              and drift[0] <= max_drift_m
+              and drift[1] <= max_drift_deg)
+    detail = ('displacement %.4f m (need >= %.2f), rise %.4f m (need >= %.2f), '
+              'eef-frame drift %.4f m (limit %.3f) / %.1f deg (limit %.0f), '
+              'part world rotation %.1f deg (diagnostic)'
+              % (displacement, min_displacement_m, rise, min_rise_m,
+                 drift[0], max_drift_m, drift[1], max_drift_deg, rotation))
+    return ok, detail
+
+
+def validate_goal(object_id, arm, use_target_pose, target_location):
+    """Return an error string for an invalid goal, or ``''``. Pure.
+
+    Mirrors ``cartesian_goal._target_is_identifiable``'s explicit switch: the
+    goal names a target one way or the other, never both and never neither.
+    """
+    if not object_id:
+        return 'object_id must be non-empty'
+    if arm not in ('', SIDE):
+        return ('unsupported arm %r: this chore drives the %r arm (or empty)'
+                % (arm, SIDE))
+    has_pose = bool(use_target_pose)
+    has_location = bool(target_location)
+    if has_pose and has_location:
+        return ('give exactly one target: use_target_pose=true or '
+                'target_location, not both')
+    if not has_pose and not has_location:
+        return 'no target: set use_target_pose=true or name a target_location'
+    return ''
+
+
+def unknown_location_error(name, document):
+    """Return the refusal for an unknown location, mirroring ``semantic_nav``."""
+    known = ', '.join(sorted(document.locations))
+    return f'unknown location {name!r}; known locations: {known}'
+
+
+def resolve_target(use_target_pose, target_pose, target_location,
+                   document=None):
+    """Return ``(pose_tuple, error)`` for the goal's target. Pure.
+
+    ``use_target_pose`` wins and returns ``target_pose`` as a tuple; otherwise
+    ``target_location`` is looked up in ``document.locations``. An unknown name
+    returns the ``semantic_nav``-mirroring refusal listing the known locations.
+    """
+    if use_target_pose:
+        return tuple(target_pose), ''
+    if document is None:
+        return None, ('a world document is required to resolve target_location '
+                      '%r' % target_location)
+    pose = document.locations.get(target_location)
+    if pose is None:
+        return None, unknown_location_error(target_location, document)
+    return pose_tuple_from_message(pose), ''
+
+
+def pose_tuple_from_message(pose):
+    """Return ``((x, y, z), (qx, qy, qz, qw))`` from a pose-like message. Pure."""
+    return ((float(pose.position.x), float(pose.position.y),
+             float(pose.position.z)),
+            (float(pose.orientation.x), float(pose.orientation.y),
+             float(pose.orientation.z), float(pose.orientation.w)))
+
+
+def pose_message_from_tuple(pose):
+    """Return a ``geometry_msgs/Pose`` message from a pose tuple. Pure."""
+    message = RosPose()
+    (x, y, z), (qx, qy, qz, qw) = pose
+    message.position.x = float(x)
+    message.position.y = float(y)
+    message.position.z = float(z)
+    message.orientation.x = float(qx)
+    message.orientation.y = float(qy)
+    message.orientation.z = float(qz)
+    message.orientation.w = float(qw)
+    return message
+
+
+def result_message(result):
+    """Return a compact human-readable summary for the action result."""
+    if result.success:
+        return ('pick-and-place ok: position error %.4f m, upright %.1f deg, '
+                'orientation %.1f deg, carry drift %.4f m / %.1f deg, jaw '
+                '%.3f rad (gap %.4f m)'
+                % (result.position_error_m or 0.0,
+                   result.upright_error_deg or 0.0,
+                   result.orientation_error_deg or 0.0,
+                   result.carry_drift_m or 0.0,
+                   result.carry_drift_deg or 0.0,
+                   result.jaw_angle_after_place or 0.0,
+                   result.jaw_gap_after_place or 0.0))
+    failures = result.failures
+    if not failures:
+        return 'pick-and-place failed'
+    return 'pick-and-place failed: ' + '; '.join(
+        '%s: %s' % (name, detail) for name, detail in failures)
+
+
+class PickAndPlaceSequencer(GraspSequencer):
+    """Grasp the object, carry it to a world target, lower, release, verify.
+
+    Subclasses :class:`GraspSequencer` (R-C1) so every verified PR-B primitive
+    is inherited unchanged; the pick is composed from them, the carry is a
+    target-relative measured-leg loop, and lower -> open -> settle -> verify is
+    new. All arm motion goes through ``cartesian_goal`` and the jaws through the
+    gripper commands topic -- no attach, no ``GripperCommand`` action.
+    """
+
+    def __init__(self, node, spin, *, side=SIDE, object_id=OBJECT_ID,
+                 feedback=None, log=None):
+        """Wire the inherited plumbing plus the per-stage feedback callback."""
+        super().__init__(node, spin, side=side, object_id=object_id, log=log)
+        self._feedback = feedback or (lambda stage, detail: None)
+        self._carry_history = []
+        self._lower_history = []
+
+    def set_object_id(self, object_id):
+        """Point the sequencer at ``object_id`` (the action node reuses it)."""
+        self._object_id = object_id
+
+    def _emit(self, stage, detail):
+        """Publish one stage/verdict update through the feedback callback."""
+        try:
+            self._feedback(stage, detail)
+        except Exception as exc:  # noqa: BLE001 - feedback must not break a run
+            self._log('feedback for %r failed: %s' % (stage, exc))
+
+    def _stage(self, result, name, action):
+        """Run one stage, recording and emitting its outcome (PR-B helper)."""
+        try:
+            value = super()._stage(result, name, action)
+        except SequenceError:
+            detail = result.stages[-1][2] if result.stages else ''
+            self._emit(name, 'failed: %s' % detail)
+            raise
+        detail = result.stages[-1][2] if result.stages else ''
+        self._emit(name, detail)
+        return value
+
+    def _verdict(self, result, name, action, acceptable):
+        """Run one verdict, recording its boolean and emitting it (PR-B helper)."""
+        value = super()._verdict(result, name, action, acceptable)
+        ok = bool(result.stages[-1][1]) if result.stages else False
+        result.verdicts[name] = ok
+        detail = result.stages[-1][2] if result.stages else ''
+        self._emit(name, detail)
+        return value
+
+    # -- the sequence -------------------------------------------------------
+
+    def pick_and_place(self, target_pose, target_location=None):
+        """Run the full chore and return a :class:`PickAndPlaceResult`.
+
+        ``target_pose`` is the object centre's world pose at rest height
+        (``((x, y, z), (qx, qy, qz, qw))``). A failing stage is recorded as
+        ``('aborted', False, ...)`` rather than raised; the planning scene and
+        ``cartesian_goal`` parameters are always restored in the ``finally``.
+        """
+        result = PickAndPlaceResult()
+        result.target_pose = normalized_pose(target_pose)
+        result.target_location = target_location or ''
+        target_position = result.target_pose[0]
+        floor_z = target_position[2] + PLACE_CLEARANCE_M
+        support_top = target_position[2] - REST_HALF_HEIGHT_M
+        self.object_pose_after_close = None
+        self.object_pose_after_carry = None
+        self.relative_pose_after_close = None
+        self.relative_pose_after_carry = None
+        self.contact_angle = None
+        self.contact_detected = None
+        self._carry_history = []
+        self._lower_history = []
+        try:
+            self._stage(result, 'set_goal_constraints',
+                        self.set_goal_constraints)
+            self._stage(result, 'exclude_from_scene',
+                        self.exclude_from_planning_scene)
+            base = self._stage(result, 'measure_pick_pose',
+                               lambda: self._measure_pick_pose(result))
+            self._stage(result, 'pre_grasp', lambda: self.move_to_world(
+                _offset(base, PRE_GRASP_OFFSET)))
+            self._stage(result, 'open_jaws', lambda: self.set_jaw(OPEN_ANGLE))
+            self._stage(result, 'pre_close',
+                        lambda: self.set_jaw(PRE_CLOSE_RAD))
+            base, result.alignment = self._stage(
+                result, 'align', lambda: self.align_pads_to_object(base))
+            result.grip_geometry = self._stage(
+                result, 'measure_grip_geometry', self.grip_geometry)
+            self._log('measured grip geometry: %s'
+                      % _describe(result.grip_geometry))
+            self._stage(result, 'dwell', lambda: self._spin(DWELL_S))
+            result.relative_after_close = self._stage(
+                result, 'measure_after_close', self._measure_close)
+            result.relative_pose_after_close = self.relative_pose_after_close
+            result.object_pose_after_close = self.object_pose_after_close
+            result.close = (self.contact_angle, self.contact_detected)
+            self._verdict(
+                result, 'jaws_stalled_on_part',
+                lambda: (self.contact_angle, self.contact_detected),
+                lambda value: (
+                    value[1] is not None,
+                    'jaw stalled at %.4f' % value[0]
+                    if value[1] is not None else
+                    'the jaw reached the commanded angle without stalling -- '
+                    'it closed on air'))
+            result.pad_bearing = self._verdict(
+                result, 'pad_bearing', self.pad_bearing,
+                lambda value: (value[0], _describe(value)))
+            self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
+            self._stage(result, 'measure_lift_origin', self.pad_midpoint_world)
+            for index, height in enumerate(LIFT_STEPS):
+                self._stage(
+                    result, 'lift_%d' % index,
+                    lambda height=height: self._move_preserving_grip(
+                        _offset(self.pad_midpoint_world(), (0.0, 0.0, height)),
+                        velocity_scaling=LIFT_VELOCITY_SCALING,
+                        acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            self._stage(result, 'trace_after_lift',
+                        lambda: self._trace('after_lift'))
+            self._carry_to(result, target_position[:2])
+            self._stage(result, 'trace_after_carry',
+                        lambda: self._trace('after_carry'))
+            result.relative_after_carry = self._stage(
+                result, 'measure_after_carry', self._measure_carry)
+            result.relative_pose_after_carry = self.relative_pose_after_carry
+            result.object_pose_after_carry = self.object_pose_after_carry
+            measurement = self._verdict(
+                result, 'part_followed',
+                lambda: self._carry_measurement(result),
+                lambda value: carry_verdict(value))
+            if measurement is not None:
+                (result.carry_displacement_m, result.carry_rise_m) = (
+                    measurement[0], measurement[1])
+                (result.carry_drift_m, result.carry_drift_deg) = measurement[2]
+                result.part_world_rotation_deg = measurement[3]
+            self._lower_to(result, target_position[:2], floor_z, support_top)
+            self._stage(result, 'trace_after_lower',
+                        lambda: self._trace('after_lower'))
+            self._stage(result, 'partial_release',
+                        lambda: self._partial_release())
+            self._stage(result, 'open', lambda: self.set_jaw(OPEN_ANGLE))
+            self._stage(result, 'settle_after_open',
+                        lambda: self._settle_after_open())
+            self._stage(result, 'measure_after_place',
+                        lambda: self._measure_after_place(result))
+            self._verdict(
+                result, 'object_at_target',
+                lambda: result.object_pose_after_place,
+                lambda pose: self._placement_acceptable(pose, result))
+            self._verdict(
+                result, 'gripper_open',
+                lambda: result.jaw_angle_after_place,
+                lambda angle: gripper_open_verdict(angle))
+        except SequenceError as exc:
+            result.stages.append(('aborted', False, str(exc)))
+        finally:
+            # Both cleanups are attempted even if the first one fails: leaving
+            # the scene exclusion OR the tightened search parameters behind
+            # would silently change how the next caller plans.
+            try:
+                self._stage(result, 'restore_scene',
+                            self.restore_planning_scene)
+            except SequenceError as exc:
+                result.stages.append(('cleanup', False, str(exc)))
+            try:
+                self._stage(result, 'clear_goal_constraints',
+                            self.clear_goal_constraints)
+            except SequenceError as exc:
+                result.stages.append(('cleanup', False, str(exc)))
+        self._emit('done', result_message(result))
+        return result
+
+    def _measure_pick_pose(self, result):
+        """Measure the object's settled world centre -- the pick base goal.
+
+        R-C2: the pick goal is derived from the sim's ground-truth pose at
+        sequence start, not from a hardcoded constant. For the shipped fixture
+        it must agree with ``GRASP_TARGET`` (any discrepancy > 2 cm is logged).
+        """
+        measured = tuple(float(value) for value in self.object_world_point())
+        difference = math.sqrt(
+            sum((measured[i] - GRASP_TARGET[i]) ** 2 for i in range(3)))
+        self._log('pick base goal from sim: %s (GRASP_TARGET %s, difference '
+                  '%.4f m%s)'
+                  % (tuple(round(value, 5) for value in measured),
+                     tuple(round(float(value), 5) for value in GRASP_TARGET),
+                     difference,
+                     ' -- > 2 cm discrepancy' if difference > 0.02 else ''))
+        result.pick_pose = measured
+        result.pick_pose_difference_m = difference
+        return measured
+
+    def _carry_to(self, result, target_xy):
+        """Walk the held object to ``target_xy`` in measured legs (R-C5).
+
+        Each leg is measured from the object's *actual* sim point and commands
+        the pads one ``CARRY_STEP_M`` step toward the target's xy, seeded and
+        orientation-held through the inherited grip-preserving move. Stops when
+        the object is within ``CARRY_STOP_TOL_M`` of the target xy, when a leg
+        stops improving the residual by ``CARRY_MIN_PROGRESS_M`` (the pinch no
+        longer delivers it -- chasing it only slips the part), or after
+        ``CARRY_MAX_LEGS`` legs (logged; the placement verdict will fail).
+        """
+        for index in range(CARRY_MAX_LEGS):
+            obj = self.object_world_point()
+            residual = math.hypot(obj[0] - target_xy[0],
+                                  obj[1] - target_xy[1])
+            delta = xy_step((obj[0], obj[1]), target_xy, CARRY_STEP_M,
+                            CARRY_STOP_TOL_M)
+            if delta == (0.0, 0.0):
+                self._log('carry reached target xy after %d leg(s); object at '
+                          '%s (target xy %s)'
+                          % (index, tuple(round(float(v), 5) for v in obj),
+                             tuple(round(float(v), 5) for v in target_xy)))
+                break
+            pads = self.pad_midpoint_world()
+            goal = (pads[0] + delta[0], pads[1] + delta[1], pads[2])
+            self._stage(
+                result, 'carry_%d' % index,
+                lambda goal=goal: self._move_preserving_grip(
+                    goal,
+                    velocity_scaling=LIFT_VELOCITY_SCALING,
+                    acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            after = self.object_world_point()
+            self._carry_history.append(
+                (index, tuple(float(value) for value in after)))
+            new_residual = math.hypot(after[0] - target_xy[0],
+                                      after[1] - target_xy[1])
+            if residual - new_residual < CARRY_MIN_PROGRESS_M:
+                self._log('carry stop after %d leg(s): xy residual %.4f m '
+                          'did not improve (was %.4f m); object at %s'
+                          % (index + 1, new_residual, residual,
+                             tuple(round(float(v), 5) for v in after)))
+                break
+        else:
+            final_object = self.object_world_point()
+            residual = math.hypot(final_object[0] - target_xy[0],
+                                  final_object[1] - target_xy[1])
+            self._log('carry stopped at %d legs without reaching target xy '
+                      '(residual %.4f m)'
+                      % (CARRY_MAX_LEGS, residual))
+
+    def _carry_measurement(self, result):
+        """Return ``(displacement, rise, drift, rotation)`` for the carry.
+
+        Returns ``None`` when the after-carry measurement never happened, so
+        ``carry_verdict`` records the failure instead of the sequence raising.
+        """
+        if (result.object_pose_after_close is None
+                or result.object_pose_after_carry is None):
+            return None
+        displacement = result.object_displacement()
+        rise = (result.object_pose_after_carry[0][2]
+                - result.object_pose_after_close[0][2])
+        drift = result.relative_delta()
+        rotation = result.part_rotation_deg()
+        if displacement is None or drift is None or rotation is None:
+            return None
+        return (displacement, rise, drift, rotation)
+
+    def _lower_to(self, result, target_xy, floor_z, support_top):
+        """Lower the held object to ``floor_z`` in measured legs (R-C5).
+
+        Each leg reads the object's actual height, horizontal offset and the
+        fingertip pads' lowest corner from the sim. :func:`lower_step` clamps the
+        vertical step to the remaining distance and to the support+clearance
+        floor so the fingertips never graze the support pad; the same leg also
+        corrects the object's horizontal error toward ``target_xy`` (bounded by
+        ``LOWER_XY_CORRECTION_M`` and the ``LOWER_STEP_M`` 3D step). The loop
+        stops when the floor is reached, the clearance would be violated, the
+        object no longer descends (it has reached the support -- e.g. resting on
+        a few degrees of tilt), or ``LOWER_MAX_LEGS`` is spent.
+        """
+        for index in range(LOWER_MAX_LEGS):
+            obj = self.object_world_point()
+            lowest = min(low for _, low in self._pad_lowest_corners())
+            delta = lower_step(obj[2], floor_z, LOWER_STEP_M,
+                               lowest_corner_z=lowest,
+                               support_top=support_top)
+            if delta <= 0.0:
+                early = (obj[2] - floor_z) > LOWER_MIN_STEP_M
+                self._log('lower stop after %d leg(s): object z=%.5f (floor z '
+                          '%.5f), fingertip lowest corner %.5f, support top '
+                          '%.5f%s'
+                          % (index, obj[2], floor_z, lowest, support_top,
+                             ' -- stopped early on fingertip clearance'
+                             if early else ''))
+                break
+            pads = self.pad_midpoint_world()
+            correction = xy_step((obj[0], obj[1]), target_xy,
+                                 LOWER_XY_CORRECTION_M, 0.0)
+            desired = (pads[0] + correction[0], pads[1] + correction[1],
+                       pads[2] - delta)
+            goal = step_toward(pads, desired, LOWER_STEP_M)
+            self._stage(
+                result, 'lower_%d' % index,
+                lambda goal=goal: self._move_preserving_grip(
+                    goal,
+                    velocity_scaling=LIFT_VELOCITY_SCALING,
+                    acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            after = self.object_world_point()
+            self._lower_history.append(
+                (index, tuple(float(value) for value in after), goal))
+            progress = obj[2] - after[2]
+            if progress < LOWER_MIN_PROGRESS_M:
+                self._log('lower stop after %d leg(s): object z=%.5f did not '
+                          'descend (was %.5f) -- it has reached the support; '
+                          'fingertip lowest corner %.5f, support top %.5f'
+                          % (index + 1, after[2], obj[2], lowest,
+                             support_top))
+                break
+        else:
+            self._log('lower stopped at %d legs' % LOWER_MAX_LEGS)
+
+    def _partial_release(self):
+        """Unload the pinch to ``RELEASE_CLEAR_ANGLE`` in measured steps.
+
+        The jaw starts at the pinch angle (measured: ~-0.08 rad, held against
+        the part by the close's ~0.05 rad standing error). Commanding
+        ``OPEN_ANGLE`` in one step releases that stored preload at the 3 N*m
+        effort clamp and sweeps the pads across the part; walking down to the
+        clear angle in ``RELEASE_STEP_RAD`` commands relative to the measured
+        angle bounds each step's standing error at ~1 N*m, then settles so the
+        part rests on the support before the full open moves the pads in free
+        space (see the ``RELEASE_*`` constants).
+        """
+        start = self.jaw_angle()
+        steps = 0
+        for _ in range(RELEASE_MAX_STEPS):
+            command = release_command(self.jaw_angle())
+            if command is None:
+                break
+            self.set_jaw(command)
+            steps += 1
+        self._spin(RELEASE_SETTLE_S)
+        angle = self.jaw_angle()
+        self._log('partial release: %d step(s) from %.4f to %.4f rad '
+                  '(clear angle %.2f), settled %.1fs before full open'
+                  % (steps, start, angle, RELEASE_CLEAR_ANGLE,
+                     RELEASE_SETTLE_S))
+        return angle
+
+    def _settle_after_open(self):
+        """Wait for the released object to settle on its support (R-C5).
+
+        Waits at least ``PLACE_SETTLE_S``, then polls the object's height until
+        it changes by no more than ``PLACE_SETTLE_STABLE_M`` over a
+        ``PLACE_SETTLE_POLL_S`` interval (capped at ``PLACE_SETTLE_MAX_S``).
+        """
+        self._spin(PLACE_SETTLE_S)
+        previous = self.object_world_point()[2]
+        deadline = time.monotonic() + PLACE_SETTLE_MAX_S
+        stable = False
+        while time.monotonic() < deadline:
+            self._spin(PLACE_SETTLE_POLL_S)
+            current = self.object_world_point()[2]
+            if abs(current - previous) <= PLACE_SETTLE_STABLE_M:
+                stable = True
+                previous = current
+                break
+            previous = current
+        self._log('place settle: object z=%.5f stable=%s'
+                  % (previous, stable))
+        return previous
+
+    def _measure_after_place(self, result):
+        """Take a fresh sim pose and jaw angle after open + settle (R-C5)."""
+        pose = self.object_world_pose()
+        angle = float(self.jaw_angle())
+        result.object_pose_after_place = pose
+        result.jaw_angle_after_place = angle
+        result.jaw_gap_after_place = _jaw_gap(angle)
+        return pose
+
+    def _placement_acceptable(self, pose, result):
+        """Record the final placement errors and judge ``object_at_target``."""
+        if pose is None:
+            return False, 'no placement measurement after the release'
+        position, orientation, upright = placement_errors(
+            pose, result.target_pose)
+        result.position_error_m = position
+        result.orientation_error_deg = orientation
+        result.upright_error_deg = upright
+        return placement_verdict(pose, result.target_pose)
+
+
+class PickAndPlaceNode(Node):
+    """Serve the ``pick_and_place`` action (issue #149, R1/R3/R-C4).
+
+    Parameters: ``world_service`` (string, default ``/world_query/get_world``)
+    and ``world_timeout_s`` (double, default 30) -- where a ``target_location``
+    is resolved from and how long that read may take. The sequencer is created
+    lazily on the first goal so launching this node adds only an idle action
+    server until something asks it to move the arm.
+    """
+
+    def __init__(self):
+        """Declare parameters and offer the ``pick_and_place`` action."""
+        super().__init__('pick_and_place')
+        self.declare_parameter('world_service', WORLD_SERVICE)
+        self.declare_parameter('world_timeout_s', WORLD_WAIT_TIMEOUT_S)
+        self._world_service = (self.get_parameter('world_service')
+                               .get_parameter_value().string_value)
+        self._world_timeout = float(
+            self.get_parameter('world_timeout_s')
+            .get_parameter_value().double_value)
+        self._goal_lock = threading.Lock()
+        self._sequencer = None
+        self._sequencer_lock = threading.Lock()
+        self._active_goal = None
+        self._action_server = ActionServer(
+            self, PickAndPlace, ACTION_NAME,
+            execute_callback=self._execute,
+            callback_group=ReentrantCallbackGroup(),
+        )
+        self.get_logger().info(
+            'pick_and_place up: action %s, world service %s'
+            % (ACTION_NAME, self._world_service))
+
+    # -- helpers -----------------------------------------------------------
+
+    def _wait(self, seconds):
+        """Sleep ``seconds`` -- the executor's other threads pump callbacks.
+
+        The sequencer's ``spin`` callable must NOT create or spin a nested
+        executor here: the execute callback runs on this node's executor worker
+        thread, and the sibling threads are what deliver the nested service
+        responses while this one waits.
+        """
+        time.sleep(max(0.0, float(seconds)))
+
+    def _get_sequencer(self):
+        """Return the lazily-created :class:`PickAndPlaceSequencer`."""
+        with self._sequencer_lock:
+            if self._sequencer is None:
+                self._sequencer = PickAndPlaceSequencer(
+                    self, self._wait, feedback=self._publish_feedback)
+            return self._sequencer
+
+    def _publish_feedback(self, stage, detail):
+        """Publish one ``PickAndPlace.Feedback`` for the active goal."""
+        handle = self._active_goal
+        if handle is None:
+            return
+        feedback = PickAndPlace.Feedback()
+        feedback.stage = str(stage)
+        feedback.detail = str(detail)
+        try:
+            handle.publish_feedback(feedback)
+        except Exception as exc:  # noqa: BLE001 - feedback must not break a run
+            self.get_logger().warn('feedback publish failed: %s' % exc)
+
+    def _read_world(self):
+        """Return the world document from the query service, or ``None``."""
+        client = self.create_client(GetWorld, self._world_service)
+        try:
+            deadline = time.monotonic() + self._world_timeout
+            while (time.monotonic() < deadline
+                   and not client.service_is_ready()):
+                time.sleep(0.05)
+            if not client.service_is_ready():
+                self.get_logger().error(
+                    'world service %s is not available' % self._world_service)
+                return None
+            future = client.call_async(GetWorld.Request())
+            deadline = time.monotonic() + self._world_timeout
+            while time.monotonic() < deadline and not future.done():
+                time.sleep(0.05)
+            if not future.done():
+                self.get_logger().error('world query timed out')
+                return None
+            response = future.result()
+            if response is None:
+                self.get_logger().error('world query returned no response')
+                return None
+            try:
+                return WorldDocument.from_dict(json.loads(response.world_json))
+            except (ValueError, TypeError) as exc:
+                self.get_logger().error('world document refused: %s' % exc)
+                return None
+        finally:
+            self.destroy_client(client)
+
+    # -- the action --------------------------------------------------------
+
+    def _execute(self, goal_handle):
+        """Validate the goal, run the sequence, and fill the result (R-C4)."""
+        request = goal_handle.request
+        result = PickAndPlace.Result()
+        result.success = False
+        result.error = ''
+        if not self._goal_lock.acquire(blocking=False):
+            return self._fail(goal_handle, result,
+                              'busy: a pick_and_place goal is already running')
+        self._active_goal = goal_handle
+        try:
+            error = validate_goal(request.object_id, request.arm,
+                                  request.use_target_pose,
+                                  request.target_location)
+            if error:
+                return self._fail(goal_handle, result, error)
+            target_location = None
+            if request.use_target_pose:
+                target = pose_tuple_from_message(request.target_pose)
+            else:
+                document = self._read_world()
+                if document is None:
+                    return self._fail(
+                        goal_handle, result,
+                        'could not read the world from %s'
+                        % self._world_service)
+                target_location = request.target_location
+                target, error = resolve_target(
+                    False, None, request.target_location, document)
+                if target is None:
+                    return self._fail(goal_handle, result, error)
+            sequencer = self._get_sequencer()
+            sequencer.set_object_id(request.object_id)
+            picked = sequencer.pick_and_place(
+                target, target_location=target_location)
+            self._fill_result(picked, result)
+            if picked.success:
+                goal_handle.succeed()
+            else:
+                goal_handle.abort()
+            return result
+        except Exception as exc:  # noqa: BLE001 - the action must not crash
+            self.get_logger().error('pick_and_place goal raised: %s' % exc)
+            return self._fail(goal_handle, result,
+                              'internal error: %s' % exc)
+        finally:
+            self._active_goal = None
+            self._goal_lock.release()
+
+    def _fill_result(self, picked, result):
+        """Copy the sequencer's result onto the generated action Result."""
+        result.success = bool(picked.success)
+        result.message = result_message(picked)
+        if picked.success:
+            result.error = ''
+        else:
+            names = [name for name, _ in picked.failures]
+            result.error = ('; '.join(names) if names
+                            else 'pick-and-place sequence failed')
+        if picked.object_pose_after_place is not None:
+            result.placed_pose = pose_message_from_tuple(
+                picked.object_pose_after_place)
+        result.position_error_m = float(picked.position_error_m or 0.0)
+        result.orientation_error_deg = float(picked.orientation_error_deg or 0.0)
+        result.jaw_angle = float(picked.jaw_angle_after_place or 0.0)
+        result.gripper_open = bool(picked.verdicts.get('gripper_open', False))
+        result.object_at_target = bool(
+            picked.verdicts.get('object_at_target', False))
+        result.jaws_stalled = bool(
+            picked.verdicts.get('jaws_stalled_on_part', False))
+        result.pads_bearing = bool(picked.verdicts.get('pad_bearing', False))
+        result.part_tracked = bool(
+            picked.verdicts.get('part_followed', False))
+
+    def _fail(self, goal_handle, result, error):
+        """Record ``error`` on ``result``, abort the goal, and return result."""
+        result.success = False
+        result.error = str(error)
+        if not result.message:
+            result.message = result.error
+        goal_handle.abort()
+        return result
+
+
+def main(args=None):
+    """Entry point: spin a MultiThreadedExecutor over :class:`PickAndPlaceNode`."""
+    rclpy.init(args=args)
+    node = PickAndPlaceNode()
+    executor = MultiThreadedExecutor()
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

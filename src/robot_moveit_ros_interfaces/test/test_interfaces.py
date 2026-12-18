@@ -4,13 +4,13 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""The generated CartesianGoal interface imports and carries its fields.
+"""The generated CartesianGoal/PickAndPlace interfaces import and carry fields.
 
 The gate (scripts/check_test_integrity.py) audits a first-party package with no
 non-linter test as a FAILURE, so this is the minimal claim that belongs to the
-*interfaces* package: the .srv generated, its Python module imports, and the
-request/response carry the fields the node and its clients agree on. Field
-*behaviour* is the node package's test.
+*interfaces* package: the definitions generated, their Python modules import,
+and the request/response/action parts carry the fields the node and its clients
+agree on. Field *behaviour* is the node package's test.
 """
 
 STATUS_SUCCESS, STATUS_OUT_OF_REACH, STATUS_COLLISION, STATUS_FAILURE = (0, 1, 2, 3)
@@ -42,3 +42,39 @@ def test_cartesian_goal_interface_fields():
     # written down outside the node.
     assert (STATUS_SUCCESS, STATUS_OUT_OF_REACH, STATUS_COLLISION,
             STATUS_FAILURE) == (0, 1, 2, 3)
+
+
+def test_pick_and_place_action_interface_fields():
+    from geometry_msgs.msg import Pose
+    from robot_moveit_ros_interfaces.action import PickAndPlace
+
+    goal = PickAndPlace.Goal()
+    assert goal.object_id == ''
+    assert goal.use_target_pose is False
+    assert isinstance(goal.target_pose, Pose)
+    assert goal.target_location == ''
+    assert goal.arm == ''
+
+    result = PickAndPlace.Result()
+    assert result.success is False
+    assert result.error == ''
+    assert isinstance(result.placed_pose, Pose)
+    assert result.position_error_m == 0.0
+    assert result.orientation_error_deg == 0.0
+    assert result.jaw_angle == 0.0
+    assert result.gripper_open is False
+    assert result.object_at_target is False
+    assert result.jaws_stalled is False
+    assert result.pads_bearing is False
+    assert result.part_tracked is False
+    assert result.message == ''
+
+    feedback = PickAndPlace.Feedback()
+    assert feedback.stage == ''
+    assert feedback.detail == ''
+
+    # The three action parts are distinct generated types -- a mismatch here
+    # would mean the node and its client disagree on the wire contract.
+    assert PickAndPlace.Goal is not PickAndPlace.Result
+    assert PickAndPlace.Result is not PickAndPlace.Feedback
+    assert PickAndPlace.Goal is not PickAndPlace.Feedback

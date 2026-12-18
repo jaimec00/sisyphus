@@ -201,6 +201,19 @@ def _launch_setup(context, *args, **kwargs):
         ],
     )
 
+    # The pick-and-place action (PR-C / issue #149): the public seam the chore
+    # is driven through. It carries no MoveIt config of its own -- it only
+    # drives the ``cartesian_goal`` service, the gripper commands topic and the
+    # sim's body-state reads, and builds its sequencer lazily on the first goal,
+    # so an idle launch adds just an action server.
+    pick_and_place = Node(
+        package='robot_moveit',
+        executable='pick_and_place',
+        name='pick_and_place',
+        output='screen',
+        parameters=[{'use_sim_time': use_sim_time}],
+    )
+
     sim = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(PathJoinSubstitution(
             [FindPackageShare('robot_bringup'), 'launch',
@@ -224,6 +237,7 @@ def _launch_setup(context, *args, **kwargs):
         move_group_node,
         planning_scene_bridge,
         cartesian_goal,
+        pick_and_place,
     ]
 
 

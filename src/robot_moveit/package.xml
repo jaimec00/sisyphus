@@ -3,7 +3,7 @@
 <package format="3">
   <name>robot_moveit</name>
   <version>0.0.0</version>
-  <description>MoveIt runtime glue: a planning-scene bridge that feeds world objects from robot_world into the MoveIt planning scene, a Cartesian-goal service that plans and executes an arm goal through moveit_py, and the grasp-through-carry capability composed from them.</description>
+  <description>MoveIt runtime glue: a planning-scene bridge that feeds world objects from robot_world into the MoveIt planning scene, a Cartesian-goal service that plans and executes an arm goal through moveit_py, and the pick-and-place action composed from them.</description>
   <maintainer email="hejaca00@gmail.com">Jaime</maintainer>
   <license>MIT</license>
 

@@ -27,8 +27,9 @@ setup(
     maintainer_email='hejaca00@gmail.com',
     description=(
         'MoveIt runtime glue: a planning-scene bridge that feeds world objects'
-        ' from robot_world into the MoveIt planning scene, and a Cartesian-goal'
-        ' service that plans and executes an arm goal through moveit_py.'),
+        ' from robot_world into the MoveIt planning scene, a Cartesian-goal'
+        ' service that plans and executes an arm goal through moveit_py, and the'
+        ' pick-and-place action composed from them.'),
     license='MIT',
     extras_require={'test': ['pytest']},
     entry_points={
@@ -36,6 +37,7 @@ setup(
             'planning_scene_bridge = robot_moveit.planning_scene_bridge:main',
             'cartesian_goal = robot_moveit.cartesian_goal:main',
             'grasp_sequence = robot_moveit.grasp_sequence:main',
+            'pick_and_place = robot_moveit.pick_and_place:main',
         ],
     },
 )
