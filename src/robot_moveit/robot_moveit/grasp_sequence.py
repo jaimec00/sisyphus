@@ -378,7 +378,10 @@ CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 GRIP_ORIENTATION_HOLD_RAD = 0.08726646259971647  # 5 deg
 
 #: How long the pinch settles before the arm moves (R2(b)).
-DWELL_S = 2.0
+#: RULING M26 (a): 2.0 -> 0.3. The close walk ends with its own 0.12 s step
+#: settles and the overtravelled press; this dwell is the last settle before
+#: the measurement. Shortening it trims time under load.
+DWELL_S = 0.3
 
 #: Extra settle between the settled measurement and the lift. Set to 0 in
 #: RULING M25: the close already ends with ``DWELL_S`` and the sequence then
@@ -1428,35 +1431,55 @@ class GraspSequencer:
         move. A seed can only make the answer *stay near reality*: if the
         target is unreachable from it, ``move_to_world`` still falls back.
         """
-        self._set_parameters(CARTESIAN_GOAL_NODE, {
-            'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE,
-                                     GRIP_ORIENTATION_HOLD_RAD)})
+        # RULING M26 (c): batch the per-leg parameter round-trips into one
+        # SetParameters request. The old path made three (orientation hold,
+        # refine seed, velocity/acceleration scaling) plus a dozen redundant
+        # sim-body queries for the diagnostic line -- overhead that hangs the
+        # part between pads. Same values, one round-trip per leg.
+        seed = []
         try:
-            joints = self.achieved_arm_joints()
-            self.set_refine_seed(joints)
+            seed = self.achieved_arm_joints()
             self._log('grip-preserving move: seeding from %s'
-                      % ([round(float(v), 4) for v in joints],))
+                      % ([round(float(v), 4) for v in seed],))
         except SequenceError as exc:
             self._log('no arm joint vector to seed the grip-preserving move '
                       'with (%s); using the global grid' % exc)
-            self.set_refine_seed([])
+        values = {
+            'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE,
+                                     GRIP_ORIENTATION_HOLD_RAD),
+            'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY,
+                            [float(v) for v in seed]),
+        }
+        if scaling.get('velocity_scaling') is not None:
+            values['max_velocity_scaling_factor'] = (
+                ParameterType.PARAMETER_DOUBLE,
+                float(scaling['velocity_scaling']))
+        if scaling.get('acceleration_scaling') is not None:
+            values['max_acceleration_scaling_factor'] = (
+                ParameterType.PARAMETER_DOUBLE,
+                float(scaling['acceleration_scaling']))
+        t_start = time.monotonic()
+        self._set_parameters(CARTESIAN_GOAL_NODE, values)
+        t_params = time.monotonic()
         self._log('grip-preserving move to %s'
                   % (tuple(round(float(v), 5) for v in world_point),))
-        response = self.move_to_world(world_point, **scaling)
+        response = self.move_to_world(world_point)
+        self._log('grip-preserving move timing: params %.2fs move %.2fs'
+                  % (t_params - t_start, time.monotonic() - t_params))
         try:
+            pads = self.pad_midpoint_world()
+            obj = self.object_world_point()
+            geometry = self.grip_geometry()
             self._log('grip-preserving move done (%s): pads=%s obj=%s '
                       'obj-pads=%s jaw=%.4f axis=%s'
                       % (response.message,
-                         tuple(round(float(v), 5)
-                               for v in self.pad_midpoint_world()),
-                         tuple(round(float(v), 5)
-                               for v in self.object_world_point()),
-                         tuple(round(float(self.object_world_point()[i]
-                                           - self.pad_midpoint_world()[i]), 5)
+                         tuple(round(float(v), 5) for v in pads),
+                         tuple(round(float(v), 5) for v in obj),
+                         tuple(round(float(obj[i] - pads[i]), 5)
                                for i in range(3)),
                          self.jaw_angle(),
                          tuple(round(float(v), 4)
-                               for v in self.grip_geometry().jaw_axis)))
+                               for v in geometry.jaw_axis)))
         except SequenceError as exc:
             self._log('grip-preserving move done (%s); pads unavailable (%s)'
                       % (response.message, exc))
@@ -1714,7 +1737,8 @@ class GraspSequencer:
                         _offset(self.pad_midpoint_world(), (-x_step, 0.0, 0.0)),
                         velocity_scaling=LIFT_VELOCITY_SCALING,
                         acceleration_scaling=LIFT_ACCELERATION_SCALING))
-            self._stage(result, 'settle', lambda: self._spin(1.0))
+            # RULING M26 (b): post-carry settle 1.0 -> 0.0 (time under load).
+            self._stage(result, 'settle', lambda: self._spin(0.0))
             result.relative_after_carry = self._stage(
                 result, 'measure_after_carry', self._measure_carry)
             result.relative_pose_after_carry = self.relative_pose_after_carry

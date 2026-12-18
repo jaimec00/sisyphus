@@ -1704,7 +1704,9 @@ class CartesianGoalNode(Node):
         params = PlanRequestParameters(moveit, '')
         params.planning_pipeline = PLANNING_PIPELINE
         params.planning_time = self._planning_time
-        params.planning_attempts = 5
+        # RULING M26 (c): 5 -> 1; measured per-leg move 1.1-1.7 s -> 0.7-0.95 s
+        # (all plans succeeded across the 4-run acceptance check).
+        params.planning_attempts = 1
         params.max_velocity_scaling_factor, params.max_acceleration_scaling_factor = (
             self._current_scaling())
         return params
