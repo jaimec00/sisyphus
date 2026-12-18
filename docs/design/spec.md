@@ -51,7 +51,7 @@ end-effector decision); wrist cameras; microphone (D26).
 - **`so101_ros2`** — the arm-in-ROS 2 layer (D12, D26).
 
 ## Brain & architecture
-- **The brain IS a dedicated OpenClaw Telegram agent on the Pi**, driving the
+- **The brain IS a dedicated OpenClaw Telegram agent on the laptop gateway**, driving the
   robot's skills as **`robot_mcp` MCP tools**. OpenClaw's native tool-call loop
   *is* the perceive → decide → act → re-perceive loop — there is **no custom
   planner loop and no tag/tool-call parser** (D21, supersedes the brain-location
