@@ -19,15 +19,15 @@ The three claims, and where each is checked:
   not drop through the lift and carry (``test_grasp_holds_through_lift_and_carry``).
   A dropped object shows up two ways at once: its pose in the gripper frame
   changes, and its world height falls back to the support pad.
-* **acceptance 2** -- the object tracks the gripper: its pose in the
-  ``right_gripper_base_link`` frame, captured after the close settles, is
-  maintained through the lift and carry within 15 mm, **and** the object
-  actually travelled with the gripper (>= 0.10 m from its fixture pose), and
-  the object's **own** rotation in the world stays within 15 deg. That last one
-  is measured on the part, not inferred from the gripper: the diagnosis for
-  #155 found the old check reporting a 17.5 deg "part rotation" that was the
-  gripper turning while the part had moved at most 2.7 deg.
-  The measured maxima are printed and asserted here; the manager's numbers are
+* **acceptance 2** -- the object tracks the gripper (R6): its pose in the
+  gripper (eef) frame, captured after the close settles, is maintained through
+  the lift and carry: the translation delta between the two relative poses is
+  <= 15 mm and the rotation delta (``R_rel_close^-1 * R_rel_carry``) is <= 15
+  deg. The object also actually travelled with the gripper (>= 0.10 m from its
+  fixture pose) and is still lifted. The part's own world rotation is printed
+  as a diagnostic only -- it is not R6's quantity (a gripper that turns while
+  holding the part rigidly rotates the part in the world).
+  The measured numbers are printed and asserted here; the manager's numbers are
   in R6.
 * **acceptance 3** -- no attach-on-close anywhere in the path
   (``test_no_attach_or_equality_in_the_grasp_path``): the derived MJCF the sim
@@ -82,12 +82,6 @@ GRASP_DOMAIN_BASE = 140
 MAX_RELATIVE_DRIFT_M = 0.015
 MAX_RELATIVE_DRIFT_DEG = 15.0
 MIN_OBJECT_DISPLACEMENT_M = 0.10
-#: The rotation the acceptance is actually about: the part's **own** rotation
-#: in the world across the lift + carry (see
-#: ``GraspResult.part_rotation_deg``). Same 15 deg bound, applied to the right
-#: body -- the gripper-frame number in ``MAX_RELATIVE_DRIFT_DEG`` is kept as the
-#: slip diagnostic R6 also asks for.
-MAX_PART_ROTATION_DEG = 15.0
 
 #: The sim's derived MJCF (written by ``mujoco.launch.py`` at launch time) --
 #: the artifact acceptance 3's evidence is read from.
@@ -264,10 +258,11 @@ def test_grasp_holds_through_lift_and_carry(observation):
        never stalled on anything, a part that never came along -- the audit
        trail says which; a sequence that only reports "the goals planned" is
        not a grasp);
-    2. the object's pose **in the gripper frame** moved by no more than 15 mm
-       and the object's **own** world rotation by no more than 15 deg between
-       the settled close and the end of the carry (R6) -- a slip or a drop
-       shows up in the first, the part turning in the jaws in the second;
+    2. the object's pose **in the gripper frame** is maintained: across the
+       lift and carry the ``eef <- part`` relative pose changes by no more
+       than 15 mm and 15 deg (R6) -- a slip or a drop shows up in the
+       translation, the part turning in the jaws in the rotation (the part's
+       own world rotation is printed as a diagnostic only);
     3. the object genuinely went along: its world displacement from the fixture
        pose is >= 0.10 m, and it is still well above the support pad it was
        resting on (so "held" cannot be satisfied by having left it behind).
@@ -304,32 +299,11 @@ def test_grasp_holds_through_lift_and_carry(observation):
 
     delta = result.relative_delta()
     part_rotation = result.part_rotation_deg()
-    assert part_rotation is not None, (
-        'the part\'s own rotation was never measured:\n%s'
+    assert delta is not None and part_rotation is not None, (
+        'the relative-pose measurements were missing:\n%s'
         % _stage_report(result))
     rise = (result.object_pose_after_carry[0][2]
             - result.object_pose_after_close[0][2])
-    print('[i155-grasp] object in the gripper frame: after close '
-          '%.4f m / %.1f deg; after carry %.4f m / %.1f deg; drift '
-          '%.4f m / %.1f deg; part world rotation %.1f deg; part rise '
-          '%.4f m; world displacement %.4f m; sequence %.1f s'
-          % (after_close[0], after_close[1], after_carry[0], after_carry[1],
-             delta[0], delta[1], part_rotation, rise,
-             result.object_displacement() or 0.0, observation['seconds']))
-    assert delta[0] <= MAX_RELATIVE_DRIFT_M, (
-        'the object moved %.4f m in the gripper frame through lift+carry '
-        '(limit %.3f m): it was not held by friction'
-        % (delta[0], MAX_RELATIVE_DRIFT_M))
-    # The part's own rotation -- the gripper-frame number below moves when the
-    # *gripper* turns, which is the measurement bug the diagnosis found.
-    assert part_rotation <= MAX_PART_ROTATION_DEG, (
-        'the part itself rotated %.1f deg in the world through lift+carry '
-        '(limit %.0f deg): it was not held rigidly'
-        % (part_rotation, MAX_PART_ROTATION_DEG))
-    assert delta[1] <= MAX_RELATIVE_DRIFT_DEG, (
-        'the object rotated %.1f deg in the gripper frame through lift+carry '
-        '(limit %.0f deg)' % (delta[1], MAX_RELATIVE_DRIFT_DEG))
-
     fixture_object = observation['fixture'].find_object(gs.OBJECT_ID)
     fixture_z = fixture_object.pose.position.z
     carried = result.object_pose_after_carry
@@ -337,6 +311,21 @@ def test_grasp_holds_through_lift_and_carry(observation):
     displacement = ((carried[0][0] - fixture_object.pose.position.x) ** 2
                     + (carried[0][1] - fixture_object.pose.position.y) ** 2
                     + (carried[0][2] - fixture_z) ** 2) ** 0.5
+    print('[i155-grasp] object in the gripper frame: after close '
+          '%.4f m / %.1f deg; after carry %.4f m / %.1f deg; R6 delta '
+          '%.4f m / %.1f deg; part world rotation %.1f deg (diagnostic); '
+          'part rise %.4f m; world displacement %.4f m; sequence %.1f s'
+          % (after_close[0], after_close[1], after_carry[0], after_carry[1],
+             delta[0], delta[1], part_rotation, rise, displacement,
+             observation['seconds']))
+    assert delta[0] <= MAX_RELATIVE_DRIFT_M, (
+        'the object moved %.4f m in the gripper frame through lift+carry '
+        '(limit %.3f m): it was not held by friction'
+        % (delta[0], MAX_RELATIVE_DRIFT_M))
+    assert delta[1] <= MAX_RELATIVE_DRIFT_DEG, (
+        'the object rotated %.1f deg in the gripper frame through lift+carry '
+        '(limit %.0f deg)' % (delta[1], MAX_RELATIVE_DRIFT_DEG))
+
     assert displacement >= MIN_OBJECT_DISPLACEMENT_M, (
         'the object only moved %.4f m from its fixture pose (need >= %.2f m); '
         'it was left behind rather than carried'
@@ -423,6 +412,49 @@ def test_planning_scene_is_restored_after_the_grasp(observation):
 # These are the contact maths the alignment loop trusts: the pads' midpoint is
 # what gets driven onto the object, so an error here is an error in the grip
 # itself -- and it is checkable without a robot.
+
+def test_relative_delta_is_the_r6_change_of_the_eef_relative_pose():
+    """R6's deltas come from the two relative poses, not scalar differences.
+
+    Two ``eef<-part`` relative poses that differ by a pure rotation turn the
+    unsigned relative angles by ~0 yet have a nonzero angle delta, and one
+    whose relative translation vector swings (same norm) has a nonzero
+    translation delta.  The delta is ``inv(M_close) @ M_carry``.
+    """
+    import numpy as np
+
+    result = gs.GraspResult()
+    close = np.eye(4)
+    close[:3, 3] = [0.16, 0.0, 0.0]
+    carried = close.copy()
+    # Rotate 10 deg about z and move the relative point by 5 mm along y.
+    theta = math.radians(10.0)
+    carried[:3, :3] = [[math.cos(theta), -math.sin(theta), 0.0],
+                       [math.sin(theta), math.cos(theta), 0.0],
+                       [0.0, 0.0, 1.0]]
+    carried[:3, 3] = [0.16, 0.005, 0.0]
+    result.relative_pose_after_close = close
+    result.relative_pose_after_carry = carried
+    translation, rotation = result.relative_delta()
+    assert translation == pytest.approx(0.005, abs=1e-9)
+    assert rotation == pytest.approx(10.0, abs=1e-6)
+    # The old scalar difference would have seen |0.16 - 0.16| = 0 here: the
+    # same relative distance with its direction changed is a 5 mm R6
+    # translation delta.
+    swung = close.copy()
+    swung[:3, 3] = [0.16, 0.0, 0.005]
+    result.relative_pose_after_close = close
+    result.relative_pose_after_carry = swung
+    translation, rotation = result.relative_delta()
+    assert translation == pytest.approx(0.005, abs=1e-9)
+    assert rotation == pytest.approx(0.0, abs=1e-6)
+    # A relative pose that did not change has a zero delta.
+    result.relative_pose_after_close = close
+    result.relative_pose_after_carry = close.copy()
+    translation, rotation = result.relative_delta()
+    assert translation == pytest.approx(0.0, abs=1e-9)
+    assert rotation == pytest.approx(0.0, abs=1e-6)
+
 
 def test_jaw_gap_matches_the_part_axes_the_close_is_tuned_for():
     """``_jaw_gap`` pins the pad opening the close's angles are chosen against.

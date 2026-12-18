@@ -258,8 +258,8 @@ PAD_MID_OFFSET = (0.150215, 0.03337, 0.0)
 PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
 
 #: The lift/carry are walked in short legs (see ``grasp_and_carry``), each one
-#: measured from where the pads *are*: three 17 mm legs lift 51 mm, four 25 mm
-#: legs carry 100 mm, whatever the position servos sagged on the way. Two
+#: measured from where the pads *are*: three 17 mm legs lift 51 mm, five 25 mm
+#: legs carry 125 mm, whatever the position servos sagged on the way. Two
 #: measured reasons for both halves of that:
 #:
 #: * a single long goal cannot keep the pinch orientation -- a 60 mm leg stalled
@@ -271,7 +271,10 @@ PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
 #:   carry leg then climbed those 14 mm in one go -- 10 mm of extra vertical
 #:   motion that slid the part 34 mm out of the pinch in a single leg.
 LIFT_STEPS = (0.017, 0.017, 0.017)
-CARRY_STEPS = (0.025, 0.025, 0.025, 0.025)
+#: Five 25 mm legs (125 mm requested): four legs measured 75-91 mm of world x
+#: travel and left the acceptance's 0.10 m displacement (measured from the
+#: fixture) marginal at 0.089-0.098 m. The extra leg buys the margin.
+CARRY_STEPS = (0.025, 0.025, 0.025, 0.025, 0.025)
 
 #: Jaw angles. Fully open is the joint's lower limit. The jaws are hinged
 #: plates: at any opening the two pad faces splay by the jaw angle, so the part's
@@ -451,7 +454,7 @@ PAD_HALF_EXTENTS = (0.015, 0.01, 0.005)
 #: manager's, not this module's.
 MIN_PART_DISPLACEMENT_M = 0.10
 MAX_TRACK_DRIFT_M = 0.015
-MAX_PART_ROTATION_DEG = 15.0
+MAX_TRACK_DRIFT_DEG = 15.0
 #: How far the part has to rise for "carried" to mean lifted rather than
 #: dragged: the lift alone is 0.06 m, so a third of it is the least that shows
 #: the pads carried the part's weight instead of pushing it along its support.
@@ -761,13 +764,43 @@ def _relative_pose(reference, target):
     the *smallest* angle taking one orientation to the other, which is what
     acceptance 2's 15 deg bound means. Pure.
     """
+    return _matrix_delta(_pose_matrix(reference), _pose_matrix(target))
+
+
+def _relative_matrix(reference, target):
+    """Return the 4x4 transform of ``target`` in ``reference``. Pure.
+
+    ``reference^-1 * target`` for two poses in the same frame (here: the
+    gripper pose and the part pose in the world, giving the part in the eef).
+    """
     import numpy as np
 
-    relative = np.linalg.inv(_pose_matrix(reference)) @ _pose_matrix(target)
-    translation = float(np.linalg.norm(relative[:3, 3]))
-    cosine = (float(np.trace(relative[:3, :3])) - 1.0) / 2.0
+    return np.linalg.inv(_pose_matrix(reference)) @ _pose_matrix(target)
+
+
+def _matrix_measure(matrix):
+    """Return ``(translation_m, rotation_deg)`` of a 4x4 transform. Pure."""
+    import numpy as np
+
+    value = np.asarray(matrix, dtype=float)
+    translation = float(np.linalg.norm(value[:3, 3]))
+    cosine = (float(np.trace(value[:3, :3])) - 1.0) / 2.0
     angle = math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
     return translation, angle
+
+
+def _matrix_delta(reference, target):
+    """Return ``(translation_m, rotation_deg)`` of ``target`` in ``reference``.
+
+    Both are 4x4 transforms in the same frame; the result is the measure of
+    ``reference^-1 * target``: the translation norm of the offset and the
+    smallest angle taking one rotation to the other. Pure.
+    """
+    import numpy as np
+
+    relative = np.linalg.inv(np.asarray(reference, dtype=float)) @ np.asarray(
+        target, dtype=float)
+    return _matrix_measure(relative)
 
 
 class GraspResult:
@@ -783,6 +816,10 @@ class GraspResult:
         self.stages = []
         self.relative_after_close = None
         self.relative_after_carry = None
+        #: The full ``eef <- part`` 4x4 transforms those two tuples summarize;
+        #: R6's deltas are measured from these (see :meth:`relative_delta`).
+        self.relative_pose_after_close = None
+        self.relative_pose_after_carry = None
         self.object_pose_after_close = None
         self.object_pose_after_carry = None
         #: The pad-alignment servo's trail: ``(goal, [(index, error_m), ...])``.
@@ -807,32 +844,32 @@ class GraspResult:
         return not self.failures
 
     def relative_delta(self):
-        """Return ``(translation_m, rotation_deg)`` drift across lift+carry.
+        """Return R6's ``(translation_m, rotation_deg)`` across lift+carry.
 
-        The translation is R6's slip metric -- the part's pose *in the gripper
-        frame*, so a part left behind while the arm moves shows up directly.
-        The rotation is **not** a rotation of the part: the two numbers it
-        differences are each the unsigned angle of the part in the gripper
-        frame, so a gripper that turns while the part stays put changes it just
-        as much as a part that spins in the hand. It is kept as a diagnostic;
-        the acceptance's rotation is :meth:`part_rotation_deg`.
+        Measured from the two full ``eef <- part`` relative poses (captured
+        after the close settled and after the carry): the translation delta is
+        ``||p_rel_carry - p_rel_close||`` and the rotation delta is the angle of
+        ``R_rel_close^-1 * R_rel_carry``. That is what R6 bounds -- the part's
+        pose *in the gripper frame* is maintained. (Differencing the two
+        scalar tuples instead would be ``|angle2 - angle1|`` of two unsigned
+        angles and ``|d2 - d1|`` of two distances, neither of which is this
+        quantity.)
         """
-        if self.relative_after_close is None or self.relative_after_carry is None:
+        if (self.relative_pose_after_close is None
+                or self.relative_pose_after_carry is None):
             return None
-        return (abs(self.relative_after_carry[0] - self.relative_after_close[0]),
-                abs(self.relative_after_carry[1] - self.relative_after_close[1]))
+        return _matrix_delta(self.relative_pose_after_close,
+                             self.relative_pose_after_carry)
 
     def part_rotation_deg(self):
         """Return how far the **part itself** rotated, world frame, degrees.
 
         The relative transform between the part's pose right after the close and
         after the carry: both are the sim's world pose of the same body, so this
-        is the part's own rotation -- what the acceptance bounds at 15 deg. It
-        is *not* the same quantity as ``relative_after_carry[1] -
-        relative_after_close[1]`` (see :meth:`relative_delta`), which moves when
-        the gripper turns even if the part never did: the diagnosis for #155
-        found a "part rotation" of ~17.5 deg reported on a part that had moved
-        at most 2.7 deg.
+        is the part's own rotation. It is a **diagnostic only** -- it is not
+        R6's quantity (R6 bounds the part's pose in the eef frame, measured by
+        :meth:`relative_delta`): a gripper that turns while holding the part
+        rigidly rotates the part in the world too.
         """
         if (self.object_pose_after_close is None
                 or self.object_pose_after_carry is None):
@@ -877,6 +914,8 @@ class GraspSequencer:
         self._last_joint_state = {}
         self.object_pose_after_close = None
         self.object_pose_after_carry = None
+        self.relative_pose_after_close = None
+        self.relative_pose_after_carry = None
         #: Where the jaws stalled on the object (``None`` = closed on air).
         self.contact_angle = None
         self.contact_detected = None
@@ -1534,8 +1573,18 @@ class GraspSequencer:
         ``world -> base_link`` above), which is exactly the error this class
         compensates for when commanding goals.
         """
-        return _relative_pose(self._sim_body_pose(GRIPPER_SIM_BODY % self._side),
-                              self.object_world_pose())
+        return _matrix_measure(self.relative_to_gripper_transform())
+
+    def relative_to_gripper_transform(self):
+        """Return the 4x4 transform of the object in the eef frame (R6).
+
+        Both poses come from the **sim**, same as :meth:`relative_to_gripper`;
+        this is the full relative pose whose change across lift+carry R6
+        bounds.
+        """
+        return _relative_matrix(
+            self._sim_body_pose(GRIPPER_SIM_BODY % self._side),
+            self.object_world_pose())
 
     # -- the sequence -------------------------------------------------------
 
@@ -1589,6 +1638,7 @@ class GraspSequencer:
             self._stage(result, 'dwell', lambda: self._spin(DWELL_S))
             result.relative_after_close = self._stage(
                 result, 'measure_after_close', self._measure_close)
+            result.relative_pose_after_close = self.relative_pose_after_close
             result.object_pose_after_close = self.object_pose_after_close
             result.close = (self.contact_angle, self.contact_detected)
             # A close that never stalled closed on air: the pads met nothing and
@@ -1631,7 +1681,7 @@ class GraspSequencer:
             #: one go, which is 10 mm of extra rise that slid the part 34 mm out
             #: of the pinch. Anchoring each leg on the measured pads makes the
             #: commanded motion the physical motion: three 17 mm legs are 51 mm
-            #: of lift, four 25 mm legs are 100 mm of carry, whatever the servos
+            #: of lift, five 25 mm legs are 125 mm of carry, whatever the servos
             #: sagged on the way.
             # The lift and carry are walked in a few short legs, each a fresh
             # seeded plan from the pose the arm is actually holding. One long
@@ -1661,6 +1711,7 @@ class GraspSequencer:
             self._stage(result, 'settle', lambda: self._spin(1.0))
             result.relative_after_carry = self._stage(
                 result, 'measure_after_carry', self._measure_carry)
+            result.relative_pose_after_carry = self.relative_pose_after_carry
             result.object_pose_after_carry = self.object_pose_after_carry
             self._stage(result, 'trace_after_carry',
                         lambda: self._trace('after_carry'))
@@ -1835,12 +1886,20 @@ class GraspSequencer:
         self.contact_angle = contact
         self.contact_detected = detected
         self.object_pose_after_close = self.object_world_pose()
-        return self.relative_to_gripper()
+        matrix = _relative_matrix(
+            self._sim_body_pose(GRIPPER_SIM_BODY % self._side),
+            self.object_pose_after_close)
+        self.relative_pose_after_close = matrix
+        return _matrix_measure(matrix)
 
     def _measure_carry(self):
         """Measure the object's relative pose (and world pose) after the carry."""
         self.object_pose_after_carry = self.object_world_pose()
-        return self.relative_to_gripper()
+        matrix = _relative_matrix(
+            self._sim_body_pose(GRIPPER_SIM_BODY % self._side),
+            self.object_pose_after_carry)
+        self.relative_pose_after_carry = matrix
+        return _matrix_measure(matrix)
 
     def _record_grasp_checks(self, result):
         """Append the "the part actually came along" verdicts (R6/#155).
@@ -1850,23 +1909,25 @@ class GraspSequencer:
         never left its support, because every stage only asked whether a goal
         planned. The verdicts below are read from the sim and use the same
         numbers the acceptance does (:data:`MIN_PART_DISPLACEMENT_M`,
-        :data:`MAX_TRACK_DRIFT_M`, :data:`MAX_PART_ROTATION_DEG`):
+        :data:`MAX_TRACK_DRIFT_M`, :data:`MAX_TRACK_DRIFT_DEG`):
 
         * the part's **world** displacement across the carry (it has to travel
           with the pads, not stay behind),
         * that it went **up** as well as across (a part shoved along the table
           also moves),
-        * its **own** rotation (not the gripper's -- see
-          :meth:`GraspResult.part_rotation_deg`), and
-        * the gripper-frame drift, which is what a slip looks like.
+        * the gripper-frame drift, which is what a slip looks like: R6's
+          translation delta (the full relative-pose change, see
+          :meth:`GraspResult.relative_delta`) and rotation delta (the part's
+          rotation *in the eef frame*),
+        * the part's own world rotation, logged as a diagnostic only.
 
         They are recorded after the run rather than raised, so a failing grasp
         still carries its full trace in the audit trail.
         """
         displacement = result.part_world_displacement()
-        rotation = result.part_rotation_deg()
+        part_rotation = result.part_rotation_deg()
         drift = result.relative_delta()
-        if (displacement is None or rotation is None or drift is None
+        if (displacement is None or part_rotation is None or drift is None
                 or result.object_pose_after_close is None
                 or result.object_pose_after_carry is None):
             result.stages.append(
@@ -1878,14 +1939,14 @@ class GraspSequencer:
                 - result.object_pose_after_close[0][2])
         ok = bool(displacement >= MIN_PART_DISPLACEMENT_M
                   and rise >= MIN_PART_RISE_M
-                  and rotation <= MAX_PART_ROTATION_DEG
-                  and drift[0] <= MAX_TRACK_DRIFT_M)
+                  and drift[0] <= MAX_TRACK_DRIFT_M
+                  and drift[1] <= MAX_TRACK_DRIFT_DEG)
         detail = ('displacement %.4f m (need >= %.2f), rise %.4f m (need >= '
-                  '%.2f), part rotation %.1f deg (limit %.0f), gripper-frame '
-                  'drift %.4f m (limit %.3f)'
+                  '%.2f), eef-frame drift %.4f m (limit %.3f) / %.1f deg '
+                  '(limit %.0f), part world rotation %.1f deg (diagnostic)'
                   % (displacement, MIN_PART_DISPLACEMENT_M, rise,
-                     MIN_PART_RISE_M, rotation, MAX_PART_ROTATION_DEG,
-                     drift[0], MAX_TRACK_DRIFT_M))
+                     MIN_PART_RISE_M, drift[0], MAX_TRACK_DRIFT_M,
+                     drift[1], MAX_TRACK_DRIFT_DEG, part_rotation))
         result.stages.append(('part_followed', ok, detail))
         self._log('verdict part_followed: %s (%s)'
                   % ('ok' if ok else 'FAIL', detail))
