@@ -460,19 +460,21 @@ def test_jaw_gap_matches_the_part_axes_the_close_is_tuned_for():
     """``_jaw_gap`` pins the pad opening the close's angles are chosen against.
 
     The close's constants are only meaningful if the gap they produce is the
-    part they claim to grip: 0 when the jaws are shut, ~0.0197 m at
-    ``CLOSE_AIM_ANGLE`` (the remote's 0.02 m thin axis -- what is gripped, and
-    the angle the pads first touch it at), ~0.0088 m at ``CLOSE_MAX_CLOSE_RAD``
-    (as far closed as the overtravel may command, so the pads can never be told
-    to close past a 9 mm gap) and ~0.0506 m at -0.25 rad (the 0.05 m axis the
-    earlier rounds gripped, which put the plates 27.4 deg apart on the part's
-    edges). A gap that disagreed with the part would make the overtravel drive
-    the pads through it.
+    part they claim to grip: 4 mm when the jaws are shut (M27's clearance
+    offset clears the M20 pad rotation), ~0.0237 m at ``CLOSE_AIM_ANGLE`` (the
+    remote's 0.02 m thin axis -- what is gripped, now met by the walk-in at
+    ~-0.075 rad), ~0.0088 m at ``CLOSE_MAX_CLOSE_RAD`` (as far closed as the
+    overtravel may command, so the pads can never be told to close past a
+    9 mm physical gap; moved from -0.045 to -0.025 by M27 for the same
+    physical floor) and ~0.0546 m at -0.25 rad (the 0.05 m axis the earlier
+    rounds gripped, which put the plates 27.4 deg apart on the part's edges).
+    A gap that disagreed with the part would make the overtravel drive the
+    pads through it.
     """
-    assert gs._jaw_gap(0.0) == pytest.approx(0.0, abs=1e-12)
-    assert gs._jaw_gap(gs.CLOSE_AIM_ANGLE) == pytest.approx(0.0197, abs=5e-4)
+    assert gs._jaw_gap(0.0) == pytest.approx(0.004, abs=1e-12)
+    assert gs._jaw_gap(gs.CLOSE_AIM_ANGLE) == pytest.approx(0.0237, abs=5e-4)
     assert gs._jaw_gap(gs.CLOSE_MAX_CLOSE_RAD) == pytest.approx(0.0088, abs=5e-4)
-    assert gs._jaw_gap(-0.25) == pytest.approx(0.0506, abs=5e-4)
+    assert gs._jaw_gap(-0.25) == pytest.approx(0.0546, abs=5e-4)
     # Opening is monotone in |q|: a gap that turned round would make "still
     # clear of the part" and "already through it" the same sign.
     gaps = [gs._jaw_gap(a) for a in (0.0, -0.1, -0.2, -0.3, -0.5, -0.75, -1.5)]
@@ -752,3 +754,104 @@ def test_pad_midpoint_jaw_delta_matches_the_poses_it_predicts():
             delta)
         actual = gs.pad_midpoint(moved_upper, moved_lower)
         assert tuple(predicted) == pytest.approx(tuple(actual), abs=1e-9)
+
+
+def test_clear_goal_constraints_restores_every_parameter_the_sequence_sets():
+    """RULING M27: the sequence restores cartesian_goal exactly as found.
+
+    ``set_goal_constraints`` tightens the axis gate and
+    ``_move_preserving_grip``
+    raises the velocity/acceleration scaling to 1.0 (and sets the orientation
+    hold and refine seed). ``clear_goal_constraints`` must put back *all* of
+    them, including ``axis_min_dot`` and both scaling factors -- previously it
+    left the next caller with the 0.95 gate and 1.0 scaling. The restored
+    values are the node's declared defaults, imported from ``cartesian_goal``.
+    """
+    sequencer = object.__new__(gs.GraspSequencer)
+    calls = []
+    sequencer._set_parameters = (
+        lambda node_name, values: calls.append((node_name, values)))
+    sequencer.set_goal_constraints()
+    sequencer.clear_goal_constraints()
+    assert [name for name, _ in calls] == [gs.CARTESIAN_GOAL_NODE] * 2
+    set_values = calls[0][1]
+    clear_values = calls[1][1]
+    assert set(set_values) <= set(clear_values), (
+        'parameters set by the sequence and not restored: %r'
+        % sorted(set(set_values) - set(clear_values)))
+    # The two groups M27 found leaking, plus the per-leg keys written by
+    # _move_preserving_grip (orientation hold / refine seed / both scalings).
+    for name in ('axis_min_dot', 'max_velocity_scaling_factor',
+                 'max_acceleration_scaling_factor', 'orientation_hold_rad',
+                 'refine_seed'):
+        assert name in clear_values, name
+    assert clear_values['axis_min_dot'][1] == gs.DEFAULT_AXIS_MIN_DOT
+    assert (clear_values['max_velocity_scaling_factor'][1]
+            == gs.DEFAULT_VELOCITY_SCALING)
+    assert (clear_values['max_acceleration_scaling_factor'][1]
+            == gs.DEFAULT_ACCELERATION_SCALING)
+    # The defaults are the ones the goal node actually declares (0.9 / 0.5 /
+    # 0.5), not the tighter values the sequence uses.
+    assert clear_values['axis_min_dot'][1] == pytest.approx(0.9)
+    assert clear_values['max_velocity_scaling_factor'][1] == pytest.approx(0.5)
+    assert (clear_values['max_acceleration_scaling_factor'][1]
+            == pytest.approx(0.5))
+
+
+def test_failing_verdicts_make_the_result_unsuccessful():
+    """A failing verdict (not a stage) is part of ``GraspResult.success``.
+
+    ``jaws_stalled_on_part`` and ``pad_bearing`` are recorded through
+    :meth:`GraspSequencer._verdict` so a close on air or a non-bearing pinch
+    cannot be reported as a success while the later stages still produce
+    evidence. This pins that each failing verdict flips ``success`` to False.
+    """
+    sequencer = object.__new__(gs.GraspSequencer)
+    sequencer._log = lambda message: None
+    cases = (
+        ('jaws_stalled_on_part', (-0.05, None),
+         lambda value: (value[1] is not None, 'closed on air')),
+        ('pad_bearing', (False, 'pads missed the face'),
+         lambda value: (value[0], value[1])),
+    )
+    for name, value, acceptable in cases:
+        result = gs.GraspResult()
+        sequencer._verdict(result, name, lambda value=value: value, acceptable)
+        assert not result.success, '%s failure did not fail success' % name
+        assert [stage[0] for stage in result.failures] == [name]
+
+
+def test_part_followed_verdict_fails_success_when_the_part_is_not_carried():
+    """A part that did not move/rise makes ``part_followed`` fail ``success``.
+
+    Constructs the result ``_record_grasp_checks`` reads: identical relative
+    poses and an unmoved part satisfy no acceptance threshold, so the
+    verdict is
+    recorded Failed and ``GraspResult.success`` is False. The control case
+    (same carried result with a 0.035 m rise and 0.12 m displacement) is True.
+    """
+    sequencer = object.__new__(gs.GraspSequencer)
+    sequencer._log = lambda message: None
+    identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    unit_orientation = (0.0, 0.0, 0.0, 1.0)
+    result = gs.GraspResult()
+    result.relative_pose_after_close = identity
+    result.relative_pose_after_carry = identity
+    result.object_pose_after_close = ((0.0, 0.0, 0.0), unit_orientation)
+    result.object_pose_after_carry = ((0.0, 0.0, 0.0), unit_orientation)
+    sequencer._record_grasp_checks(result)
+    assert not result.success
+    assert [stage[0] for stage in result.failures] == ['part_followed']
+
+    carried = gs.GraspResult()
+    carried.relative_pose_after_close = identity
+    carried.relative_pose_after_carry = identity
+    carried.object_pose_after_close = ((0.0, 0.0, 0.0), unit_orientation)
+    carried.object_pose_after_carry = ((0.12, 0.0, 0.035), unit_orientation)
+    sequencer._record_grasp_checks(carried)
+    assert carried.success

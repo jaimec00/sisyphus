@@ -310,27 +310,48 @@ _GRIPPER_PAD_CONDIM = 6
 
 #: How far each pad box is rotated about the jaw's hinge axis so that its
 #: **face is parallel to the grip axis** at the opening the grasp closes at,
-#: degrees. Issue #155, RULING M20.
+#: degrees. Issue #155, RULING M20, adjusted by RULING M27.
 #:
 #: This is a **modelling correction, not a tuning knob.** The jaws are hinged
 #: plates: the pad box is the jaw's inner face, and in the derived MJCF its box
 #: axes are the jaw body's axes, so the pad face rotates *with* the hinge. At
-#: the 20 mm opening the grasp uses (``robot_moveit.grasp_sequence._jaw_gap(
-#: -0.10) = 0.0197 m``) each pad face therefore sits **5.69 deg** off the axis
-#: the pads separate along (measured in the compiled model), so the two plates
-#: form a V that opens toward the fingertips and the part is squeezed down it
-#: instead of being pinched flat. A real SO-101-class fingertip pad is a
-#: compliant pad *mounted flat against the jaw's inner face*, and its contact
-#: face is what the workpiece meets -- so the face should follow the grip axis,
-#: not the rotating hinge. 5.7 deg is the hinge angle at that opening:
+#: the 20 mm opening the grasp uses each pad face would therefore sit off the
+#: axis the pads separate along (5.69 deg before M27; measured in the compiled
+#: model), so the two plates form a V that opens toward the fingertips and the
+#: part is squeezed down it instead of being pinched flat. A real SO-101-class
+#: fingertip pad is a compliant pad *mounted flat against the jaw's inner
+#: face*, and its contact face is what the workpiece meets -- so the face
+#: should follow the grip axis, not the rotating hinge. After M27's 2 mm
+#: outward clearance offset (below) the pads' physical face gap reaches 20 mm
+#: at jaw ~-0.082 rad (4.7 deg), so 4.7 deg is the hinge angle there:
 #: **ESTIMATED** like the other sim constants, and derived from the URDF's own
 #: pad lever (pivot 0.05 m, reach 0.0962 m).
 #:
-#: Only the pad box's *orientation* changes: its size, position, material
-#: (M17) and contact softness (M19) are untouched, the jaw shell mesh is
-#: untouched, and because the rotation is about the pad's own centre the
-#: closed-gap aperture at that centre is unchanged.
-_GRIPPER_PAD_FACE_ANGLE_DEG = 5.7
+#: Only the pad box's *orientation* changes there: its size, material (M17)
+#: and contact softness (M19) are untouched and the jaw shell mesh is
+#: untouched.
+_GRIPPER_PAD_FACE_ANGLE_DEG = 4.7
+
+#: How far each pad box is moved *outward* along the jaw's separation axis
+#: (body ``+z`` for the lower jaw, ``-z`` for the upper), metres. Issue #155,
+#: RULING M20 / M27.
+#:
+#: Rotating the 30 x 10 mm pad box about its own centre by 5.7 deg (M20's
+#: original angle) grows its projected half-thickness along the separation
+#: axis from 5.0 mm to ``0.015*sin(5.7) + 0.005*cos(5.7) = 6.47 mm``. At jaw
+#: q=0 the two pad centres are only the pad thickness apart (10 mm), so the
+#: tilted boxes interpenetrated by 2.9 mm there (measured:
+#: ``mj_geomDistance = -0.0029 m``, two pad/pad contacts), which chattered the
+#: closed jaw and broke the bringup jaw-tracking test. Moving each box outward
+#: by 2 mm puts the closed pads 14 mm apart centre-to-centre: with the final
+#: 4.7 deg face angle the pad/pad signed distance is **+1.58 mm** at q=0 and
+#: stays positive across the whole jaw range (q in [-1.5, 0]). The cost is
+#: that the physical closed gap becomes 4 mm and the face gap at the -0.10 rad
+#: grasp opening becomes ~23.1 mm instead of 19.7 mm; the 20 mm part is met by
+#: the close at ~-0.082 rad, which is the opening M20's face angle now
+#: matches. The full mj_geomDistance sweep is pinned by
+#: ``test_gripper_pads_never_self_contact_through_the_jaw_range``.
+_GRIPPER_PAD_CLEARANCE_OFFSET = 0.002
 
 #: **Contact stiffness is NOT overridden** (issue #155, RULING M19 -- the M18
 #: per-pad ``solref = (0.002, 1.0)`` attempt is reverted). A 2 ms time
@@ -391,6 +412,17 @@ def _set_gripper_pad_friction(merged: str) -> str:
             if 'type="box"' not in tag:
                 return tag
             rewritten += 1
+            # M27: move the box outward along the jaw's separation axis so the
+            # M20 rotation does not make the closed pads interpenetrate.
+            pos_match = re.search(r'\bpos="([^"]*)"', tag)
+            if pos_match is not None:
+                xyz = [float(value) for value in pos_match.group(1).split()]
+                if len(xyz) == 3 and xyz[2] != 0.0:
+                    xyz[2] -= math.copysign(
+                        _GRIPPER_PAD_CLEARANCE_OFFSET, xyz[2])
+                    tag = (tag[:pos_match.start()]
+                           + 'pos="%.8g %.8g %.8g"' % tuple(xyz)
+                           + tag[pos_match.end():])
             tag = re.sub(r'\s+(?:condim|friction|quat)="[^"]*"', '', tag)
             return ('%s condim="%d" friction="%s" quat="%s"/>'
                     % (tag[:-2].rstrip(), _GRIPPER_PAD_CONDIM, friction,

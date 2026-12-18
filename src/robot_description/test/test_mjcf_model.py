@@ -267,19 +267,20 @@ def test_jaw_joints_carry_the_stabilising_joint_damping():
 
 
 def test_gripper_pad_faces_follow_the_grip_axis():
-    """RULING M20: each pad FACE is parallel to the axis the pads separate along.
+    """RULING M20/M27: each pad FACE is parallel to the axis the pads separate along.
 
     The jaws are hinged, so a pad whose box axes are the jaw body's axes turns
     *with* the hinge: at the 20 mm opening each face sat 5.69 deg off the
     separation axis, and the two plates formed a V that squeezed a part down it
     instead of pinching it (issue #155, measured slide 0.5-0.7 mm per mm of pad
     rise). ``mjcf_model`` therefore rotates each pad box about the hinge by
-    ``_GRIPPER_PAD_FACE_ANGLE_DEG`` -- without touching its size, position,
-    material or the jaw shell.
+    ``_GRIPPER_PAD_FACE_ANGLE_DEG`` -- without touching its size, material or
+    the jaw shell. M27 moves the boxes 2 mm outward for closed-jaw clearance,
+    which moves the 20 mm opening to ~-0.082 rad; the face angle follows it.
     """
     model = load_mjcf_model()
     data = mujoco.MjData(model)
-    opening = -0.10                     # _jaw_gap(-0.10) = 0.0197 m
+    opening = -0.082                    # physical 20 mm opening after M27
     for pan in ('right_gripper', 'right_gripper_mirror'):
         data.qpos[model.joint(pan).qposadr[0]] = (
             opening if pan == 'right_gripper' else -opening)
@@ -302,13 +303,67 @@ def test_gripper_pad_faces_follow_the_grip_axis():
             '%s pad face is %.2f deg off the grip axis; the M20 correction did '
             'not apply' % (jaw, off))
     # The correction is the hinge angle at that opening, mirrored per jaw.
-    half = math.radians(5.7) / 2.0
+    half = math.radians(4.7) / 2.0
     np.testing.assert_allclose(pads['upper'][2], (math.cos(half), 0.0,
                                                   math.sin(half), 0.0),
                                atol=1e-6)
     np.testing.assert_allclose(pads['lower'][2], (math.cos(half), 0.0,
                                                   -math.sin(half), 0.0),
                                atol=1e-6)
+
+
+def test_gripper_pads_never_self_contact_through_the_jaw_range():
+    """M20/M27: the tilted pad boxes must clear each other at every jaw angle.
+
+    Rotating each pad box 5.7 deg about its own centre (M20) grows its
+    projected half-thickness along the separation axis from 5.0 mm to
+    6.47 mm. With the pad centres the pad thickness apart at q=0 (10 mm),
+    the two tilted boxes interpenetrated by 2.9 mm there, producing two
+    pad/pad contacts, a chattering closed-jaw rest and a failed bringup jaw
+    tracking test. M27 moves each box 2 mm outward along the separation axis.
+
+    Sweeps the full jaw range in 0.01 rad steps and asserts the pad/pad
+    signed distance stays >= 0 (with a real margin at the closed stop) and
+    that the closed stop produces no pad/pad contact. This is the check that
+    would have caught the M20 overlap.
+    """
+    model = load_mjcf_model()
+    data = mujoco.MjData(model)
+    pads = {}
+    for jaw in ('upper', 'lower'):
+        body = model.body('right_gripper_%s_jaw_link' % jaw).id
+        pads[jaw] = [g for g in range(model.ngeom)
+                     if model.geom_bodyid[g] == body
+                     and model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX][0]
+    driven = model.joint('right_gripper')
+    mirror = model.joint('right_gripper_mirror')
+    minimum = None
+    for step in range(151):
+        jaw_angle = -0.01 * step
+        data.qpos[:] = 0.0
+        data.qpos[driven.qposadr[0]] = jaw_angle
+        data.qpos[mirror.qposadr[0]] = -jaw_angle
+        mujoco.mj_kinematics(model, data)
+        distance = mujoco.mj_geomDistance(
+            model, data, pads['upper'], pads['lower'], 0.05, None)
+        minimum = distance if minimum is None else min(minimum, distance)
+        assert distance >= 0.0, (
+            'pad/pad signed distance %.6f m at jaw %.2f rad: the pads '
+            'interpenetrate (M20 rotation without M27 clearance offset)'
+            % (distance, jaw_angle))
+    assert minimum >= 5e-4, (
+        'closed-jaw pad clearance only %.6f m; expected the M27 outward '
+        'offset to leave >= 0.5 mm at q=0' % minimum)
+    # The closed stop must not generate a pad/pad contact at all.
+    data.qpos[:] = 0.0
+    mujoco.mj_kinematics(model, data)
+    mujoco.mj_collision(model, data)
+    pad_contacts = [contact for contact in data.contact
+                    if {int(contact.geom1), int(contact.geom2)}
+                    == {pads['upper'], pads['lower']}]
+    assert not pad_contacts, (
+        'closed jaw still produces %d pad/pad contact(s)'
+        % len(pad_contacts))
 
 
 def test_gripper_pad_boxes_carry_explicit_rubber_contact():

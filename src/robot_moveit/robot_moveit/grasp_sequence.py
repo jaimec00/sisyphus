@@ -106,6 +106,11 @@ from rcl_interfaces.srv import SetParameters
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
+from robot_moveit.cartesian_goal import (
+    DEFAULT_ACCELERATION_SCALING,
+    DEFAULT_AXIS_MIN_DOT,
+    DEFAULT_VELOCITY_SCALING,
+)
 from robot_moveit_ros_interfaces.srv import CartesianGoal
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64MultiArray, String
@@ -150,11 +155,24 @@ LOWER_JAW_BODY = '%s_gripper_lower_jaw_link'
 
 #: The fingertip pad's centre in its own jaw body frame, metres -- the box the
 #: URDF's ``gripper.xacro`` places at ``(grip_reach - pivot_x, 0, +-tip_z/2)``
-#: (0.1462-0.05, 0, -0.05+0.005) and the derived MJCF emits as a ``<geom>`` at
-#: exactly this offset. Its inner face lands on the gripper's grip plane when
-#: the jaws are closed, which is what makes the pads' midpoint the grip point.
+#: (0.1462-0.05, 0, -0.05+0.005). Its inner face lands on the gripper's grip
+#: plane when the jaws are closed, which is what makes the pads' midpoint the
+#: grip point; the derived MJCF moves the boxes 2 mm outward along local z to
+#: clear the M20 rotation (``PAD_CLEARANCE_OFFSET``), which leaves that
+#: midpoint unchanged.
 PAD_UPPER_LOCAL = (0.0962, 0.0, -0.045)
 PAD_LOWER_LOCAL = (0.0962, 0.0, 0.045)
+
+#: How far the derived MJCF moves each pad box *outward* along the jaw's
+#: separation axis (local z) to clear the M20 pad-face rotation at the closed
+#: jaw (RULING M27). Mirrors
+#: ``robot_description.mjcf_model._GRIPPER_PAD_CLEARANCE_OFFSET``: the pad
+#: boxes' centres are at +-0.043 m rather than the URDF's +-0.045 m, which
+#: widens every pad-face gap by 2 * this value (4 mm). The midpoint is
+#: unchanged (both pads move symmetrically), so PAD_UPPER/LOWER_LOCAL stay the
+#: URDF offsets for the midpoint maths; ``_jaw_gap`` adds this back so the
+#: reported gap remains the *physical* inner-face separation.
+PAD_CLEARANCE_OFFSET = 0.002
 
 #: Local-refinement passes handed to ``cartesian_goal`` for every goal this
 #: sequence plans (see ``cartesian_goal.DEFAULT_IK_REFINE_ITERATIONS``). The
@@ -234,8 +252,10 @@ GRASP_TARGET = (0.25267, -0.25578, 0.66773)
 #: part at the walk-in's stop angle, and the pad midpoint slides several
 #: millimetres along the grip axis between an open angle and the contact one, so
 #: aiming at a nominal "close angle" instead would leave a vertical bias exactly
-#: where the pinch has to be symmetric. The remote's thin axis is 0.02 m, and
-#: ``_jaw_gap(-0.10)`` is 0.0197 m -- the angle the pads touch it at.
+#: where the pinch has to be symmetric. The remote's thin axis is 0.02 m. After
+#: M27's 4 mm pad clearance ``_jaw_gap(-0.10)`` is 0.0237 m, so the walk-in
+#: first meets the part at ~-0.075 rad; the midpoint moves <1 mm between that
+#: angle and this aim point, well inside the alignment tolerance.
 CLOSE_AIM_ANGLE = -0.10
 
 #: The pads' midpoint in the goal-link frame at :data:`CLOSE_AIM_ANGLE` (i.e.
@@ -281,11 +301,11 @@ CARRY_STEPS = (0.025, 0.025, 0.025, 0.025, 0.025)
 #: Jaw angles. Fully open is the joint's lower limit. The jaws are hinged
 #: plates: at any opening the two pad faces splay by the jaw angle, so the part's
 #: thickness decides whether the pads meet it on a FACE or on an edge. The
-#: remote is gripped across its 0.02 m axis (see :data:`REMOTE_DIMS`):
-#: ``_jaw_gap(-0.10) = 0.0197 m``, i.e. the pads are 11.5 deg apart (5.7 deg per
-#: pad) where the old 0.05 m axis put them 27.4 deg apart -- measured in the
-#: derived scene, that is the difference between a contact normals 0.6 deg off
-#: the part's face normal and one 15 deg off it. The close is *not* a single
+#: remote is gripped across its 0.02 m axis (see :data:`REMOTE_DIMS`); the old
+#: 0.05 m axis put the pads 27.4 deg apart and met it on its edges. The M20 pad
+#: faces are held parallel to the grip axis (M27 adds the 4 mm clearance
+#: offset), so the thin-axis contact normal is on the face. The close is *not* a
+#: single
 #: command to a fixed angle -- see :meth:`GraspSequencer.close_on_object`, which
 #: walks the jaws in until they stall on the object and then holds a bounded
 #: preload. Commanding straight to a near-closed angle instead leaves a standing
@@ -348,13 +368,16 @@ CLOSE_TRACK_ERROR_RAD = 0.006
 #: cannot be set by the jaw angle. 0.05 rad is kept as the least-bad setting.
 CLOSE_OVERTRAVEL_RAD = 0.05
 
-#: Never command the jaw further closed than this. ``_jaw_gap`` at -0.045 rad
-#: is ~0.0088 m, so the floor leaves the 0.05 rad of overtravel (above) room to
-#: press on the part this capability grips -- the remote's 0.02 m thin axis --
-#: while still bounding the command: the pads can never be told to close past a
-#: 9 mm gap, and the actuator's own 3 N*m limit caps the force the standing error
-#: can build. The overtravel is what sets the force; this is only a floor.
-CLOSE_MAX_CLOSE_RAD = -0.045
+#: Never command the jaw further closed than this. ``_jaw_gap`` at -0.025 rad
+#: is ~0.0088 m (M27: the M20 pad rotation is cleared by moving the pads 4 mm
+#: further apart, so the same 9 mm physical floor now sits at -0.025 rad
+#: instead of -0.045). The floor leaves the 0.05 rad of overtravel (above) room
+#: to press on the part this capability grips -- the remote's 0.02 m thin axis
+#: -- while still bounding the command: the pads can never be told to close
+#: past a 9 mm gap, and the actuator's own 3 N*m limit caps the force the
+#: standing error can build. The overtravel is what sets the force; this is
+#: only a floor.
+CLOSE_MAX_CLOSE_RAD = -0.025
 
 #: Fraction of the overtravel applied per build-up step (a two-step ramp: press,
 #: then press to the target). A single jump to the target is what the earlier
@@ -556,7 +579,8 @@ def _quaternion_matrix(quaternion):
 #: The jaw pivot's local z offset and the pad's own reach along the jaw, derived
 #: from the URDF ``gripper.xacro`` pivots ``(pivot_x, tuck, +-pivot_z)`` and the
 #: fingertip boxes ``(pivot_x + 0.0962, 0, +-0.045)``. Used for the diagnostic
-#: report of the pad opening at a given jaw angle (see :func:`_jaw_gap`).
+#: report of the pad opening at a given jaw angle (see :func:`_jaw_gap`), which
+#: also adds the M27 pad-clearance offset (see :data:`PAD_CLEARANCE_OFFSET`).
 PAD_PIVOT_Z = 0.05
 PAD_REACH_LOCAL = PAD_UPPER_LOCAL[0]
 
@@ -592,15 +616,18 @@ def _jaw_gap(jaw_angle):
 
     Each jaw's pad is a lever: the inner face sits ``PAD_REACH_LOCAL`` along the
     jaw from its pivot, so the separation is
-    ``2*(PAD_PIVOT_Z - PAD_REACH_LOCAL*sin(q) - PAD_PIVOT_Z*cos(q))`` -- 0 when
-    closed, ~0.0197 m at -0.10 rad (the remote's 0.02 m thin axis -- what is
-    gripped) and ~0.0506 m at -0.25 rad (its 0.05 m axis, the grip that put the
-    pads 27.4 deg apart on the part's edges). Reported so a close that never met
-    the part (a gap still open), or one driven through it (a gap smaller than
-    the part), is visible in the log.
+    ``2*(PAD_PIVOT_Z - PAD_REACH_LOCAL*sin(q) - PAD_PIVOT_Z*cos(q))`` plus the
+    M27 pad-clearance offset (``2 * PAD_CLEARANCE_OFFSET``, 4 mm) -- ~0.004 m
+    when the jaws are shut (the M27 clearance gap), ~0.0237 m at -0.10 rad
+    (the remote's 0.02 m thin axis -- what is gripped, now met by the walk-in
+    at ~-0.075 rad) and ~0.0546 m at -0.25 rad (its 0.05 m axis, the grip that
+    put the pads 27.4 deg apart on the part's edges). Reported so a close that
+    never met the part (a gap still open), or one driven through it (a gap
+    smaller than the part), is visible in the log.
     """
-    return 2.0 * (PAD_PIVOT_Z - PAD_REACH_LOCAL * math.sin(jaw_angle)
-                  - PAD_PIVOT_Z * math.cos(jaw_angle))
+    return (2.0 * (PAD_PIVOT_Z - PAD_REACH_LOCAL * math.sin(jaw_angle)
+                   - PAD_PIVOT_Z * math.cos(jaw_angle))
+            + 2.0 * PAD_CLEARANCE_OFFSET)
 
 
 def _rotate_local_y(offset, angle):
@@ -1057,15 +1084,31 @@ class GraspSequencer:
         })
 
     def clear_goal_constraints(self):
-        """Restore ``cartesian_goal``'s default (unconstrained) search."""
+        """Restore ``cartesian_goal``'s default (unconstrained) search.
+
+        Every parameter the sequence writes on ``cartesian_goal`` is put back
+        to the node's declared default, so a finished grasp leaves the stack
+        exactly as it found it. That includes ``axis_min_dot`` (the sequence
+        raises it to 0.95) and the lift/carry scaling factors
+        (``_move_preserving_grip`` raises both to 1.0) -- missing either leaves
+        the next caller with a stricter search or a faster arm than the node
+        shipped with. The defaults are imported from ``cartesian_goal`` so
+        they cannot drift from the declarations.
+        """
         self._set_parameters(CARTESIAN_GOAL_NODE, {
             'approach_axis': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'grasp_axis': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+            'axis_min_dot': (ParameterType.PARAMETER_DOUBLE,
+                             DEFAULT_AXIS_MIN_DOT),
             'prefer_orientation': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'goal_offset': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER, 0),
+            'max_velocity_scaling_factor': (
+                ParameterType.PARAMETER_DOUBLE, DEFAULT_VELOCITY_SCALING),
+            'max_acceleration_scaling_factor': (
+                ParameterType.PARAMETER_DOUBLE, DEFAULT_ACCELERATION_SCALING),
         })
 
     def exclude_from_planning_scene(self, object_id=None):
