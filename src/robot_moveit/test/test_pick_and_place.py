@@ -375,7 +375,8 @@ def observation(stack):
     key = [line for line in lines
            if any(token in line for token in (
                'pick base goal', 'verdict ', 'trace after_', 'carry stop',
-               'carry reached', 'lower stop', 'place settle'))]
+               'carry reached', 'lower stop', 'partial release',
+               'place settle'))]
     print('[i149-prc] sequence evidence:\n' + '\n'.join(key[-24:]))
     if not record['result'].success:
         interesting = [line for line in lines
@@ -539,8 +540,8 @@ def test_action_publishes_stage_feedback(observation):
     """R-C4: the node publishes a Feedback update for each stage."""
     stages = observation['stages']
     for expected in ('pre_grasp', 'align', 'lift_0', 'measure_after_carry',
-                     'open', 'measure_after_place', 'object_at_target',
-                     'gripper_open', 'done'):
+                     'partial_release', 'open', 'measure_after_place',
+                     'object_at_target', 'gripper_open', 'done'):
         assert expected in stages, (
             'no %r feedback was published; got %r' % (expected, stages))
     assert any(stage.startswith('carry_') for stage in stages), (
@@ -674,6 +675,36 @@ def test_step_toward_interpolates_and_clamps():
         pytest.approx((0.003, 0.0, 0.0), abs=1e-12))
     assert pp.step_toward((0.0, 0.0, 0.0), (0.0, 0.0, 0.10), 0.025) == (
         pytest.approx((0.0, 0.0, 0.025), abs=1e-12))
+
+
+def test_release_command_walks_measured_angle_to_clear_in_small_steps():
+    """The staged release steps from the measured pinch angle to a clear gap."""
+    # One step from the pinch's measured angle (~-0.08 rad) is <= 0.01 rad.
+    assert pp.release_command(-0.08) == pytest.approx(-0.09, abs=1e-12)
+    assert pp.release_command(-0.08) - (-0.08) == pytest.approx(
+        -pp.RELEASE_STEP_RAD, abs=1e-12)
+    # The last step clamps to the clear angle and then stops.
+    assert pp.release_command(
+        pp.RELEASE_CLEAR_ANGLE + 0.004) == pp.RELEASE_CLEAR_ANGLE
+    assert pp.release_command(pp.RELEASE_CLEAR_ANGLE) is None
+    assert pp.release_command(-1.0) is None
+    # A full walk never overshoots and fits inside RELEASE_MAX_STEPS.
+    angle = -0.08
+    steps = 0
+    while True:
+        command = pp.release_command(angle)
+        if command is None:
+            break
+        assert angle - command <= pp.RELEASE_STEP_RAD + 1e-12
+        assert command >= pp.RELEASE_CLEAR_ANGLE
+        angle = command
+        steps += 1
+    assert steps <= pp.RELEASE_MAX_STEPS
+    assert angle == pp.RELEASE_CLEAR_ANGLE
+    # The clear angle leaves the pad faces well off the 0.020 m remote.
+    assert gs._jaw_gap(pp.RELEASE_CLEAR_ANGLE) - gs.REMOTE_DIMS[2] >= 0.03
+    # The lower stop is now at (not 8 mm above) the support.
+    assert pp.PLACE_CLEARANCE_M <= 0.002
 
 
 def test_placement_verdict_passes_at_target_and_reports_errors():

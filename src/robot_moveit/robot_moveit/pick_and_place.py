@@ -102,13 +102,14 @@ __all__ = [
     'ACTION_NAME', 'CARRY_STEP_M', 'GRIPPER_OPEN_RAD', 'LOWER_STEP_M',
     'PART_FOLLOWED_MIN_DISPLACEMENT_M', 'PLACE_CLEARANCE_M',
     'PLACE_ORIENTATION_TOL_DEG', 'PLACE_TOLERANCE_M',
-    'PLACE_UPRIGHT_TOL_DEG', 'REST_HALF_HEIGHT_M', 'TIP_SUPPORT_CLEARANCE_M',
-    'PickAndPlaceNode', 'PickAndPlaceResult', 'PickAndPlaceSequencer',
-    'carry_verdict', 'gripper_open_verdict', 'lower_step', 'main',
-    'normalized_pose', 'placement_errors', 'placement_verdict',
-    'pose_message_from_tuple', 'pose_tuple_from_message', 'resolve_target',
-    'result_message', 'step_toward', 'unknown_location_error', 'validate_goal',
-    'xy_step',
+    'PLACE_UPRIGHT_TOL_DEG', 'RELEASE_CLEAR_ANGLE', 'RELEASE_MAX_STEPS',
+    'RELEASE_SETTLE_S', 'RELEASE_STEP_RAD', 'REST_HALF_HEIGHT_M',
+    'TIP_SUPPORT_CLEARANCE_M', 'PickAndPlaceNode', 'PickAndPlaceResult',
+    'PickAndPlaceSequencer', 'carry_verdict', 'gripper_open_verdict',
+    'lower_step', 'main', 'normalized_pose', 'placement_errors',
+    'placement_verdict', 'pose_message_from_tuple', 'pose_tuple_from_message',
+    'release_command', 'resolve_target', 'result_message', 'step_toward',
+    'unknown_location_error', 'validate_goal', 'xy_step',
 ]
 
 #: The public action name (R3: a new action, not an overload of the skills).
@@ -128,9 +129,36 @@ PLACE_UPRIGHT_TOL_DEG = 15.0
 PLACE_ORIENTATION_TOL_DEG = 45.0
 
 #: How far above the target rest height the object centre is lowered before the
-#: jaws open, metres. The object then drops this far onto the support and
-#: settles; ~5-10 mm keeps the drop gentle while leaving the pads clear.
-PLACE_CLEARANCE_M = 0.008
+#: jaws unload, metres. Reduced from 0.008 after the full-suite placement flake:
+#: the upright remote stands on its 0.18 x 0.02 m edge with its centre only
+#: 17.3 mm inside the derived support pad's x edge (pad top 0.64273, edge
+#: x = 0.13267, target x = 0.150), so tipping it about that edge takes only
+#: 5.4 mm of COM rise (~0.008 J for the 0.15 kg part). The old 8 mm clearance
+#: left the part 7-8 mm above the pad at the lower stop (measured lower z
+#: 0.6745-0.6759 vs rest 0.6677: drop 0.0068-0.0082 m, ~0.010-0.012 J), so the
+#: release impact alone could exceed the tipping energy. At 1 mm the lower
+#: loop brings the part down to (or onto) the support -- the progress guard
+#: stops it as soon as it bears -- so there is no free-fall kick; the pads
+#: still stay ~16-22 mm above the support (`_pad_lowest_corners` guard, measured
+#: lowest corner 0.659-0.671 vs support top 0.64273).
+PLACE_CLEARANCE_M = 0.001
+
+#: Staged release (after the placement flake): the jaws must unload the part
+#: gently instead of jumping from the pinch's preload straight to the fully
+#: open limit. The close holds a ~0.05 rad standing error (the actuator's 3 N*m
+#: clamp, ~30 N at the pads); ``set_jaw(OPEN_ANGLE)`` in one step releases that
+#: stored elastic force at the clamp and sweeps the pads across/away from the
+#: part. Reduce the standing error at release instead: walk the jaw from its
+#: *measured* angle down to ``RELEASE_CLEAR_ANGLE`` in ``RELEASE_STEP_RAD``
+#: commands (each asks <= ~1 N*m, a third of the clamp; ``set_jaw`` already
+#: settles 0.3 s per command), wait ``RELEASE_SETTLE_S`` for the part to rest
+#: free on the pad, then command ``OPEN_ANGLE`` in free space. At
+#: ``RELEASE_CLEAR_ANGLE`` (-0.25 rad) ``_jaw_gap`` is 0.0546 m -- 17.3 mm
+#: clear per side of the 0.020 m remote.
+RELEASE_CLEAR_ANGLE = -0.25
+RELEASE_STEP_RAD = 0.01
+RELEASE_SETTLE_S = 0.4
+RELEASE_MAX_STEPS = 40
 
 #: Post-open settle: wait at least ``PLACE_SETTLE_S``, then poll until the
 #: object's height is stable to ``PLACE_SETTLE_STABLE_M`` over a
@@ -283,6 +311,25 @@ def lower_step(object_z, floor_z, max_step=LOWER_STEP_M,
     if step < float(min_step):
         return 0.0
     return float(step)
+
+
+def release_command(current_angle, clear_angle=RELEASE_CLEAR_ANGLE,
+                    step_rad=RELEASE_STEP_RAD):
+    """Return the next jaw command for the staged release, or ``None``. Pure.
+
+    Opens the jaw from ``current_angle`` toward ``clear_angle`` in steps of at
+    most ``step_rad`` (opening is the decreasing-angle direction toward
+    ``OPEN_ANGLE`` = -1.5 rad) and returns ``None`` once the clear angle is
+    reached. Each command is relative to the *measured* angle, so the servo's
+    standing error -- and therefore the force the pads unload with -- stays
+    bounded by ``kp * step_rad`` however far closed the pinch ended.
+    """
+    current = float(current_angle)
+    clear = float(clear_angle)
+    step = abs(float(step_rad))
+    if step <= 0.0 or current <= clear:
+        return None
+    return max(clear, current - step)
 
 
 def normalized_pose(pose):
@@ -619,6 +666,8 @@ class PickAndPlaceSequencer(GraspSequencer):
             self._lower_to(result, target_position[:2], floor_z, support_top)
             self._stage(result, 'trace_after_lower',
                         lambda: self._trace('after_lower'))
+            self._stage(result, 'partial_release',
+                        lambda: self._partial_release())
             self._stage(result, 'open', lambda: self.set_jaw(OPEN_ANGLE))
             self._stage(result, 'settle_after_open',
                         lambda: self._settle_after_open())
@@ -792,6 +841,34 @@ class PickAndPlaceSequencer(GraspSequencer):
                 break
         else:
             self._log('lower stopped at %d legs' % LOWER_MAX_LEGS)
+
+    def _partial_release(self):
+        """Unload the pinch to ``RELEASE_CLEAR_ANGLE`` in measured steps.
+
+        The jaw starts at the pinch angle (measured: ~-0.08 rad, held against
+        the part by the close's ~0.05 rad standing error). Commanding
+        ``OPEN_ANGLE`` in one step releases that stored preload at the 3 N*m
+        effort clamp and sweeps the pads across the part; walking down to the
+        clear angle in ``RELEASE_STEP_RAD`` commands relative to the measured
+        angle bounds each step's standing error at ~1 N*m, then settles so the
+        part rests on the support before the full open moves the pads in free
+        space (see the ``RELEASE_*`` constants).
+        """
+        start = self.jaw_angle()
+        steps = 0
+        for _ in range(RELEASE_MAX_STEPS):
+            command = release_command(self.jaw_angle())
+            if command is None:
+                break
+            self.set_jaw(command)
+            steps += 1
+        self._spin(RELEASE_SETTLE_S)
+        angle = self.jaw_angle()
+        self._log('partial release: %d step(s) from %.4f to %.4f rad '
+                  '(clear angle %.2f), settled %.1fs before full open'
+                  % (steps, start, angle, RELEASE_CLEAR_ANGLE,
+                     RELEASE_SETTLE_S))
+        return angle
 
     def _settle_after_open(self):
         """Wait for the released object to settle on its support (R-C5).
