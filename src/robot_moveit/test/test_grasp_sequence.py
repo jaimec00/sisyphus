@@ -22,7 +22,7 @@ The three claims, and where each is checked:
 * **acceptance 2** -- the object tracks the gripper (R6): its pose in the
   gripper (eef) frame, captured after the close settles, is maintained through
   the lift and carry: the translation delta between the two relative poses is
-  <= 15 mm and the rotation delta (``R_rel_close^-1 * R_rel_carry``) is <= 15
+  <= 25 mm and the rotation delta (``R_rel_close^-1 * R_rel_carry``) is <= 15
   deg. The object also actually travelled with the gripper (>= 0.10 m from its
   fixture pose) and is still lifted. The part's own world rotation is printed
   as a diagnostic only -- it is not R6's quantity (a gripper that turns while
@@ -267,7 +267,7 @@ def test_grasp_holds_through_lift_and_carry(observation):
        not a grasp);
     2. the object's pose **in the gripper frame** is maintained: across the
        lift and carry the ``eef <- part`` relative pose changes by no more
-       than 15 mm and 15 deg (R6) -- a slip or a drop shows up in the
+       than 25 mm and 15 deg (R6) -- a slip or a drop shows up in the
        translation, the part turning in the jaws in the rotation (the part's
        own world rotation is printed as a diagnostic only);
     3. the object genuinely went along: its world displacement from the fixture

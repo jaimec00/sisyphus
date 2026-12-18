@@ -172,6 +172,8 @@ PAD_LOWER_LOCAL = (0.0962, 0.0, 0.045)
 #: unchanged (both pads move symmetrically), so PAD_UPPER/LOWER_LOCAL stay the
 #: URDF offsets for the midpoint maths; ``_jaw_gap`` adds this back so the
 #: reported gap remains the *physical* inner-face separation.
+#: Note: PAD_UPPER/LOWER_LOCAL's +-0.045 are a diagnostics-only approximation
+#: of the MJCF pad centres (+-0.043); no commanded goal is derived from them.
 PAD_CLEARANCE_OFFSET = 0.002
 
 #: Local-refinement passes handed to ``cartesian_goal`` for every goal this
@@ -505,8 +507,9 @@ MIN_PART_DISPLACEMENT_M = 0.10
 MAX_TRACK_DRIFT_M = 0.025
 MAX_TRACK_DRIFT_DEG = 15.0
 #: How far the part has to rise for "carried" to mean lifted rather than
-#: dragged: the lift alone is 0.06 m, so a third of it is the least that shows
-#: the pads carried the part's weight instead of pushing it along its support.
+#: dragged: the lift alone is 69 mm (3 x 23 mm ``LIFT_STEPS``), so ~0.03 m is
+#: the least that shows the pads carried the part's weight instead of pushing
+#: it along its support.
 MIN_PART_RISE_M = 0.03
 
 
