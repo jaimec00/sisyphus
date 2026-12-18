@@ -278,7 +278,7 @@ PAD_MID_OFFSET = (0.150215, 0.03337, 0.0)
 PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
 
 #: The lift/carry are walked in short legs (see ``grasp_and_carry``), each one
-#: measured from where the pads *are*: three 17 mm legs lift 51 mm, five 25 mm
+#: measured from where the pads *are*: three 23 mm legs lift 69 mm, five 25 mm
 #: legs carry 125 mm, whatever the position servos sagged on the way. Two
 #: measured reasons for both halves of that:
 #:
@@ -290,7 +290,15 @@ PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
 #:   pads. By the last lift leg the goal was 14 mm above the pads, and the first
 #:   carry leg then climbed those 14 mm in one go -- 10 mm of extra vertical
 #:   motion that slid the part 34 mm out of the pinch in a single leg.
-LIFT_STEPS = (0.017, 0.017, 0.017)
+#: RULING M28: three 17 mm legs (51 mm requested) left the acceptance's
+#: 0.03 m rise marginal (0.0288-0.0297 m on 3/6 runs; the lift/carry sag
+#: 5-17 mm). Tried four 17 mm legs (68 mm) and three 23 mm legs (69 mm),
+#: 4 acceptance runs each: rise passed 4/4 for both (0.039-0.047 m vs
+#: 0.0415-0.0524 m), but four legs was slower and its eef-frame drift
+#: (part slip in the pinch) failed 2/4 (0.0111-0.0202 m, limit 0.015)
+#: vs 3/4 pass for three 23 mm legs (drift 0.0038-0.0203 m). Three 23 mm
+#: legs kept.
+LIFT_STEPS = (0.023, 0.023, 0.023)
 #: Five 25 mm legs (125 mm requested): four legs measured 75-91 mm of world x
 #: travel and left the acceptance's 0.10 m displacement (measured from the
 #: fixture) marginal at 0.089-0.098 m. The extra leg buys the margin. M25 tried
@@ -1752,7 +1760,7 @@ class GraspSequencer:
             #: the pads -- and the first carry leg then climbed those 14 mm in
             #: one go, which is 10 mm of extra rise that slid the part 34 mm out
             #: of the pinch. Anchoring each leg on the measured pads makes the
-            #: commanded motion the physical motion: three 17 mm legs are 51 mm
+            #: commanded motion the physical motion: three 23 mm legs are 69 mm
             #: of lift, five 25 mm legs are 125 mm of carry, whatever the servos
             #: sagged on the way.
             # The lift and carry are walked in a few short legs, each a fresh
