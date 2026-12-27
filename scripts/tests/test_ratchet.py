@@ -396,8 +396,8 @@ def test_the_real_skeleton_packages_are_still_read_as_skeletons():
     assert modules['robot_backends'], 'robot_backends holds implementation'
     assert modules['robot_safety'], 'robot_safety holds the clamp layer'
     # robot_brain left the skeleton list when it became the home of the
-    # OpenClaw agent's prompt and config (D21): it now holds loader code and
-    # owes -- and has -- real tests, which is exactly what this guard is for.
+    # operator prompt: it now holds loader code and owes -- and has -- real
+    # tests, which is exactly what this guard is for.
     assert modules['robot_brain'], 'robot_brain holds the brain assets and loaders'
     # robot_description left the skeleton list with PR6: it now hosts the
     # RobotModel loader that reads the shipped URDF, and owes the loader test

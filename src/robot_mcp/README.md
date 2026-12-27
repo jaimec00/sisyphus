@@ -206,12 +206,12 @@ the tool boundary, "never trusted to the LLM" — and they are **not built**.
 They are unbuilt, and this package ships none of them. What
 exists today is not equivalent:
 
-- the only step bound is a sentence in the agent's prompt (`robot_brain`'s
+- the only step bound is a sentence in the operator prompt (`robot_brain`'s
   `AGENTS.md`: three failures at the same step is a report, not a fourth
   attempt). That is defence in depth from the layer PROJECT.md says must not
   be the enforcement;
-- `requestTimeoutMs` in the OpenClaw config bounds **one tool call**, not a
-  chore. A loop of individually-fast calls runs forever under it;
+- a client request timeout bounds **one tool call**, not a chore. A loop of
+  individually-fast calls runs forever under it;
 - the router's `anyio.Lock` serializes **calls**, not *tasks*. Two chores
   started from two messages interleave into one world, coherently per call and
   incoherently overall.

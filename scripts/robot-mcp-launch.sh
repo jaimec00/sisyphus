@@ -3,7 +3,7 @@
 # on PYTHONPATH, discovered from the source tree instead of hand-listed.
 #
 # Why this exists: the deploy path used to carry a hand-written
-# `PYTHONPATH=<repo>/src/a:<repo>/src/b:...` list (in the OpenClaw config, in a
+# `PYTHONPATH=<repo>/src/a:<repo>/src/b:...` list (in a client config, in a
 # README, in a test asserting the list). #54 added `robot_world`, every one of
 # those lists stayed at four entries, and the server died with
 # `ModuleNotFoundError` the moment it was launched for real — while `pixi run
