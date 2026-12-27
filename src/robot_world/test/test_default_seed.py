@@ -46,12 +46,14 @@ EXPECTED_LOCATIONS = {
 #: lateral drift cannot drive the base into it. Issue #159 added the arm
 #: band's heading term (0.35 m forward lever over ``|dyaw| = 0.192``); the
 #: kitchen graspables sit just far enough out that their derived pads clear
-#: that swept envelope, and they remain inside the Mock's 1.0 m table window
-#: (PR4 / #149 R6).
+#: that swept envelope.  ``bowl_1`` also moves in ``x`` toward the kitchen
+#: stand so the right arm can still grasp it, and ``plate_1`` shifts with it
+#: so the two cylinders stay apart; they remain inside the Mock's 1.0 m table
+#: window (PR4 / #149 R6).
 EXPECTED_OBJECTS = (
     ('mug_1', 'mug', 2.15, 0.481, 1.150, True),
-    ('plate_1', 'plate', 2.00, -0.511, 1.105, True),
-    ('bowl_1', 'bowl', 2.25, -0.481, 1.125, True),
+    ('plate_1', 'plate', 1.98, -0.511, 1.105, True),
+    ('bowl_1', 'bowl', 2.19, -0.481, 1.125, True),
     ('counter_1', 'counter', 2.15, 0.62, 0.400, False),
     ('book_1', 'book', 0.10, 2.00, 0.900, True),
     ('cup_1', 'cup', 0.20, 2.20, 0.915, True),
