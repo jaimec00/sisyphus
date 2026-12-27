@@ -36,4 +36,6 @@ jobs:
         run: bash scripts/ci-setup.sh
 
       - name: Test
-        run: pixi run test
+        run: |
+          source install/setup.bash
+          pixi run test
