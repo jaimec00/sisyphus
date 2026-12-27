@@ -4,15 +4,15 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""The brain is not a ROS node (D21), and this package proves it stays that way.
+"""The brain is not a ROS node, and this package proves it stays that way.
 
 ``robot_brain`` used to declare ``rclpy`` because it was going to be the
-planner loop.  It is now the OpenClaw agent's prompt and config, which nothing
-in a ROS graph reads.  Anyone deploying the agent copies those files onto a
-Raspberry Pi that has no ROS install at all, so an ``rclpy`` import here would
-not be a style problem -- it would make the assets unloadable where they are
-used.  Mirrors ``robot_mcp``/``robot_backends``: a clean-subprocess run plus a
-static scan, because either one alone has a blind spot.
+planner loop.  It now ships the operator prompt for ``robot_mcp``, which
+nothing in a ROS graph reads.  Anyone deploying the prompt may load it
+without a ROS install, so an ``rclpy`` import here would not be a style
+problem -- it would make the prompt unloadable where it is used.  Mirrors
+``robot_mcp``/``robot_backends``: a clean-subprocess run plus a static scan,
+because either one alone has a blind spot.
 """
 
 import ast
@@ -23,10 +23,9 @@ import sys
 PROBE = """
 import sys
 
-from robot_brain import config_fragment, operating_prompt
+from robot_brain import operating_prompt
 
 assert operating_prompt().startswith('# Robot'), 'the prompt did not load'
-assert 'mcp' in config_fragment(), 'the config fragment did not load'
 
 ros_modules = sorted(
     name for name in sys.modules
@@ -79,7 +78,7 @@ def test_the_import_detector_catches_a_lazy_import():
 
 
 def test_the_assets_load_in_a_bare_interpreter():
-    """Loading the prompt and the config needs nothing but Python."""
+    """Loading the prompt needs nothing but Python."""
     env = dict(os.environ)
     env['PYTHONPATH'] = os.pathsep.join(path for path in sys.path if path)
     env.pop('ROS_DOMAIN_ID', None)

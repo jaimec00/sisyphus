@@ -3,14 +3,14 @@
 <package format="3">
   <name>robot_brain</name>
   <version>0.0.0</version>
-  <description>The brain: the OpenClaw agent operating prompt and its config (D21).</description>
+  <description>The brain: a client-agnostic operator prompt for robot_mcp.</description>
   <maintainer email="hejaca00@gmail.com">Jaime</maintainer>
   <license>MIT</license>
 
   <buildtool_depend>ament_python</buildtool_depend>
 
-  <!-- The brain is an OpenClaw agent, not a ROS node (D21): this package ships
-       its prompt and config, and nothing here runs on a ROS graph. -->
+  <!-- The brain is an MCP client using this prompt, not a ROS node: this
+       package ships the operator prompt, and nothing here runs on a ROS graph. -->
 
   <!-- The prompt is held to the live seam by this package's drift tests: the
        tool catalogue, the safety limits and the seed world are all read from
