@@ -49,4 +49,4 @@ controller or MCU firmware. The stack is headless; Foxglove
 - Commit in small increments.
 - Secrets are never committed.
 - One change per pull request.
-- Tests run on CI.
+- Tests run on CI: GitHub Actions runs `pixi run test`.
