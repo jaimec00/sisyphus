@@ -131,6 +131,8 @@ boot-smoke = "python -m pytest scripts/tests/test_boot_smoke.py -p no:launch_tes
 # Headless MP4 of the in-process MuJoCo apartment demo (no ROS graph).
 # Default output: artifacts/sim-demo.mp4. Override with --output.
 render-sim-video = "bash -c 'source install/setup.bash && python scripts/render_sim_video.py'"
+# MP4 of the ROS MuJoCo pick-and-place chore. Default: artifacts/ros-chore.mp4.
+render-ros-sim-video = "bash -c 'source install/setup.bash && python scripts/render_ros_sim_video.py'"
 
 [pypi-dependencies]
 mcp = ">=2.0.0, <3"
