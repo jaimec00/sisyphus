@@ -43,6 +43,11 @@ cannot serve them), and the converter emits one ``world_support_N`` per pad.
 The claims here extend to that path -- the *shipped seed* (not a synthetic
 one-object scene) settles with every graspable at its seed pose, in resting
 contact with one of the derived pads.
+
+Issue #163: a standing or rotated graspable must start with no
+interpenetration of its own derived pad. The pad is sized from the oriented
+footprint and its top is the object's actual lowest point, not the
+identity-pose ``z - half-height``.
 """
 
 import math
@@ -67,7 +72,7 @@ from robot_description.world_bodies import (
     SUPPORT_HALF_THICKNESS,
     SUPPORT_TOP_Z,
 )
-from robot_skills import Point, Pose
+from robot_skills import Point, Pose, Quaternion
 from robot_world import default_seed_document, WorldDocument, WorldObject
 
 
@@ -494,6 +499,65 @@ def test_two_objects_at_one_height_get_two_pads_not_one_span():
     for _, _, cy, half_extent in surfaces:
         assert math.isclose(cy, 3.0)
         assert math.isclose(half_extent, DERIVED_MIN_HALF_EXTENT)
+
+
+def test_standing_object_does_not_interpenetrate_its_derived_pad():
+    """A standing remote starts clear of its own derived pad (issue #163).
+
+    The PR-B remote stood on its 0.18 x 0.02 m edge so the 0.05 m width is
+    vertical: body half-extents ``(0.09, 0.025, 0.01)``, rotated 90 deg about
+    x. The old derivation used ``z - 0.01`` and started 15 mm inside the pad.
+    The pad top must sit at the object's actual lowest point, the pad must
+    cover the oriented footprint, and the compiled model at t=0 must have no
+    negative contact distance between the remote and that pad.
+    """
+    half = math.sqrt(2.0) / 2.0
+    geom = PHYSICAL_GEOMS_BY_LABEL['remote']
+    # 90 deg about x maps body y onto world z, so the standing half-height
+    # is the remote's y half-size (0.025 m), not its identity z half (0.01 m).
+    standing_half_height = geom.dims[1]
+    seed_z = 1.15
+    obj = WorldObject(
+        object_id='remote_1', label='remote',
+        pose=Pose(position=Point(SUPPORT_CENTER[0], SUPPORT_CENTER[1], seed_z),
+                  orientation=Quaternion(x=half, y=0.0, z=0.0, w=half)))
+    document = _seed_document(obj)
+    surfaces = derived_support_surfaces(document)
+    (top_z, cx, cy, half_extent), = surfaces
+    lowest = seed_z - standing_half_height
+    assert math.isclose(top_z, lowest), (top_z, lowest)
+    # Oriented horizontal AABB: x stays 0.09, y becomes the 0.01 m thickness.
+    oriented_footprint = max(geom.dims[0], geom.dims[2])
+    assert math.isclose(
+        half_extent,
+        max(DERIVED_MIN_HALF_EXTENT,
+            oriented_footprint + DERIVED_HALF_EXTENT_MARGIN))
+    assert math.isclose(cx, SUPPORT_CENTER[0])
+    assert math.isclose(cy, SUPPORT_CENTER[1])
+
+    path = pathlib.Path(tempfile.mkdtemp(prefix='i163_standing_')) / 'scene.xml'
+    write_mjcf_model(str(path), world_bodies=collidable_world_bodies_xml(
+        document, support_surfaces=surfaces))
+    model = mujoco.MjModel.from_xml_path(str(path))
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+
+    obj_gid = mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_GEOM, b'remote_1_geom')
+    pad_gid = mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_GEOM, b'world_support_0_geom')
+    assert obj_gid >= 0 and pad_gid >= 0
+    for contact in data.contact[:data.ncon]:
+        pair = {int(contact.geom1), int(contact.geom2)}
+        if pair == {obj_gid, pad_gid}:
+            assert contact.dist >= -1e-9, (
+                'standing remote starts inside its derived pad: dist=%r'
+                % (contact.dist,))
+
+    pad_top = (float(data.geom_xpos[pad_gid][2])
+               + float(model.geom_size[pad_gid][2]))
+    object_lowest = float(data.geom_xpos[obj_gid][2]) - standing_half_height
+    assert object_lowest >= pad_top - 1e-9, (object_lowest, pad_top)
 
 
 def test_default_converter_path_still_emits_the_single_named_surface():
