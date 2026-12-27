@@ -138,7 +138,6 @@ def test_the_side_enum_is_read_off_the_enum():
     """The allowed values are the enum's, not a list copied into this package."""
     assert schema_for_type(Side) == {
         'type': 'string', 'enum': [side.value for side in Side]}
-    assert schema_for_type(Side)['enum'] == [side.value for side in Side]
 
 
 def test_an_optional_field_keeps_its_value_schema_and_leaves_required():

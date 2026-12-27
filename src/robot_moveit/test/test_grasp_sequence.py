@@ -233,6 +233,7 @@ def _stage_report(result):
     return '\n'.join(lines)
 
 
+@pytest.mark.nightly
 def test_remote_is_in_the_planning_scene_before_the_grasp(observation):
     """The fixture reaches MoveIt: the object is a collision object in the scene.
 
@@ -248,6 +249,7 @@ def test_remote_is_in_the_planning_scene_before_the_grasp(observation):
         % (gs.OBJECT_ID, sorted(ids)))
 
 
+@pytest.mark.nightly
 def test_sim_body_state_service_is_available(observation):
     """R7: the observation channel is the sim's ``GetBodyState`` service."""
     assert observation['sim_service_ready'], (
@@ -255,6 +257,7 @@ def test_sim_body_state_service_is_available(observation):
         % gs.SIM_GET_BODY_STATE)
 
 
+@pytest.mark.nightly
 def test_grasp_holds_through_lift_and_carry(observation):
     """Acceptance 1 + 2: the pinch holds and the object travels with the gripper.
 
@@ -342,6 +345,7 @@ def test_grasp_holds_through_lift_and_carry(observation):
         'was dropped through the lift' % (carried[0][2], fixture_z))
 
 
+@pytest.mark.nightly
 def test_no_attach_or_equality_in_the_grasp_path(observation):
     """Acceptance 3: no attach-on-close anywhere -- evidence, not assertion.
 
@@ -400,6 +404,7 @@ def test_no_attach_or_equality_in_the_grasp_path(observation):
         % live_object.held_by)
 
 
+@pytest.mark.nightly
 def test_planning_scene_is_restored_after_the_grasp(observation):
     """R3: the exclusion is temporary -- the object is mirrored again afterwards.
 

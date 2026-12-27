@@ -120,6 +120,9 @@ build = { cmd = "colcon build --symlink-install --cmake-args -DBUILD_TESTING=OFF
 # runs colcon (plus the workspace-tooling suite), surfaces every result, and
 # fails if any package produced no tests -- see scripts/check_test_integrity.py.
 test = { cmd = "python scripts/check_test_integrity.py", depends-on = ["ensure-mujoco-ignore"] }
+# Full stack: Nav2 drives, MoveIt execution, grasp, and pick-and-place.
+# The default `test` task deselects these (`@pytest.mark.nightly`).
+test-nightly = { cmd = "python scripts/check_test_integrity.py --tier full", depends-on = ["ensure-mujoco-ignore"] }
 # Re-read the results already in build/ without re-running anything.
 test-audit = "python scripts/check_test_integrity.py --audit-only"
 # Boot the MCP server through the deployed launcher and speak MCP to it. This

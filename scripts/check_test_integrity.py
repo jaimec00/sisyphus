@@ -68,7 +68,8 @@ produced the results it is judging -- moves the baseline on its own.
 
 Usage::
 
-    python scripts/check_test_integrity.py                  # full honest run
+    python scripts/check_test_integrity.py                  # fast PR suite
+    python scripts/check_test_integrity.py --tier full      # + nightly stack
     python scripts/check_test_integrity.py --audit-only     # just re-read XML
     python scripts/check_test_integrity.py --packages-select robot_skills
     python scripts/check_test_integrity.py --allow-decrease   # re-cut down
@@ -130,7 +131,17 @@ NON_IMPLEMENTATION_FILES = frozenset({
     '__init__.py', 'conftest.py', 'setup.py'})
 
 #: Checked-in per-package non-linter test counts -- the ratchet's floor.
+#: ``test`` (the pull-request gate) deselects ``@pytest.mark.nightly`` and
+#: ratchets this file. ``test-nightly`` runs the whole suite, including the
+#: ROS stack launches, and ratchets :data:`FULL_BASELINE_FILENAME`.
 BASELINE_FILENAME = 'test_baseline.json'
+FULL_BASELINE_FILENAME = 'test_baseline_full.json'
+
+#: pytest marker for tests that launch Nav2, MoveIt, or the MuJoCo control
+#: stack. The default suite deselects them; ``pixi run test-nightly`` runs them.
+NIGHTLY_MARKER = 'nightly'
+NIGHTLY_MARKER_INI = (
+    'nightly: launches the ROS simulation stack; run with pixi run test-nightly')
 
 #: Marker file that marks a package directory as **vendored** third-party
 #: source (see :func:`discover_packages`). It carries a VENDORED.md written
@@ -174,6 +185,13 @@ BASELINE_COMMENT = (
     'the suite. Producing FEWER than these numbers (tests deleted, skipped, '
     'or no longer collected) fails `pixi run test` unless the run is told to '
     f'allow it with {ALLOW_DECREASE_ENV}=1 or --allow-decrease.')
+FULL_BASELINE_COMMENT = (
+    'Per-package counts of the tests that actually ran and are not ament '
+    'linters, for `pixi run test-nightly` (the full suite, including '
+    '@pytest.mark.nightly). The floor scripts/check_test_integrity.py '
+    'ratchets against on --tier full. Producing FEWER than these numbers '
+    f'fails that run unless it is told to allow it with {ALLOW_DECREASE_ENV}=1 '
+    'or --allow-decrease.')
 
 #: Counts read from one JUnit XML file. ``sentinel_only`` is True when every
 #: test case in the file is colcon's placeholder (see above);
@@ -735,8 +753,11 @@ def load_baseline(path):
 
 def write_baseline(path, counts):
     """Write ``counts`` as the baseline file, sorted for a legible diff."""
+    comment = (FULL_BASELINE_COMMENT
+               if Path(path).name == FULL_BASELINE_FILENAME
+               else BASELINE_COMMENT)
     payload = {
-        'comment': BASELINE_COMMENT,
+        'comment': comment,
         'packages': {name: counts[name] for name in sorted(counts)},
     }
     Path(path).write_text(json.dumps(payload, indent=2) + '\n',
@@ -939,7 +960,22 @@ def _run(cmd, *, cwd=None):
         return 127
 
 
-def run_tooling_tests(repo_root, build_base):
+def pytest_tier_args(tier):
+    """Return the pytest arguments that select ``tier``.
+
+    ``fast`` deselects ``nightly`` tests. ``full`` runs them. The marker is
+    registered on the command line so a package ``pytest.ini`` does not have
+    to repeat it.
+    """
+    marker = ['-o', f'markers={NIGHTLY_MARKER_INI}']
+    if tier == 'fast':
+        return marker + ['-m', f'not {NIGHTLY_MARKER}']
+    if tier == 'full':
+        return marker
+    raise ValueError(f'unknown test tier: {tier}')
+
+
+def run_tooling_tests(repo_root, build_base, tier='fast'):
     """Run the tests for this script, recording them like a colcon package.
 
     They are written to ``build/<TOOLING_PACKAGE>/pytest.xml`` so that the
@@ -960,6 +996,7 @@ def run_tooling_tests(repo_root, build_base):
         '-p', 'no:launch_testing',
         '-p', 'no:launch_ros',
     ]
+    cmd.extend(pytest_tier_args(tier))
     return _run(cmd, cwd=str(repo_root))
 
 
@@ -1105,6 +1142,11 @@ def main(argv=None):
              'base. There is no freshness check in this mode -- the report '
              'gains an age column so stale evidence is self-evident')
     parser.add_argument(
+        '--tier', choices=('fast', 'full'), default='fast',
+        help='fast (default) deselects @pytest.mark.nightly and ratchets '
+             f'scripts/{BASELINE_FILENAME}; full runs those stack tests too '
+             f'and ratchets scripts/{FULL_BASELINE_FILENAME}')
+    parser.add_argument(
         '--packages-select', nargs='+', metavar='NAME', default=None,
         help='narrow the run to these packages; the result is a PARTIAL '
              'run and is not a whole-workspace verdict')
@@ -1170,13 +1212,15 @@ def main(argv=None):
     # ratchets only against a baseline it was explicitly given -- otherwise
     # this repo's counts would be applied to packages they say nothing about.
     baseline_path = args.baseline
+    baseline_name = (FULL_BASELINE_FILENAME if args.tier == 'full'
+                     else BASELINE_FILENAME)
     if baseline_path is None and _is_own_workspace(args.source_dir, repo_root):
         baseline_path = str(Path(__file__).resolve().parent
-                            / BASELINE_FILENAME)
+                            / baseline_name)
     if baseline_path is None and args.update_baseline:
         parser.error(
             '--update-baseline needs --baseline: --source-dir is not this '
-            f"repository's src/, so scripts/{BASELINE_FILENAME} does not "
+            f"repository's src/, so scripts/{baseline_name} does not "
             f'describe it')
 
     baseline, baseline_error = {}, None
@@ -1226,6 +1270,7 @@ def main(argv=None):
                 prune=not narrowed, explicit=True)
         return 1 if (rc or baseline_error) else 0
 
+    print(f'tier: {args.tier}', flush=True)
     if narrowed:
         print('*** PARTIAL RUN: only {} -- not a whole-workspace verdict ***'
               .format(', '.join(packages)), flush=True)
@@ -1240,7 +1285,8 @@ def main(argv=None):
     colcon_test = ['colcon', 'test',
                    '--base-paths', str(args.source_dir),
                    '--build-base', str(args.build_base),
-                   '--test-result-base', str(args.build_base)]
+                   '--test-result-base', str(args.build_base),
+                   '--pytest-args', *pytest_tier_args(args.tier)]
     if narrowed:
         colcon_test += ['--packages-select'] + packages
     elif unowned:
@@ -1267,7 +1313,7 @@ def main(argv=None):
 
     rc_tooling = 0
     if not narrowed:
-        rc_tooling = run_tooling_tests(repo_root, args.build_base)
+        rc_tooling = run_tooling_tests(repo_root, args.build_base, args.tier)
 
     # --all so zero-error results (including the empty ones this guard is
     # about) are visible in the log rather than silently omitted.

@@ -259,6 +259,19 @@ def test_axes_match_is_signed_for_approach_and_absolute_for_grasp():
     assert not _axes_match(flipped, (0.0, 0.0, -1.0), None, 0.9)
 
 
+def test_status_codes_match_the_documented_wire_contract():
+    """Callers branch on these numbers; the .srv documents 0..3 in this order."""
+    from robot_moveit.cartesian_goal import (
+        STATUS_COLLISION,
+        STATUS_FAILURE,
+        STATUS_OUT_OF_REACH,
+        STATUS_SUCCESS,
+    )
+
+    assert (STATUS_SUCCESS, STATUS_OUT_OF_REACH, STATUS_COLLISION,
+            STATUS_FAILURE) == (0, 1, 2, 3)
+
+
 def test_orientation_error_is_zero_for_the_same_rotation_and_bounded():
     """The tie-break's metric: 0 for the same orientation, pi at most.
 

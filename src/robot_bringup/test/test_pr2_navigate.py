@@ -52,6 +52,10 @@ import time
 
 import pytest
 
+# Full Nav2 + MuJoCo drive. Deselected by `pixi run test`; run with
+# `pixi run test-nightly`.
+pytestmark = pytest.mark.nightly
+
 #: A base ROS domain of this suite's own (121 is PR1's nav test in this
 #: package, 122 the mujoco launch test, 123 the tf tree test).  Each drive
 #: session gets its **own** domain (base + its index) so the two launches in
@@ -1183,9 +1187,8 @@ def test_navigate_to_pose_converges_within_tolerance():
 
     assert succeeded, (
         'closed-loop goal (%.2f, %.2f, yaw %.2f) did not report success '
-        '(xy_err=%.3f, dyaw=%.3f); the base reached the goal position but the '
-        'action failed -- the MPPI wz oscillation (#131), not the plant'
-        % (GOAL_X, GOAL_Y, GOAL_YAW, error_xy, dyaw))
+        '(xy_err=%.3f, dyaw=%.3f, pose dx=%.3f dy=%.3f)'
+        % (GOAL_X, GOAL_Y, GOAL_YAW, error_xy, dyaw, dx, dy))
     assert error_xy < GOAL_XY_TOLERANCE, (
         'closed-loop goal (%.2f, %.2f, yaw %.2f): xy error %.3f m exceeds the '
         '%.2f tolerance (dx=%.3f dy=%.3f)'

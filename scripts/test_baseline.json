@@ -1,22 +1,22 @@
 {
   "comment": "Per-package counts of the tests that actually ran and are not ament linters: the floor scripts/check_test_integrity.py ratchets against. This file is maintained by `pixi run test`, which raises a floor whenever a package produces more -- commit it with the change that grew the suite. Producing FEWER than these numbers (tests deleted, skipped, or no longer collected) fails `pixi run test` unless the run is told to allow it with ALLOW_TEST_DECREASE=1 or --allow-decrease.",
   "packages": {
-    "_workspace_tooling": 175,
+    "_workspace_tooling": 177,
     "robot_backends": 116,
     "robot_brain": 33,
-    "robot_bringup": 21,
-    "robot_description": 104,
+    "robot_bringup": 9,
+    "robot_description": 103,
     "robot_mcp": 102,
-    "robot_moveit": 70,
-    "robot_moveit_config": 9,
+    "robot_moveit": 55,
+    "robot_moveit_config": 5,
     "robot_moveit_ros_interfaces": 2,
     "robot_nav": 43,
-    "robot_nav_interfaces": 4,
+    "robot_nav_interfaces": 1,
     "robot_perception": 0,
     "robot_safety": 176,
-    "robot_skills": 106,
+    "robot_skills": 105,
     "robot_world": 68,
     "robot_world_ros": 11,
-    "robot_world_ros_interfaces": 10
+    "robot_world_ros_interfaces": 5
   }
 }

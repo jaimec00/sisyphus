@@ -41,6 +41,8 @@ import tempfile
 import threading
 import time
 
+import pytest
+
 #: A ROS domain of this suite's own, so the launched node does not collide with
 #: anything else on the machine (112 tf_tree, 113 mujoco, 115 world_write).
 WORLD_LAUNCH_DOMAIN_ID = '117'
@@ -244,6 +246,7 @@ def _ros_pose(x, y, z, qx=0.0, qy=0.0, qz=0.0, qw=1.0):
     return message
 
 
+@pytest.mark.nightly
 def test_query_write_query_round_trip_under_launch():
     """E2E: query seed -> write a pose -> query -> disk; all must agree.
 
