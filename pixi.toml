@@ -17,15 +17,6 @@ python = "*"
 # the environment rather than leaking in from the host: on a container built
 # from `pixi install` alone there is no ambient git and those tests error.
 git = "*"
-# Node.js + npm, so the OpenClaw brain (D21) can be installed and run from the
-# same env as the robot stack instead of leaking in from the host. Pinned to
-# the 24.x line: it matches the Node the Pi already runs OpenClaw on, and
-# openclaw's own `engines` field is
-#   ">=22.22.3 <23 || >=24.15.0 <25 || >=25.9.0"
-# so a loose ">=22" could legally resolve to a Node (23.x, 25.0-25.8) that
-# openclaw refuses to start on. 24.19.0 is available on both linux-64 and
-# linux-aarch64.
-nodejs = ">=24.15,<25"
 ros-jazzy-xacro = ">=2.1.1,<3"
 ros-jazzy-urdfdom-py = ">=1.2.1,<2"
 ros-jazzy-urdfdom = ">=6.0,<7"
@@ -128,13 +119,7 @@ build = { cmd = "colcon build --symlink-install --cmake-args -DBUILD_TESTING=OFF
 # `colcon test-result` hides such a result unless --all is passed. This driver
 # runs colcon (plus the workspace-tooling suite), surfaces every result, and
 # fails if any package produced no tests -- see scripts/check_test_integrity.py.
-test = { cmd = "python scripts/check_test_integrity.py", depends-on = ["check-provisioning", "ensure-mujoco-ignore"] }
-# Front-run the suite with the un-provisioned-worktree check: a missing
-# `install-openclaw` is otherwise six opaque robot_brain failures at the end of
-# a full colcon run. pixi aborts `test` and propagates the exit code when a
-# `depends-on` task fails. Deliberately *not* a dependency of `test-audit`,
-# which only re-reads XML that already exists.
-check-provisioning = "python scripts/check_provisioning.py"
+test = { cmd = "python scripts/check_test_integrity.py", depends-on = ["ensure-mujoco-ignore"] }
 # Re-read the results already in build/ without re-running anything.
 test-audit = "python scripts/check_test_integrity.py --audit-only"
 # Boot the MCP server through the deployed launcher and speak MCP to it. This
@@ -143,12 +128,6 @@ test-audit = "python scripts/check_test_integrity.py --audit-only"
 # The two `-p no:` flags work around the RoboStack pytest plugins, exactly as
 # the per-package pytest.ini files and check_test_integrity.py do.
 boot-smoke = "python -m pytest scripts/tests/test_boot_smoke.py -p no:launch_testing -p no:launch_ros"
-# Install the OpenClaw brain into a project-local npm prefix (`node/`, gitignored)
-# using the pixi-provided Node/npm -- never `npm i -g` into the host.
-install-openclaw = "bash scripts/install_openclaw.sh"
-# Run the project-local OpenClaw; trailing args are forwarded
-# (`pixi run openclaw --version`).
-openclaw = { cmd = "node/node_modules/.bin/openclaw", depends-on = ["install-openclaw"] }
 
 [pypi-dependencies]
 mcp = ">=2.0.0, <3"

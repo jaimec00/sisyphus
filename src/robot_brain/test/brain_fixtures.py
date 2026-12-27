@@ -29,15 +29,14 @@ import re
 from types import MappingProxyType
 from typing import Any, Iterator, Mapping
 
-#: Tools ``robot_mcp`` serves that the ``robot`` agent deliberately does *not*
-#: get, each with the reason it is withheld.
+#: Tools ``robot_mcp`` serves that the operator prompt deliberately does *not*
+#: teach, each with the reason it is withheld.
 #:
 #: This is a classification, not an exclusion list to trim when a test goes
-#: red: the suite asserts that the shipped config exposes exactly
-#: ``TOOL_NAMES - WITHHELD_TOOLS`` and that the prompt teaches exactly the same
-#: set, so a tool added to the seam fails both until somebody *decides* which
-#: side of this mapping it belongs on.  Deciding is the point; the failure is
-#: the prompt for the decision.
+#: red: the suite asserts that the prompt teaches exactly
+#: ``TOOL_NAMES - WITHHELD_TOOLS``, so a tool added to the seam fails until
+#: somebody *decides* which side of this mapping it belongs on.  Deciding is
+#: the point; the failure is the prompt for the decision.
 WITHHELD_TOOLS: Mapping[str, str] = MappingProxyType({
     'reset': (
         'restores the seed world, undoing everything: harmless against Mock, '

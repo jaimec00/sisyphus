@@ -6,13 +6,12 @@
 
 """The first milestone, minus the LLM: "clear the table" over real MCP calls.
 
-D21's milestone is a Telegram message driving an OpenClaw agent's tool loop
-against the Mock backend.  OpenClaw does not run on this laptop, so what is
-proven here is everything *below* the agent: that a caller who can only read
-the structured payloads -- no Python objects, no knowledge of
-``default_world()`` -- can perceive, plan, act and re-perceive over the MCP
-tool surface until the table is clear, and that the safety gate is genuinely
-in that path.
+The milestone is an operator message driving an MCP client's tool loop
+against the Mock backend.  What is proven here is everything *below* the
+client: that a caller who can only read the structured payloads -- no Python
+objects, no knowledge of ``default_world()`` -- can perceive, plan, act and
+re-perceive over the MCP tool surface until the table is clear, and that the
+safety gate is genuinely in that path.
 
 The driver below is therefore deliberately blind: it takes its object ids,
 its target poses and its stopping condition out of the observation dicts the
@@ -199,7 +198,7 @@ async def clear_the_table(client, place_pose=None) -> dict[str, dict]:
     """Drive the chore to completion, returning ``{id: the pose it was put at}``.
 
     One tool call per step, each one's returned observation deciding the next
-    -- the loop D4 asks for and D21 hands to OpenClaw's native turn loop.
+    -- the perceive, act, re-perceive loop an MCP client is meant to run.
 
     Returning the *commanded* poses is what lets the caller assert where each
     object ended up exactly, rather than asserting it is no longer near

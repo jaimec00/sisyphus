@@ -6,10 +6,10 @@
 
 """The prompt is prose, so these tests are its type-checker.
 
-Under D21 the prompt *is* the brain, and its failure mode is silence: rename a
-skill, add an argument, retune a safety limit, and the prompt keeps reading
-beautifully while teaching an agent to call something that no longer exists.
-Nothing else in the workspace would notice.
+The prompt is what an MCP client uses to operate the robot, and its failure
+mode is silence: rename a skill, add an argument, retune a safety limit, and
+the prompt keeps reading beautifully while teaching a client to call something
+that no longer exists.  Nothing else in the workspace would notice.
 
 So the prompt's claims are compared here against the **live** source that owns
 each -- ``robot_mcp``'s tool catalogue, each tool's own JSON Schema,
@@ -48,10 +48,9 @@ from robot_skills import FailureCode, GripperState, NavigateTo, Side, SkillStatu
 
 PROMPT = operating_prompt()
 
-#: The tools this agent is actually given -- the served catalogue minus the
-#: ones the shipped config withholds from it.  Teaching a tool the config
-#: filters out would be worse than not teaching it: the agent would plan
-#: around a call it never gets to make.
+#: The tools the operator prompt teaches -- the served catalogue minus the
+#: ones withheld from it.  Teaching a withheld tool would be worse than not
+#: teaching it: the client would plan around a call it should not make.
 AGENT_TOOLS = frozenset(TOOL_NAMES) - frozenset(WITHHELD_TOOLS)
 
 #: Body facts the decision log has *superseded*, mapping the descriptor that
@@ -309,9 +308,9 @@ class TestToolCatalogue:
     def test_the_tool_table_lists_exactly_the_tools_the_agent_is_given(self):
         """A tool added to the catalogue, or withheld from the agent, fails here.
 
-        Not ``TOOL_NAMES``: the shipped config filters ``WITHHELD_TOOLS`` out
-        of this agent's allowlist, and a prompt that taught one of those would
-        have the agent planning around a call it never gets to make.
+        Not ``TOOL_NAMES``: ``WITHHELD_TOOLS`` is kept out of the prompt, and
+        a prompt that taught one of those would have the client planning
+        around a call it should not make.
         """
         assert set(tool_table(PROMPT)) == set(AGENT_TOOLS)
 
@@ -326,8 +325,8 @@ class TestToolCatalogue:
         """Silence, not a description: the agent cannot call what it lacks.
 
         The prompt used to describe ``reset`` as "a test/demo tool", which is
-        an invitation dressed as documentation.  A tool the config filters out
-        has no row, no example and no mention.
+        an invitation dressed as documentation.  A withheld tool has no row,
+        no example and no mention.
         """
         for name in WITHHELD_TOOLS:
             assert name not in tool_table(PROMPT)

@@ -118,10 +118,10 @@ def default_seed_document() -> WorldDocument:
 
     Read through :mod:`importlib.resources` so it works from a source
     checkout, a symlink-installed colcon build and a wheel alike, exactly as
-    ``robot_brain``'s OpenClaw config and ``robot_safety``'s ``limits.yaml``
+    ``robot_brain``'s operating prompt and ``robot_safety``'s ``limits.yaml``
     already do.  Read-only by construction: nothing ever writes here.
 
-    Memoized, like ``robot_brain.agent.config_fragment``: the file cannot
+    Memoized, like ``robot_brain.agent.operating_prompt``: the file cannot
     change under a running robot, and every ``MockBackend()`` would otherwise
     pay a resource read plus a full parse and validation.  Sharing one instance
     is safe because a :class:`WorldDocument` is frozen all the way down (a

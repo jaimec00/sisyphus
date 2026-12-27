@@ -6,10 +6,10 @@ setup(
     name=package_name,
     version='0.0.0',
     packages=find_packages(exclude=['test']),
-    # The OpenClaw assets ship *inside* the importable package, not in share/:
+    # The operator prompt ships *inside* the importable package, not in share/:
     # a file beside the code is readable from a source checkout and from a
     # symlink-installed build alike, with no ament index and no ROS graph.
-    package_data={package_name: ['openclaw/*.md', 'openclaw/*.json']},
+    package_data={package_name: ['prompt/*.md']},
     include_package_data=True,
     data_files=[
         ('share/ament_index/resource_index/packages',
@@ -20,7 +20,7 @@ setup(
     zip_safe=True,
     maintainer='Jaime',
     maintainer_email='hejaca00@gmail.com',
-    description='The brain: the OpenClaw agent operating prompt and its config (D21).',
+    description='The brain: a client-agnostic operator prompt for robot_mcp.',
     license='MIT',
     extras_require={'test': ['pytest']},
     entry_points={
