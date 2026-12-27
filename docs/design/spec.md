@@ -28,6 +28,16 @@ sim-only physics layer. `RobotModel` constants are read from the URDF.
 the installed copy, parses it, and asserts the link set, wheel layout, column
 travel, and camera frames.
 
+**Tip stability (issue #80).** Measured on the in-process MuJoCo model with
+the sim floor spliced in (the stock in-process scene has no floor). At
+`column_lift = 1.20 m` with both arms at joint zero (wrists at x ≈ 0.38 m),
+the subtree CoM sits 0.031 m inside the front edge of the wheel-centre
+triangle; the static tip angle to that edge is 3.15°. A 2 s hold stayed
+upright with a maximum base tilt of 0.26°. The same pose on the drivable
+ROS model, ramped at 1.0 m/s² to 0.20 m/s, stayed upright with a maximum
+tilt of 1.35°. A 0.15 kg payload on one forward arm also stayed upright
+(hold tilt 0.30°). The wheel circle and the 6 kg chassis mass are unchanged.
+
 ## Seams
 
 **Skill API.** The brain commands skills: `navigate_to`, `move_gripper`,
