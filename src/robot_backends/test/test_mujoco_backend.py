@@ -458,7 +458,7 @@ def test_move_gripper_to_current_pose_is_a_noop(backend):
 
 
 def test_move_gripper_out_of_reach_is_refused(backend):
-    """A pose far beyond the arm's reach fails with the Mock's reason shape (R3)."""
+    """A pose far beyond the arm's reach fails and names the reach envelope."""
     side = Side.LEFT
     backend.reset()
     before = backend.get_observation()
@@ -473,10 +473,42 @@ def test_move_gripper_out_of_reach_is_refused(backend):
     assert result.code is FailureCode.OUT_OF_REACH
     assert result.code.is_backend_refusal is True
     assert f'{_FAR_DISTANCE:.2f} m' in result.reason or '2.01 m' in result.reason
+    assert 'beyond the' in result.reason
     assert '0.85 m' in result.reason
+    assert 'IK failed to converge' not in result.reason
     assert "'charger'" in result.reason
     assert f'{side.value} shoulder' in result.reason
     # Refused up front: the world (and the arm) is untouched.
+    assert result.observation == before
+
+
+def test_move_gripper_inside_envelope_ik_failure_does_not_claim_beyond_reach(
+        backend):
+    """A pose inside 0.85 m can still fail full-pose IK; the reason must say so.
+
+    Identity orientation at the kitchen mug is inside the left shoulder's
+    sphere, but the 5-DOF arm cannot hold that pose, so the refusal must
+    report IK non-convergence (issue #109).
+    """
+    side = Side.LEFT
+    backend.reset()
+    backend.execute(NavigateTo('kitchen'))
+    before = backend.get_observation()
+    mug = before.find_object('mug_1').pose.position
+    distance = mug.distance_to(backend._shoulder(side))
+    assert distance <= backend._robot.reach_radius
+
+    result = backend.execute(
+        MoveGripper(side, Pose(position=mug, orientation=Quaternion())))
+
+    assert result.status is SkillStatus.FAILED
+    assert result.code is FailureCode.OUT_OF_REACH
+    assert result.code.is_backend_refusal is True
+    assert 'IK failed to converge' in result.reason
+    assert 'beyond the' not in result.reason
+    assert '0.85 m' not in result.reason
+    assert f'{side.value} shoulder' in result.reason
+    assert "'kitchen'" in result.reason
     assert result.observation == before
 
 
@@ -656,10 +688,45 @@ def test_place_out_of_reach_refused_and_object_still_held(backend):
     assert result.code is FailureCode.OUT_OF_REACH
     assert "'book_1'" in result.reason
     assert "'table'" in result.reason
+    assert 'beyond the' in result.reason
+    assert '0.85 m' in result.reason
+    assert 'IK failed to converge' not in result.reason
     # The grasp is untouched: the object is still carried.
     held = result.observation.find_object('book_1')
     assert held.held_by is Side.LEFT
     assert result.observation.robot.gripper(Side.LEFT).held_object_id == 'book_1'
+
+
+def test_place_inside_envelope_ik_failure_does_not_claim_beyond_reach(backend):
+    """Place can fail IK inside 0.85 m; the reason must not cite the radius.
+
+    Position-only IK is the grasp/place oracle, and the arm's workspace is a
+    thin band rather than the Mock's sphere.  A drop well below the kitchen
+    counter sits inside 0.85 m of the holding shoulder and still fails IK
+    (issue #109).
+    """
+    backend.reset()
+    backend.execute(NavigateTo('kitchen'))
+    assert backend.execute(Grasp('mug_1')).status is SkillStatus.OK
+    before = backend.get_observation()
+    mug = before.find_object('mug_1').pose.position
+    target = Pose.from_xyz(mug.x, mug.y, 0.2)
+    distance = target.position.distance_to(backend._shoulder(Side.LEFT))
+    assert distance <= backend._robot.reach_radius
+
+    result = backend.execute(Place(target))
+
+    assert result.status is SkillStatus.FAILED
+    assert result.code is FailureCode.OUT_OF_REACH
+    assert "'mug_1'" in result.reason
+    assert "'kitchen'" in result.reason
+    assert 'IK failed to converge' in result.reason
+    assert 'beyond the' not in result.reason
+    assert '0.85 m' not in result.reason
+    held = result.observation.find_object('mug_1')
+    assert held.held_by is Side.LEFT
+    assert result.observation.robot.gripper(Side.LEFT).held_object_id == 'mug_1'
+    assert result.observation == before
 
 
 def test_clear_the_table_loop_in_mujoco(backend):
