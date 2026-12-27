@@ -128,6 +128,9 @@ test-audit = "python scripts/check_test_integrity.py --audit-only"
 # The two `-p no:` flags work around the RoboStack pytest plugins, exactly as
 # the per-package pytest.ini files and check_test_integrity.py do.
 boot-smoke = "python -m pytest scripts/tests/test_boot_smoke.py -p no:launch_testing -p no:launch_ros"
+# Headless MP4 of the in-process MuJoCo apartment demo (no ROS graph).
+# Default output: artifacts/sim-demo.mp4. Override with --output.
+render-sim-video = "bash -c 'source install/setup.bash && python scripts/render_sim_video.py'"
 
 [pypi-dependencies]
 mcp = ">=2.0.0, <3"

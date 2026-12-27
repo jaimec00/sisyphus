@@ -30,7 +30,16 @@ pixi install
 vcs import src < robot.repos   # when the vendored sources are missing
 pixi run build                 # colcon build --symlink-install
 pixi run test                  # colcon test + results + zero-test guard
+pixi run render-sim-video      # MP4 of the in-process MuJoCo apartment demo
 ```
+
+`pixi run render-sim-video` writes `artifacts/sim-demo.mp4` by default.
+Pass a path with
+`pixi run bash -c 'source install/setup.bash && python scripts/render_sim_video.py --output /tmp/sim-demo.mp4'`.
+Rendering is headless: the script uses MuJoCo's offscreen renderer and, when
+`MUJOCO_GL` is unset, selects OSMesa if `libOSMesa` is installed, otherwise
+EGL. Install the software GL library with `sudo apt-get install -y libosmesa6`
+on a machine that has neither a GPU EGL device nor a display.
 
 `pixi run test` runs the workspace suite through
 [`scripts/check_test_integrity.py`](scripts/check_test_integrity.py), which

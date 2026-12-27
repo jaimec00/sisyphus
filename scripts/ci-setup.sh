@@ -44,7 +44,9 @@ install_system_packages() {
     ca-certificates \
     clang \
     curl \
+    ffmpeg \
     git \
+    libosmesa6 \
     libstdc++-14-dev \
     lld \
     llvm \
