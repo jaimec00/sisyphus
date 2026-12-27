@@ -6,14 +6,14 @@ column + 2 arms).
 Layout — everything here is installed to `share/robot_description/`:
 
 - `urdf/robot.urdf.xacro` — the single entry point. Declares the root frame
-  `base_link` and includes the three subassemblies (relative includes, so a
+  `base_link` and includes the subassemblies (relative includes, so a
   source checkout and the installed tree expand identically).
-- `urdf/base.xacro` — the LeKiwi 3-omniwheel holonomic base (D26/D29):
+- `urdf/base.xacro` — the LeKiwi 3-omniwheel holonomic base:
   `base_chassis_link` and `base_footprint` hung off `base_link`, plus one
   `xacro:macro` instantiated three times for the wheels at 60°/180°/300°.
   Every dimension is an `<xacro:property>`; the header names which two are
   sourced from LeRobot's driver and which are estimates.
-- `urdf/column.xacro` — the extendable column (D26/D31): a static
+- `urdf/column.xacro` — the extendable column: a static
   `column_rail_link` mast fixed to `base_link` with its foot on the chassis
   puck's top surface, and a `column_top` carriage riding it on the prismatic
   `column_lift` (limits 0.00–1.20 m, `RobotModel`'s column travel). Three
@@ -29,11 +29,9 @@ Layout — everything here is installed to `share/robot_description/`:
   *policy* cap, since a cap equal to capability can never bind. The mount height
   is *computed* from `base.xacro`'s properties, so this file only expands after
   `base.xacro` (reversing the include order fails loudly at expansion).
-- `urdf/arm.xacro` — subassembly, empty for now; geometry lands in PR4 of the
-  URDF roadmap.
-- `meshes/` — visual/collision geometry, still empty: the base is primitives
-  only, and per D29 the first real mesh set (and the `os.walk` install rewrite
-  D27 deferred) arrives with the arms.
+- `urdf/arm.xacro` — the two SO-101 arms, authored as a swappable xacro macro.
+- `urdf/gripper.xacro` — the stock SO-101 parallel-jaw grippers.
+- `meshes/` — arm and gripper STL geometry. The base and column are primitives.
 - `robot_description/world_bodies.py` — materializes a `robot_world`
   `WorldDocument` as *collidable* MuJoCo `<body>` blocks (issue #150, PR A):
   graspable objects become free-jointed bodies with mass + shape-derived inertia
@@ -84,8 +82,5 @@ every height on this robot is derived from — so what PR3.5/PR4 mount there doe
 not start inside it.
 Extend `EXPECTED_LINKS` and `FILE_BEARING_TAGS` as the description grows —
 both are module-level constants for that reason.
-Status: package + gate + mobile base + column + MJCF derivation; arms,
-grippers, head camera and MJCF still to come. See
-`docs/design/PROJECT.md` for the architecture and `docs/design/decisions.md`
-D26/D27/D29/D31 for the hardware lineage, the packaging call, the base and the
-column.
+Status: package + gate + mobile base + column + arms + grippers + head camera
+link + MJCF derivation. See `docs/design/spec.md` for the current robot state.

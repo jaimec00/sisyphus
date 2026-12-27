@@ -7,7 +7,7 @@ file set shared by both `left` and `right` instantiations in `urdf/gripper.xacro
 Copied verbatim from **`Vector-Wangel/XLeRobot`**:
 `simulation/Maniskill/assets/xlerobot/meshes/*.stl`, licensed under the
 **Apache License 2.0** (see the repo's `LICENSE`). Same substrate and rule as the
-arm meshes in `meshes/arm/` (D26/D29: cribbed as facts/files with attribution,
+arm meshes in `meshes/arm/` (cribbed as facts/files with attribution,
 native metre scale — verified by bounding-box probe, e.g. `Fixed_Jaw.stl`
 extent ~0.065 × 0.106 × 0.048 m, `Moving_Jaw.stl` ~0.022 × 0.092 × 0.048 m).
 
@@ -23,5 +23,4 @@ fin-ray/compliant fingertip is a later geometry swap rather than a re-model.
 | `Fixed_Jaw`  (gripper base body)  | `Fixed_Jaw.stl`, `Fixed_Jaw_Motor.stl` |
 | `Moving_Jaw` (jaw body)           | `Moving_Jaw.stl`                |
 
-The arm meshes live in `meshes/arm/`; the base/column are primitives (no meshes,
-D29).
+The arm meshes live in `meshes/arm/`; the base/column are primitives (no meshes).

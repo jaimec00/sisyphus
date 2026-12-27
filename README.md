@@ -1,31 +1,35 @@
 # Sisyphus
 
-An autonomous household-chore robot: an LLM "brain" driving a mobile manipulator
+An autonomous household-chore robot: an LLM brain driving a mobile manipulator
 (holonomic base, extendable column, two arms), built on **ROS 2 Jazzy** and
 developed **sim-first** in MuJoCo.
 
-> **Early-stage.** This repo currently holds the architecture, the development
-> workflow, and the package skeleton — not yet a working robot. See
-> [`docs/design/spec.md`](docs/design/spec.md) for what the robot currently is,
-> [`docs/design/decisions.md`](docs/design/decisions.md) for the decision log
-> (the source of truth), and
-> [`docs/design/PROJECT.md`](docs/design/PROJECT.md) for the goal and open
-> questions.
+The repository holds the skill API, safety layer, Mock and MuJoCo backends,
+robot description, world store, Nav2 and MoveIt stacks, and the sim bringup.
+A Real backend is not built. Perception is a skeleton. The brain skill path is
+not wired to the Nav2/MoveIt ROS stack. No hardware has been purchased.
+
+See [`docs/design/spec.md`](docs/design/spec.md) for what the robot currently
+is, [`docs/design/PROJECT.md`](docs/design/PROJECT.md) for the goal and open
+questions, and [`docs/design/hardware-bom.md`](docs/design/hardware-bom.md)
+for the candidate parts list.
 
 ## Layout
-- `src/robot_*` — ROS 2 packages: `robot_brain`, `robot_skills`, `robot_safety`,
-  `robot_backends`, `robot_perception`, `robot_description`, `robot_bringup`.
-- `docs/design/` — architecture + decisions (source of truth).
-- `docs/features/` — per-feature briefs and reports.
-- `AGENTS.md` — canonical agent-rules file (roles, loop, invariants, merge policy).
+- `src/robot_*` — ROS 2 packages for the brain assets, skills, safety,
+  backends, perception, description, world store, navigation, MoveIt, MCP
+  tools, and bringup.
+- `docs/design/` — current robot state, project status, candidate BOM, and
+  historical PR breakdowns.
+- `AGENTS.md` — coding guide: invariants, commands, and working rules.
 
-## Getting started (laptop, headless-friendly)
+## Getting started
 Requires [pixi](https://pixi.sh). ROS 2 Jazzy is provided via RoboStack.
 
 ```bash
 pixi install
-pixi run build   # colcon build --symlink-install
-pixi run test    # colcon test + results + zero-test guard
+vcs import src < robot.repos   # when the vendored sources are missing
+pixi run build                 # colcon build --symlink-install
+pixi run test                  # colcon test + results + zero-test guard
 ```
 
 `pixi run test` runs the workspace suite through
@@ -44,10 +48,7 @@ the tests that grew it, while *lowering* one is deliberate
 the last run's results, with their age, without re-running anything — it never
 writes.
 
-## Development
-Built by a hierarchy of coding agents (context → implement → red-team → test →
-squash-merge). See [`AGENTS.md`](AGENTS.md) for the canonical agent rules and the
-development loop.
+Tests run on CI.
 
 ## License
 MIT — see [`LICENSE`](LICENSE).

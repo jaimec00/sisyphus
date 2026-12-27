@@ -14,13 +14,13 @@ package's `rclpy` dependency is reserved for that.)
   `Grasp`, `Place`, `ExtendColumn`, `OpenGripper`, `CloseGripper`, plus the
   `SKILL_TYPES` wire-name registry and `Side`.
 - `observation.py` — structured perception: `Observation`, `RobotState`,
-  `GripperObservation` (including the sensed `grasped` flag, D19),
+  `GripperObservation` (including the sensed `grasped` flag),
   `SceneObject`, `GripperState`.
 - `result.py` — `SkillResult` (status + `FailureCode` + reason + the
   observation taken after the attempt), `SkillStatus`, `FailureCode` and its
-  ownership split, `BACKEND_REFUSAL_CODES` / `SAFETY_EVENT_CODES` (D17:
+  ownership split, `BACKEND_REFUSAL_CODES` / `SAFETY_EVENT_CODES`:
   *"can't be done"* is the backend's refusal, *"unsafe to continue"* is the
-  safety layer's clamp/abort).
+  safety layer's clamp/abort.
 - `geometry.py` — `Point`, `Quaternion`, `Pose` (shaped like `geometry_msgs`).
 - `serialization.py`, `validation.py` — strict JSON-safe round trips and
   constructor-level validation.
@@ -28,7 +28,7 @@ package's `rclpy` dependency is reserved for that.)
 Every type is a frozen dataclass and round-trips losslessly through
 `to_dict()`/`from_dict()` and `to_json()`/`from_json()`.
 
-## Schema versioning (D18)
+## Schema versioning
 `Observation` and `SkillResult` stamp `SCHEMA_VERSION` into their dict form
 (skills do not — they are the type an LLM writes by hand). Adding an optional
 field is non-breaking; removing, renaming or retyping one bumps the version and
@@ -50,4 +50,4 @@ assert result.observation.robot.gripper(Side.LEFT).held_object_id == 'mug_1'
 
 Naming: the *skill* `Place` always means "put the held object down"; a named
 spot in the semantic map is always a **location**. See
-`docs/features/mock-skill-api/implementation.md` and `docs/design/PROJECT.md`.
+`docs/design/spec.md` and `docs/design/PROJECT.md`.

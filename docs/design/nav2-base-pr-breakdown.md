@@ -1,6 +1,9 @@
 # Roadmap — Nav2 base navigation (PROJECT.md step 5, first half): PR breakdown
 
-**Status:** not started. Recorded 2026-09-19 (D36). This is the base-navigation
+**Status: landed.** Nav2 base navigation and the semantic `navigate_to` bridge
+are in the repo. Current robot state lives in [`spec.md`](spec.md).
+
+**Historical note:** recorded 2026-09-19. This is the base-navigation
 half of PROJECT.md step 5 (classical skills first, D22): replace the
 semantic-map stub `navigate_to` (today the backend just teleports the base) with
 a real Nav2 navigation stack that actually drives the holonomic LeKiwi base

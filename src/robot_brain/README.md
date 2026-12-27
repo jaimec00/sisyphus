@@ -1,10 +1,13 @@
 # robot_brain
 
-The robot's brain, which under **D21** is not a program in this repo: it is a
-dedicated **OpenClaw Telegram agent** whose native tool-call loop *is* the
-perceive → act → re-perceive loop (D4), driving the skills that `robot_mcp`
-exposes as MCP tools. There is no planner loop here, no prompt assembly and no
-tag parser — D21 deleted all three.
+Building and testing this repository uses `pixi run build` and `pixi run test`.
+This package holds operator prompt and config assets. Those operator docs are
+updated in a later change.
+
+The robot's brain is not a program in this repo: it is a dedicated **OpenClaw
+Telegram agent** whose native tool-call loop *is* the perceive → act →
+re-perceive loop, driving the skills that `robot_mcp` exposes as MCP tools.
+There is no planner loop here, no prompt assembly and no tag parser.
 
 What is left, and what this package owns, is the pair of files that make a
 generic agent *this robot's* brain:

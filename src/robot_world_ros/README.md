@@ -2,11 +2,11 @@
 
 The ROS 2 **world-state service**: a thin adapter that exposes the
 `robot_world` store's current scene to the rest of the graph, and applies
-per-object writes back to it (D35).
+per-object writes back to it.
 
 ## What it is
 
-`robot_world` is a pure-Python store with no ROS at runtime (D30). This package
+`robot_world` is a pure-Python store with no ROS at runtime. This package
 is the small ROS-facing shell around it: it owns one `FileWorldStore` and
 answers the read question — *what does the world look like right now?* — with
 the store's own canonical JSON, plus three write services that mutate one
@@ -46,7 +46,7 @@ commit, in one of two cases, told apart by `error`:
   scene is left unchanged.
 - *Commit failed* — the atomic disk write failed (read-only or full disk):
   the change is held in the store's memory and re-written on the next
-  mutation (D23's dirty-flag design), so it is not lost, but `success=false`
+  mutation (the store's dirty-flag design), so it is not lost, but `success=false`
   means it is not yet durable.
 
 The handlers catch `(ValueError,
@@ -57,7 +57,7 @@ and never swallow anything else.
 ### Why a JSON string for the read, typed fields for the writes
 
 The read carries canonical JSON to stay a *thin adapter* rather than a second
-representation (D23). A typed read message (`WorldLocation[]` plus
+representation. A typed read message (`WorldLocation[]` plus
 `geometry_msgs/Pose`, an enum for `held_by`, a separate schema field) would
 drift from the document schema as it evolves: float64 rounds the store's
 floats, `held_by` needs a mapping that can rot, and the message schema forks the
@@ -71,7 +71,7 @@ The writes are the opposite case and correctly typed. A *whole-document* write
 would force perception to echo back the human-curated locations map,
 `start_location` and `start_column_height`, which it does not observe — a
 second representation again, or a merge step in the node. Per-object ops are
-naturally atomic (one mutation is one temp-file + `os.replace` commit, D23's
+naturally atomic (one mutation is one temp-file + `os.replace` commit, the store's
 "one batch = one write") and field-shaped, so they carry typed fields and
 `geometry_msgs/Pose`. `geometry_msgs/Pose` is byte-structurally identical to
 the store's `Pose` (three float64 position plus four float64 quaternion
@@ -93,7 +93,7 @@ snapshot that can go stale, because read and write share one store instance,
 and each store mutation commits to disk atomically in the same call. No file
 re-read happens after a write (it would be redundant). The residual
 cross-process race (a second process writing the same live file) is the
-documented "no cross-process lock" accepted gap in D23, and is a launch-time
+documented "no cross-process lock" accepted gap in the store, and is a launch-time
 concern, not this service's.
 
 ## Parameters
@@ -105,8 +105,8 @@ concern, not this service's.
 
 The node never invents a live-state path — a node must be told where the world
 lives, or it would silently create a second world. The store is opened **once**
-at startup (seeding a missing live file, or refusing a corrupt one loudly —
-D23); each request snapshots in-memory state.
+at startup (seeding a missing live file, or refusing a corrupt one loudly);
+each request snapshots in-memory state.
 
 ## Run
 

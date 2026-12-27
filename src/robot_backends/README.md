@@ -1,7 +1,7 @@
 # robot_backends
 
-Backend abstraction: **Mock | Sim (MuJoCo) | Real** behind one interface
-(decision D9). The brain never learns which backend it is driving.
+Backend abstraction: **Mock | Sim (MuJoCo) | Real** behind one interface.
+The brain never learns which backend it is driving.
 
 ## Contents
 - `interface.py` — `RobotBackend`: `reset()`, `get_observation()`,
@@ -9,13 +9,15 @@ Backend abstraction: **Mock | Sim (MuJoCo) | Real** behind one interface
   raises, it returns a success or an attributable failure.
 - `mock_world.py` — `MockWorld`, `ObjectSpec`, `RobotModel`, `default_world()`:
   immutable seed data (named locations, objects with poses, a crude reach and
-  column-travel model). No clock, no RNG. Since D23 the *scene* half comes
+  column-travel model). No clock, no RNG. The *scene* half comes
   from `robot_world`'s shipped seed **file**; `world_from_document()` /
   `world_to_document()` convert between the two.
 - `mock_backend.py` — `MockBackend`: the world model that runs the whole
   perceive → act → observe loop with no simulator and no hardware. The scene
   lives in a `robot_world.WorldStore`; the backend owns proprioception and the
   reach arithmetic.
+- `mujoco_backend.py` — `MuJoCoBackend`: the Sim backend. It loads the derived
+  MJCF in-process and reports the same observation shape as the Mock.
 
 ```python
 from robot_backends import MockBackend
@@ -33,15 +35,15 @@ Failures (`unknown_location`, `unknown_object`, `not_graspable`,
 `gripper_occupied`, `gripper_empty`, `out_of_reach`, `out_of_range`, ...) are
 validated **before** any mutation, so a refused skill leaves the world byte
 identical — the tests assert exactly that. Every one of them is a *backend
-refusal* in D17's sense ("can't be done"); the Mock never emits a safety event,
+refusal* ("can't be done"); the Mock never emits a safety event,
 which is the clamp layer's job. Closing on thin air or opening an already-open
 gripper are **successes** that report themselves via `grasped` in the returned
-observation (D19), not failures.
+observation, not failures.
 
 Pass your own `MockWorld` to test a different scene; `reset()` always returns
 to that seed world. Deterministic: the same world plus the same skills always
 produces the same observations — `MockBackend()` with no arguments **never
-writes a file** (D23; the only file it opens is `robot_world`'s read-only
+writes a file** (the only file it opens is `robot_world`'s read-only
 shipped seed), so that promise is unconditional.
 
 Persistence is opt-in. Hand it a file-backed store and the world outlives the
@@ -62,6 +64,5 @@ file still records as held is released where it lies. `reset()` re-reads the
 **seed file** and rewrites the live state from it. One skill is one atomic disk
 write.
 
-Status: Mock only. `SimBackend` (MuJoCo) and `RealBackend` are later features
-and must satisfy this same interface. See
-`docs/features/mock-skill-api/implementation.md`.
+Status: Mock and MuJoCo backends implement this interface. There is no Real
+backend yet. See `docs/design/spec.md`.

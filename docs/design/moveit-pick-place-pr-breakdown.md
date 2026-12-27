@@ -1,6 +1,9 @@
 # Roadmap — MoveIt pick-and-place (PROJECT.md step 5, second half): PR breakdown
 
-**Status:** not started. Recorded 2026-09-30 (D39). This is the manipulation
+**Status: landed.** Classical pick-and-place of one remote is in the sim.
+Current robot state lives in [`spec.md`](spec.md).
+
+**Historical note:** recorded 2026-09-30. This is the manipulation
 half of PROJECT.md step 5 (classical skills first, D22): stand up MoveIt 2
 motion planning + execution on the classical/real track so the brain can command
 a real pick-and-place of rigid objects — starting with the committed first

@@ -1,8 +1,8 @@
 # robot_safety
 
-The **dynamic-safety layer** (D4, mandatory from day one): it sits between
+The **dynamic-safety layer**: it sits between
 brain-issued skills and the backend and **clamps or aborts** them, returning a
-structured safety event (D17). Every *safety verdict* is a returned value —
+structured safety event. Every *safety verdict* is a returned value —
 nobody has to catch an exception to learn that a motion is unsafe. Exceptions
 are reserved for the other kind of problem: a caller passing the wrong type, or
 an injected collision guard breaking its protocol. See `SafetyLayer.filter`'s
@@ -75,7 +75,7 @@ because opening is the remedy for it.
 
 **Who calls it.** `robot_mcp`'s `SkillToolRouter` runs every skill tool call
 through `SafetyLayer.filter` before the backend sees it — the brain-facing seam
-(D21), where an abort becomes a `rejected` `SkillResult` and a clamp executes
+where an abort becomes a `rejected` `SkillResult` and a clamp executes
 the rewritten skill. It builds `SafetyState` from the backend's observation
 alone, because no backend in this workspace publishes e-stop, velocity or jaw
 force yet; those three checks are wired and reachable but cannot fire until one
@@ -83,4 +83,4 @@ does. Callers that bypass MCP are not gated today.
 
 Status: clamp/abort gate complete against Mock and wired into the MCP tool
 boundary. Real collision geometry and backend reachability refusal are separate
-features. See `docs/design/decisions.md` (D4, D17, D19, D21).
+features. See `docs/design/spec.md`.
