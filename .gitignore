@@ -35,3 +35,7 @@ src/mujoco_vendor/
 src/mujoco_ros2_control/
 src/mujoco/
 MUJOCO_LOG.TXT
+
+# generated simulation videos
+artifacts/
+*.mp4
