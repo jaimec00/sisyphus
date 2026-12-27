@@ -24,17 +24,14 @@ derived support pad outside all of them, and -- since issue #158 -- outside the
 **base** and **mast** bands by :data:`CORRIDOR_MARGIN`, so the plant's own
 lateral drift cannot push the base into a body the ideal path would have missed.
 
-**The arm band is translation-only.** The checks below are a pure ``y`` test:
-they model lateral *position* error but not *heading* error. The arms and
-gripper sit ~**0.35 m** forward of the base centre, so at the observed free-run
-heading error ``|dyaw| = 0.192 rad`` a jaw sweeps ~**0.066 m** laterally, while
-the shipped pads clear the arm envelope by only **0.026-0.036 m**. A passing
-nav pose can therefore graze a pad -- reproduced at ``dist = -0.0009 m``
-between ``world_support_4`` (the bowl's derived pad) and the right jaw (issue
-#158 red team, B1). The guard consequently does **not** prove the corridor is
-clear of the arms under heading error: issue **#159** owns the guard's heading
-term, and PR-C / **#154** owns the object and pad placement that has to clear
-it.
+**The arm band includes heading error** (issue **#159**). The arms and gripper
+sit :data:`ARM_FORWARD_OFFSET` (**0.35 m**) forward of the base centre, so a
+heading error of :data:`HEADING_ERROR` (``|dyaw| = 0.192 rad``, the observed
+free-run envelope) sweeps a jaw :data:`HEADING_SWEEP` (~**0.067 m**) laterally.
+The arm-band check therefore clears the exact envelope plus that sweep.
+The kitchen graspables and the pads derived from them sit
+just far enough off ``y = 0`` that every body in the arm z-band clears the
+heading-swept envelope.
 
 This file is the **fast, geometric** guard for that invariant (issue #152
 R2/R8): it needs no MuJoCo and no sim, so it always runs, and it holds the
@@ -64,10 +61,29 @@ from robot_world import default_seed_document, WorldDocument, WorldObject
 #: stop the base 0.264 m short of the kitchen goal.  This margin is therefore
 #: ~5x the measured free-run error (0.10 / 0.019), sized for ordinary run-to-run
 #: spread rather than for one observed endpoint.  It applies to the
-#: **base/mast** bands and the goal approach; the **arm** band is checked at its
-#: exact envelope (see :data:`ROBOT_ENVELOPES`).  A seed edit that re-tightens
-#: the corridor fails here instead of in a six-minute end-to-end run.
+#: **base/mast** bands and the goal approach.  The **arm** band keeps its exact
+#: envelope and adds the heading sweep in :data:`HEADING_SWEEP` (see
+#: :data:`ROBOT_ENVELOPES`).  A seed edit that re-tightens the corridor fails
+#: here instead of in a six-minute end-to-end run.
 CORRIDOR_MARGIN = 0.10
+
+#: Forward offset of the arms/jaws from the base centre, metres (issue #159).
+#: VERIFIED on the compiled model at the seed column height 0.30: the jaw
+#: bodies sit at ``x ~= 0.359``.  Heading error rotates this lever into a
+#: lateral displacement the old translation-only arm check ignored.
+ARM_FORWARD_OFFSET = 0.35
+
+#: Observed free-run heading-error envelope, radians (issue #159 / #158 B1).
+#: Across seven passing nav runs ``|dyaw|`` reached **0.192**; at the measured
+#: end pose ``(1.907, -0.003, dyaw -0.192)`` the right jaw grazed
+#: ``world_support_4`` at ``dist = -0.0009 m``.
+HEADING_ERROR = 0.192
+
+#: Lateral sweep of a jaw at :data:`ARM_FORWARD_OFFSET` over
+#: :data:`HEADING_ERROR`, metres: ``0.35 * sin(0.192) ~= 0.0668``.  Added to
+#: the arm band's exact half-width so the guard covers heading as well as
+#: translation.
+HEADING_SWEEP = ARM_FORWARD_OFFSET * math.sin(HEADING_ERROR)
 
 #: The x-range over which the corridor envelopes matter (R2): it covers the
 #: drive from the charger ``(0, 0)`` to the kitchen ``(2, 0)``.  0.5 m of slack
@@ -81,25 +97,16 @@ CORRIDOR_X = (-0.5, 2.5)
 #: #152 context §2, re-measured on the compiled model at the seed column height
 #: 0.30).  A body on the corridor must clear **every** box by its ``margin``.
 #:
-#: The base and mast bands carry :data:`CORRIDOR_MARGIN`; the arm band's margin
-#: is zero -- its exact envelope, and that envelope is **translation-only** (see
-#: the module docstring): heading error adds ~0.066 m at the arm's 0.35 m
-#: forward lever, which this band does not model (issue **#159**).
-#:
-#: The bodies that bind the arm band are the **derived support pads**, not the
-#: graspable objects: the pads clear the envelope by only 0.026-0.036 m
-#: (``world_support_4`` by 0.026 m), whereas giving the band a
-#: :data:`CORRIDOR_MARGIN`-style margin would require moving each object ~0.066 m
-#: further out.  Issue #158 M10 measured the per-arm IK ceilings: the objects
-#: are already at the edge of reach (``bowl_1``'s seed ``y = -0.44`` *is* its
-#: reach ceiling, and ``mug_1``/``plate_1`` are likewise past theirs), so that
-#: outward move is IK-infeasible while the objects stay graspable (M13), and
-#: pushing them out broke the arm tests.  Clearing the pads under heading error
-#: is therefore a placement problem for PR-C / **#154**, not a seed tweak here.
+#: The base and mast bands carry :data:`CORRIDOR_MARGIN`.  The arm band's
+#: margin is :data:`HEADING_SWEEP`: the exact envelope plus the lateral
+#: displacement heading error produces at the arm's 0.35 m forward lever
+#: (issue **#159**).  The bodies that bind the arm band are the **derived
+#: support pads**; the kitchen graspables (and therefore those pads) sit just
+#: far enough off the corridor that every pad clears the heading-swept band.
 ROBOT_ENVELOPES = (
     (0.15, 0.0, 0.115, CORRIDOR_MARGIN),     # base disc (r 0.15) + wheels
     (0.03, 0.115, 1.445, CORRIDOR_MARGIN),   # mast (fused into base_link)
-    (0.294, 0.94, 1.106, 0.0),               # arm links + jaws, exact envelope
+    (0.294, 0.94, 1.106, HEADING_SWEEP),     # arm links + jaws + heading sweep
 )
 
 #: The kitchen reference pose the charger->kitchen drive aims at (issue #158).
@@ -148,7 +155,9 @@ def _blockers(document):
     must clear every box in :data:`ROBOT_ENVELOPES` by that band's ``margin`` --
     a body whose ``|y|`` stays within ``half_width + margin`` while its z-span
     overlaps the envelope's is a blocker, so a body grazing the base band at
-    zero gap (the #158 regression) or merely closing on it fails here.
+    zero gap (the #158 regression) or merely closing on it fails here.  For
+    the arm band the margin is :data:`HEADING_SWEEP`, so a pad that clears
+    the exact envelope but sits inside the heading-swept jaw path fails too.
     """
     blocking = []
     for (name, x_lo, x_hi, y_lo, y_hi, z_lo, z_hi) in _boxes(document):
@@ -265,3 +274,39 @@ def test_the_corridor_guard_catches_a_body_on_the_path():
     blocking = _blockers(document)
     assert [name for name, _, _ in blocking] == ['blocker_1', 'world_support_0'], (
         blocking)
+
+
+def test_the_corridor_guard_catches_heading_sweep_into_the_arm_band():
+    """A pad that clears the translation-only arm envelope still fails heading.
+
+    Issue #159: the pre-heading seed parked the kitchen pads 0.026-0.036 m
+    outside the 0.294 m arm envelope, which a pure ``y`` test accepted, while
+    a 0.192 rad heading error swept a jaw ~0.067 m and grazed
+    ``world_support_4``.  Reconstructing those poses must fail this guard, or
+    the heading term is not actually in the check.
+    """
+    document = WorldDocument(
+        locations={'charger': Pose.from_xyz(0.0, 0.0, 0.0)},
+        start_location='charger',
+        objects=(
+            WorldObject(object_id='mug_1', label='mug',
+                        pose=Pose(position=Point(2.15, 0.45, 1.15))),
+            WorldObject(object_id='plate_1', label='plate',
+                        pose=Pose(position=Point(2.00, -0.48, 1.105))),
+            WorldObject(object_id='bowl_1', label='bowl',
+                        pose=Pose(position=Point(2.25, -0.44, 1.125))),
+        ),
+    )
+    blocking = _blockers(document)
+    names = [name for name, _, _ in blocking]
+    assert 'world_support_0' in names, blocking
+    assert 'world_support_1' in names, blocking
+    assert 'world_support_2' in names, blocking
+    # Translation-only clearance of the old pads: inner |y| 0.32-0.33 > 0.294.
+    surfaces = derived_support_surfaces(document)
+    arm_half = ROBOT_ENVELOPES[2][0]
+    for top_z, _cx, cy, half_extent in surfaces:
+        inner = abs(cy) - half_extent
+        assert inner > arm_half, (cy, half_extent, inner, arm_half)
+        assert inner < arm_half + HEADING_SWEEP, (
+            cy, half_extent, inner, arm_half, HEADING_SWEEP)

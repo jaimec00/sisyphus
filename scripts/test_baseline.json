@@ -5,7 +5,7 @@
     "robot_backends": 115,
     "robot_brain": 33,
     "robot_bringup": 21,
-    "robot_description": 103,
+    "robot_description": 104,
     "robot_mcp": 102,
     "robot_moveit": 70,
     "robot_moveit_config": 9,

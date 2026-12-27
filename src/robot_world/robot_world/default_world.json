@@ -63,7 +63,7 @@
       "pose": {
         "position": {
           "x": 2.15,
-          "y": 0.45,
+          "y": 0.481,
           "z": 1.15
         },
         "orientation": {
@@ -81,8 +81,8 @@
       "label": "plate",
       "pose": {
         "position": {
-          "x": 2.0,
-          "y": -0.48,
+          "x": 1.98,
+          "y": -0.511,
           "z": 1.105
         },
         "orientation": {
@@ -100,8 +100,8 @@
       "label": "bowl",
       "pose": {
         "position": {
-          "x": 2.25,
-          "y": -0.44,
+          "x": 2.19,
+          "y": -0.481,
           "z": 1.125
         },
         "orientation": {
