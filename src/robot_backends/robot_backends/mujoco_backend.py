@@ -75,24 +75,28 @@ the ABC's total contract; see :meth:`execute`.)
 gripper frame (jaw midpoint + upper-jaw orientation, R2) and solves for the
 five arm joints with :func:`~robot_backends.ik.solve_ik`; a pose the arm cannot
 reach (the solver's residual never falls below tolerance) is refused with
-``OUT_OF_REACH``, whose reason reuses :class:`~robot_backends.mock_world.RobotModel`
-so it stays semantically identical to the Mock's.  ``open_gripper`` /
+``OUT_OF_REACH``.  The reason distinguishes a target outside the
+``reach_radius`` envelope from an IK failure at a pose inside that sphere
+(issue #109).  ``open_gripper`` /
 ``close_gripper`` write the driven joint *and* its independent mirror (R5) and
 never refuse (D19 idempotence).  All three write qpos **and** the matching
 position actuators (servo hold) then ``mj_forward`` -- no ``mj_step`` (R4).
 
 **Skills (PR4).**  :meth:`execute` implements ``grasp`` and ``place``,
-mirroring :mod:`robot_backends.mock_backend`'s semantics *exactly* (same
-failure codes and reason strings, R3): the same validation order (unknown id ->
-not graspable -> already held -> gripper occupancy), the same left-first
-reach-aware side pick for ``grasp`` and the same non-reach-aware side pick for
-``place``.  The one deliberate difference is the **reach oracle**: the Mock
-tests a sphere of ``reach_radius`` around each shoulder, while the sim asks
+mirroring :mod:`robot_backends.mock_backend`'s semantics (same failure codes,
+R3): the same validation order (unknown id -> not graspable -> already held ->
+gripper occupancy), the same left-first reach-aware side pick for ``grasp``
+and the same non-reach-aware side pick for ``place``.  The one deliberate
+difference is the **reach oracle**: the Mock tests a sphere of
+``reach_radius`` around each shoulder, while the sim asks
 :func:`~robot_backends.ik.solve_ik` in **position-only mode** (R6) -- the
 ``move_gripper`` full-pose test is unsatisfiable for the seed objects, since
-the 5-DOF arm cannot hold an identity orientation there.  On grasp the object
-is attached by book-keeping (attach-on-close, R1) with the grasp offset
-(object pose in the gripper frame); :meth:`_carry_held_objects` re-writes the
+the 5-DOF arm cannot hold an identity orientation there.  An ``OUT_OF_REACH``
+reason therefore names the envelope when the target is outside it, and names
+IK non-convergence when the target is inside the sphere but the solver fails.
+On grasp the object is attached by book-keeping (attach-on-close, R1) with the
+grasp offset (object pose in the gripper frame); :meth:`_carry_held_objects`
+re-writes the
 held object's free-joint qpos to ``gripper_frame ∘ offset`` after every skill,
 exactly mirroring ``mock_backend._carry_held_objects``.  No ``mj_step`` on the
 skill path (R2); the geometry below stays a placeholder for roadmap #4's
@@ -713,7 +717,8 @@ class MuJoCoBackend(RobotBackend):
         upper-jaw orientation -- so a commanded pose and an observed pose can
         never disagree.  ``solve_ik`` returns ``None`` when no start converges,
         which is the honest reachability signal (R3): the skill is then refused
-        with ``OUT_OF_REACH`` and a Mock-shaped reason, and ``solve_ik``'s
+        with ``OUT_OF_REACH`` and a reason that matches the actual failure
+        (envelope miss vs IK non-convergence), and ``solve_ik``'s
         ``restore`` contract means the sim is untouched.  On success the five
         arm qpos slots and their position actuators are written to the solved
         values (servo hold) and ``mj_forward`` advances kinematics -- no
@@ -778,10 +783,11 @@ class MuJoCoBackend(RobotBackend):
     def _grasp(self, skill: Grasp) -> str | None:
         """Close a free gripper around a present, graspable, reachable object.
 
-        Mirrors :meth:`mock_backend.MockBackend._grasp` exactly (R3) -- the same
-        validation order, the same failure codes and reason strings -- except
-        that "reachable" means a **position-only IK solve** converges (R6), not
-        the Mock's sphere test.  On success the arm is driven to the object
+        Mirrors :meth:`mock_backend.MockBackend._grasp` (R3) -- the same
+        validation order and the same failure codes -- except that "reachable"
+        means a **position-only IK solve** converges (R6), and the
+        ``OUT_OF_REACH`` reason names IK non-convergence when the object is
+        inside the reach envelope.  On success the arm is driven to the object
         (servo-hold, as :meth:`_move_gripper`), the jaws close, and the object
         is attached by book-keeping (attach-on-close, R1): ``_held_object`` and
         the grasp offset (object pose in the gripper frame).  :meth:`execute`
@@ -826,10 +832,10 @@ class MuJoCoBackend(RobotBackend):
     def _place(self, skill: Place) -> str | None:
         """Put the held object down at a reachable pose and open the gripper.
 
-        Mirrors :meth:`mock_backend.MockBackend._place` exactly (R3): side pick
-        is non-reach-aware, an over-far target refuses ``OUT_OF_REACH``, and on
-        success the object's pose becomes *exactly* ``skill.pose`` (position and
-        orientation), the hold is cleared and the jaws open.
+        Mirrors :meth:`mock_backend.MockBackend._place` (R3): side pick
+        is non-reach-aware, an unreachable target refuses ``OUT_OF_REACH``, and
+        on success the object's pose becomes *exactly* ``skill.pose`` (position
+        and orientation), the hold is cleared and the jaws open.
         """
         side = self._resolve_holding_side(skill.side)
         held_id = self._held_object[side]
@@ -1017,9 +1023,9 @@ class MuJoCoBackend(RobotBackend):
         """Return the world-frame shoulder point of one arm (Mock's model).
 
         Reuses :class:`~robot_backends.mock_world.RobotModel` -- the shared
-        body-constants holder that reads the URDF -- so the refusal reason
-        below is semantically identical to the Mock's (R3).  The model ignores
-        base orientation, exactly as the Mock does.
+        body-constants holder that reads the URDF -- so envelope distances in
+        the refusal reason use the same shoulder frame as the Mock.  The model
+        ignores base orientation, exactly as the Mock does.
         """
         return self._robot.shoulder(
             self._base_pose(),
@@ -1027,13 +1033,24 @@ class MuJoCoBackend(RobotBackend):
             side)
 
     def _unreachable_reason(self, side: Side, target: Point, action: str) -> str:
-        """Return the Mock's exact ``OUT_OF_REACH`` reason text for ``target``."""
+        """Return an accurate ``OUT_OF_REACH`` reason for ``target``.
+
+        A target beyond ``reach_radius`` is an envelope miss and reuses the
+        Mock's distance wording.  The sim's reach oracle is IK, so a pose
+        inside that sphere can still fail to converge; that case must say IK
+        failed and must not claim the target is beyond the reach radius
+        (issue #109).
+        """
         distance = target.distance_to(self._shoulder(side))
         reach = self._robot.reach_radius
+        where = f'(robot is at {self._location!r})'
+        if distance > reach:
+            return (
+                f'cannot {action}: it is {distance:.2f} m from the {side.value} '
+                f'shoulder, beyond the {reach:.2f} m reach {where}')
         return (
-            f'cannot {action}: it is {distance:.2f} m from the {side.value} '
-            f'shoulder, beyond the {reach:.2f} m reach '
-            f'(robot is at {self._location!r})')
+            f'cannot {action}: IK failed to converge at {distance:.2f} m from '
+            f'the {side.value} shoulder {where}')
 
     def _arm_fk(
         self, side: Side, q: np.ndarray,
