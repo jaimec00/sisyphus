@@ -39,8 +39,8 @@ at z ~0.87), so one surface cannot serve them all: the kitchen trio even
 and ``bowl_1`` on the right's), so a single surface spanning them would cross
 y=0 and re-block the charger->kitchen drive. :func:`derived_support_surfaces`
 therefore returns **one pad per graspable object** -- centred under that object,
-top at the underside its pose implies (``z - vertical half-extent``) -- and
-:func:`collidable_world_bodies_xml` emits them as ``world_support_0``,
+top at the object's actual lowest point after applying ``pose.orientation`` --
+and :func:`collidable_world_bodies_xml` emits them as ``world_support_0``,
 ``world_support_1``, ... A caller that passes no ``support_surfaces`` still gets
 the single historical surface at :data:`SUPPORT_TOP_Z` (backward compatible).
 Each pad is kept clear of the navigation corridor and of the robot's own
@@ -75,6 +75,7 @@ at runtime" invariant (D30) intact.
 
 from __future__ import annotations
 
+import math
 from typing import Mapping
 
 from robot_world import WorldDocument, WorldObject
@@ -300,25 +301,69 @@ def _quat_attr(object_pose) -> str:
     return _fmt((q.w, q.x, q.y, q.z))
 
 
-def _vertical_half_extent(geom: PhysicalGeom) -> float:
-    """Return the distance from an object's centre down to its resting face.
+def _rotation_matrix(orientation) -> tuple:
+    """Return the 3x3 rotation matrix for a quaternion ``(x, y, z, w)``.
 
-    A BOX's vertical half-extent is its z half-size; a CYLINDER (z-aligned in
-    MuJoCo) rests on its flat end, so it is the half-height. Subtracting this
-    from a pose's ``z`` gives the surface top the object is resting on -- the
-    quantity :func:`derived_support_surfaces` groups by.
+    The quaternion is normalized first: :class:`~robot_skills.Quaternion`
+    rejects the zero quaternion but does not require unit length, and a
+    non-unit input would otherwise scale the object's axes.
     """
-    return geom.dims[2] if geom.kind == BOX else geom.dims[1]
+    norm = orientation.norm()
+    x = orientation.x / norm
+    y = orientation.y / norm
+    z = orientation.z / norm
+    w = orientation.w / norm
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    return (
+        (1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)),
+        (2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)),
+        (2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)),
+    )
+
+
+def _oriented_aabb_half_extents(geom: PhysicalGeom, orientation) -> tuple:
+    """Return world-frame AABB half-extents ``(hx, hy, hz)`` after orientation.
+
+    A BOX's world AABB is ``|R|`` times its body half-extents. A CYLINDER is
+    z-aligned in the body frame; its support along a world axis ``e`` is
+    ``radius * sqrt(1 - (axis·e)^2) + half_height * |axis·e|``, where ``axis``
+    is the rotated body z-axis (the third column of ``R``). Identity
+    orientation recovers the unrotated extents the historical derivation used.
+    """
+    rotation = _rotation_matrix(orientation)
+    if geom.kind == BOX:
+        hx, hy, hz = geom.dims
+        return (
+            (abs(rotation[0][0]) * hx + abs(rotation[0][1]) * hy
+             + abs(rotation[0][2]) * hz),
+            (abs(rotation[1][0]) * hx + abs(rotation[1][1]) * hy
+             + abs(rotation[1][2]) * hz),
+            (abs(rotation[2][0]) * hx + abs(rotation[2][1]) * hy
+             + abs(rotation[2][2]) * hz),
+        )
+    radius, half_height = geom.dims
+    axis_x, axis_y, axis_z = rotation[0][2], rotation[1][2], rotation[2][2]
+    return (
+        (radius * math.sqrt(max(0.0, 1.0 - axis_x * axis_x))
+         + half_height * abs(axis_x)),
+        (radius * math.sqrt(max(0.0, 1.0 - axis_y * axis_y))
+         + half_height * abs(axis_y)),
+        (radius * math.sqrt(max(0.0, 1.0 - axis_z * axis_z))
+         + half_height * abs(axis_z)),
+    )
 
 
 def derived_support_surfaces(document: WorldDocument) -> list:
     """Return the support pads a document's graspable objects imply (R1').
 
-    **One pad per graspable object** (no grouping): the pad's top is the surface
-    top the object's pose implies -- ``pose.z - vertical half-extent``, its
-    underside -- and its centre is the object's own ``(x, y)``, so the object
-    rests on *its own* pad. The half-extent is the object's horizontal footprint
-    (BOX: the larger of its x/y half-sizes; CYLINDER: its radius) plus
+    **One pad per graspable object** (no grouping): the pad's top is the
+    object's actual lowest point -- ``pose.z`` minus the world-frame vertical
+    AABB half-extent after applying ``pose.orientation`` -- and its centre is
+    the object's own ``(x, y)``, so the object rests on *its own* pad. The
+    half-extent is the object's oriented horizontal footprint (the larger of
+    its world-frame x/y AABB half-extents) plus
     :data:`DERIVED_HALF_EXTENT_MARGIN`, never less than
     :data:`DERIVED_MIN_HALF_EXTENT`.
 
@@ -340,12 +385,11 @@ def derived_support_surfaces(document: WorldDocument) -> list:
             continue
         geom = physical_geom_for_label(obj.label)
         position = obj.pose.position
-        if geom.kind == BOX:
-            footprint_half = max(geom.dims[0], geom.dims[1])
-        else:
-            footprint_half = geom.dims[0]
+        half_x, half_y, half_z = _oriented_aabb_half_extents(
+            geom, obj.pose.orientation)
+        footprint_half = max(half_x, half_y)
         surfaces.append((
-            position.z - _vertical_half_extent(geom),
+            position.z - half_z,
             position.x,
             position.y,
             max(DERIVED_MIN_HALF_EXTENT,
