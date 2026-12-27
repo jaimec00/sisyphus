@@ -46,49 +46,6 @@ def backend(request):
     return request.param()
 
 
-#: Why the three chore tests below cannot pass on their ``[mujoco]`` run yet.
-#: The coherent (off-corridor) counter sits at ``(2.15, 0.47, 0.40)``; the
-#: chore drops each object at counter-centre ``y + SIDE_BY_SIDE * k`` ->
-#: ``y = 0.47 / 0.62``, past the left arm's reach (``~0.44`` at ``x = 2.15``).
-#: Redesigning the chore's placement is PR-C, tracked in
-#: ``jaimec00/sisyphus#154``.
-UNREACHABLE_CHORE_XFAIL_REASON = (
-    'The coherent counter is off-corridor (2.15, 0.47, 0.40); the chore drops '
-    'at counter-centre y + SIDE_BY_SIDE*k -> y=0.47/0.62, beyond the left '
-    "arm's reach (~0.44 at x=2.15). Placement redesign is PR-C: "
-    'jaimec00/sisyphus#154.')
-
-
-@pytest.fixture(autouse=True)
-def _xfail_the_mujoco_chore(request):
-    """Strictly xfail the marked chore tests' ``[mujoco]`` parameterisation.
-
-    ``backend`` is a *shared* two-parameter fixture: the other tests in this
-    module pass on MuJoCo, so the fixture parameter cannot be marked (that
-    would xfail-strict those passing tests).  Instead the three chore tests
-    carry ``@pytest.mark.xfail_unreachable_chore``, and this autouse fixture
-    adds the strict xfail **only** to a marked node running the MuJoCo backend.
-
-    ``raises=(AssertionError, ExceptionGroup)`` keeps the expectation precise.
-    The chore drops past the left arm's reach, so the marked run fails on a
-    plain assertion -- but an assertion raised *inside* ``connected(...)``'s
-    ``async with`` (which wraps the body in a task group) surfaces as an
-    ``ExceptionGroup`` at the context exit, so both forms are accepted.  A
-    bare exception that is neither still reports as a real failure rather than
-    being hidden.
-    """
-    if request.node.get_closest_marker('xfail_unreachable_chore') is None:
-        return
-    if 'backend' not in request.fixturenames:
-        return
-    if not isinstance(request.getfixturevalue('backend'), MuJoCoBackend):
-        return
-    request.node.add_marker(pytest.mark.xfail(
-        strict=True,
-        raises=(AssertionError, ExceptionGroup),
-        reason=UNREACHABLE_CHORE_XFAIL_REASON))
-
-
 #: Where the chore happens, and where the clutter goes.  Both are names the
 #: agent reads out of ``known_locations``; only the choice between them is a
 #: decision, which is exactly the decision the LLM would be making.
@@ -110,7 +67,11 @@ DROP_CLEARANCE = 0.10
 #: How far to the side of the previous drop to put the next object down.  The
 #: Mock has no collision model, so stacking two rigid bodies at one point would
 #: "work" -- and would be neither what the prompt teaches nor what a Sim
-#: backend would tolerate.
+#: backend would tolerate.  The offset runs along the counter's ``x``, not
+#: ``y``: the shipped counter sits at ``(2.15, 0.62, 0.40)``, and from the
+#: kitchen stand the left arm only reaches the near strip (``y <= 0.46`` at
+#: ``x = 2.15``).  A ``+y`` step of this size from the near edge would walk
+#: the second drop off that strip.
 SIDE_BY_SIDE = 0.15
 
 #: The counter's vertical half-extent (full height 0.90, mirroring
@@ -131,6 +92,13 @@ COUNTER_HALF_HEIGHT = 0.45
 #: must not shape the world's counter with a number that is not the counter's
 #: own (the keep-out test below is the one that needs it).
 COUNTER_HALF_WIDTH = 0.30
+
+#: How far in from the counter's near edge to release a carried object, so the
+#: drop sits on the top rather than balanced on the rim.  An observation
+#: reports the counter's centre; the near-edge ``y`` is that centre minus
+#: :data:`COUNTER_HALF_WIDTH` plus this inset (``0.62 - 0.30 + 0.08 = 0.40``
+#: on the shipped seed).
+NEAR_EDGE_MARGIN = 0.08
 
 #: The travel range the shipped safety limits allow.
 COLUMN = SafetyLimits.defaults().column
@@ -158,29 +126,54 @@ def clutter(observation: dict) -> list[dict]:
     return sorted(nearby, key=lambda item: _distance(item['pose']['position'], base))
 
 
-def support_pose(observation: dict, label: str = 'counter', offset_y: float = 0.0) -> dict:
+def support_pose(observation: dict, label: str = 'counter', offset_x: float = 0.0) -> dict:
     """Return a pose just above the nearest surface labelled ``label``.
 
     The answer to "``place`` wants metric coordinates and I am an LLM": derive
     them from a pose already in the observation instead of inventing numbers.
-    ``offset_y`` slides the spot along the surface, which is how a second
+    ``offset_x`` slides the spot along the surface, which is how a second
     object gets put down *beside* the first rather than on top of it.
 
     An observation reports the furniture's **centre**, so the release height is
     the centre plus its half-height (just above the counter's **top**) plus
     ``DROP_CLEARANCE`` -- dropping at the centre would put the object inside
-    the counter.
+    the counter.  The drop itself sits on the **near edge**, inset by
+    :data:`NEAR_EDGE_MARGIN`: the shipped counter is off-corridor at
+    ``(2.15, 0.62, 0.40)``, and its centre is past the left arm's reach from
+    the kitchen stand.
     """
     base = observation['robot']['pose']['position']
     surfaces = [item for item in observation['objects'] if item['label'] == label]
     assert surfaces, f'no {label!r} in the scene to put anything on'
     nearest = min(surfaces, key=lambda item: _distance(item['pose']['position'], base))
     spot = nearest['pose']['position']
+    # The near edge is the side of the counter facing the robot.  Kitchen is
+    # at y = 0 and the counter at y = 0.62, so that is the smaller-y rim.
+    if base['y'] <= spot['y']:
+        near_y = spot['y'] - COUNTER_HALF_WIDTH + NEAR_EDGE_MARGIN
+    else:
+        near_y = spot['y'] + COUNTER_HALF_WIDTH - NEAR_EDGE_MARGIN
     return Pose.from_xyz(
-        spot['x'],
-        spot['y'] + offset_y,
+        spot['x'] + offset_x,
+        near_y,
         spot['z'] + COUNTER_HALF_HEIGHT + DROP_CLEARANCE,
     ).to_dict()
+
+
+def _side_by_side_offset(observation: dict, already_placed: int) -> float:
+    """Return the ``x`` slide that puts drop ``already_placed`` beside the last.
+
+    The slide runs toward the robot so a later drop stays on the reachable
+    near strip: from the kitchen stand at ``x = 2.0``, a ``+x`` step from the
+    counter centre would put the second object past the left arm's reach.
+    """
+    if already_placed == 0:
+        return 0.0
+    base = observation['robot']['pose']['position']
+    surfaces = [item for item in observation['objects'] if item['label'] == 'counter']
+    nearest = min(surfaces, key=lambda item: _distance(item['pose']['position'], base))
+    toward_robot = -1.0 if base['x'] <= nearest['pose']['position']['x'] else 1.0
+    return toward_robot * already_placed * SIDE_BY_SIDE
 
 
 async def call(client, name: str, arguments: dict | None = None) -> dict:
@@ -219,7 +212,9 @@ async def clear_the_table(client, place_pose=None) -> dict[str, dict]:
         carried = await call(client, 'navigate_to', {'location': KITCHEN})
         assert carried['status'] == 'ok', carried['reason']
         pose = (
-            support_pose(carried['observation'], offset_y=len(put_away) * SIDE_BY_SIDE)
+            support_pose(
+                carried['observation'],
+                offset_x=_side_by_side_offset(carried['observation'], len(put_away)))
             if place_pose is None else place_pose)
         placed = await call(client, 'place', {'pose': pose})
         assert placed['status'] == 'ok', placed['reason']
@@ -227,7 +222,6 @@ async def clear_the_table(client, place_pose=None) -> dict[str, dict]:
     raise AssertionError(f'the loop did not terminate in {MAX_STEPS} rounds: {put_away}')
 
 
-@pytest.mark.xfail_unreachable_chore
 async def test_clear_the_table_end_to_end_over_mcp(backend):
     """The milestone: perceive, then navigate/grasp/place until nothing is left.
 
@@ -286,7 +280,6 @@ async def test_every_step_of_the_run_is_readable_back_as_a_skill_result(backend)
     assert rebuilt.to_dict() == grasped
 
 
-@pytest.mark.xfail_unreachable_chore
 async def test_a_place_from_too_far_away_is_a_refusal_the_loop_recovers_from(backend):
     """The mistake an agent actually makes: place before walking over.
 
@@ -320,7 +313,6 @@ async def test_a_place_from_too_far_away_is_a_refusal_the_loop_recovers_from(bac
     assert placed['observation']['objects'] != refused['observation']['objects']
 
 
-@pytest.mark.xfail_unreachable_chore
 async def test_the_default_server_clamps_a_column_command_mid_run(backend):
     """Safety is in the milestone path, with nothing injected to put it there.
 
