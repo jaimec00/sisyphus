@@ -67,9 +67,12 @@ ros-jazzy-joint-trajectory-controller = ">=4.40.0,<5"
 # NOT added: the SRDF is hand-authored (R9).
 
 [tasks]
-# Ensure the vcs-imported MuJoCo 3.12 checkout is invisible to colcon for every
-# verb (see the note before `build`).  Idempotent; a no-op before `vcs import`.
-ensure-mujoco-ignore = "[ -d src/mujoco ] && touch src/mujoco/COLCON_IGNORE || true"
+# Hide two vcs-imported trees from colcon. Upstream MuJoCo is only a
+# FetchContent source (see the note before `build`). The dfki-ric examples
+# package downloads Unitree and Franka assets at configure time, and nothing
+# in this workspace depends on it; a failed download has aborted CI builds.
+# Idempotent; a no-op before `vcs import`.
+ensure-mujoco-ignore = "bash -c '[ -d src/mujoco ] && touch src/mujoco/COLCON_IGNORE || true; [ -d src/mujoco_ros2_control/mujoco_ros2_control_examples ] && touch src/mujoco_ros2_control/mujoco_ros2_control_examples/COLCON_IGNORE || true'"
 # colcon does NOT expand the repo-root colcon_defaults.yaml on its own
 # (verified PR2/issue #124: COLCON_DEFAULTS_FILE is set but the build:/
 # package: cmake-args are not applied, BUILD_TESTING stays ON).  So the
@@ -120,6 +123,9 @@ build = { cmd = "colcon build --symlink-install --cmake-args -DBUILD_TESTING=OFF
 # runs colcon (plus the workspace-tooling suite), surfaces every result, and
 # fails if any package produced no tests -- see scripts/check_test_integrity.py.
 test = { cmd = "python scripts/check_test_integrity.py", depends-on = ["ensure-mujoco-ignore"] }
+# Full stack: Nav2 drives, MoveIt execution, grasp, and pick-and-place.
+# The default `test` task deselects these (`@pytest.mark.nightly`).
+test-nightly = { cmd = "python scripts/check_test_integrity.py --tier full", depends-on = ["ensure-mujoco-ignore"] }
 # Re-read the results already in build/ without re-running anything.
 test-audit = "python scripts/check_test_integrity.py --audit-only"
 # Boot the MCP server through the deployed launcher and speak MCP to it. This

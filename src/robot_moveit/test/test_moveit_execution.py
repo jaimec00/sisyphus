@@ -58,6 +58,10 @@ import time
 
 import pytest
 
+# Full MoveIt execution stack. Deselected by `pixi run test`; run with
+# `pixi run test-nightly`.
+pytestmark = pytest.mark.nightly
+
 #: Base ROS domain for this suite (in use: 112,113,115,116,117,118,119,121,131;
 #: 120 is this suite's nominal slot). The value actually used is derived per
 #: run -- ``base + (pid % PYTEST_DOMAIN_PID_SPAN)`` -- so two concurrent

@@ -31,6 +31,8 @@ import subprocess
 import threading
 import time
 
+import pytest
+
 # rclpy / tf2_ros / urdf_parser_py are imported lazily (inside the tests) so
 # that collecting this module never requires a ROS runtime; a gap in the test
 # env shows up as the failing test rather than the whole collection pass.
@@ -219,6 +221,7 @@ def _collect_tf(domain, timeout_s, deadline_exit):
         # The process exits immediately after the test, so the cost is nil.
 
 
+@pytest.mark.nightly
 def test_bringup_publishes_complete_rooted_tf():
     """The bringup launch runs and RSP publishes the full, correct tree.
 

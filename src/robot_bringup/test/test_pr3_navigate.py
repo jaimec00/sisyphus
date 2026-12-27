@@ -60,6 +60,10 @@ import time
 
 import pytest
 
+# Full semantic-nav stack. Deselected by `pixi run test`; run with
+# `pixi run test-nightly`.
+pytestmark = pytest.mark.nightly
+
 #: A base ROS domain of this suite's own.  ``test_pr2_navigate.py`` uses
 #: 124 (open-loop) through 127 (its convergence probe); PR3 starts at 128 and
 #: each probe gets its own domain so the two launches in one process never

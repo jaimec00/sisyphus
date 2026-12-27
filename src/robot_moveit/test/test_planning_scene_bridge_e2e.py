@@ -35,6 +35,8 @@ import tempfile
 import threading
 import time
 
+import pytest
+
 #: Private ROS domain (112 tf_tree, 113 mujoco, 115 world_write, 117
 #: world_launch, 118 move_group): this stack runs three long-lived nodes.
 BRIDGE_E2E_DOMAIN_ID = '119'
@@ -123,6 +125,7 @@ def _terminate_group(process, group):
             pass
 
 
+@pytest.mark.nightly
 def test_seed_objects_appear_in_the_planning_scene():
     """E2E: launch the stack and poll until move_group holds the seed objects.
 

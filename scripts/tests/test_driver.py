@@ -59,6 +59,10 @@ class FakeWorkspace:
         self.commands = []
 
         self._delete = guard.delete_result_files
+        # A surrounding `ALLOW_TEST_DECREASE=1 pixi run test` must not leak
+        # into these tests: the ratchet cases assert that a shrink fails
+        # unless *this* test grants the decrease.
+        monkeypatch.delenv(guard.ALLOW_DECREASE_ENV, raising=False)
         monkeypatch.setattr(guard, '_run', self._fake_run)
         monkeypatch.setattr(guard, 'run_tooling_tests', self._fake_tooling)
         monkeypatch.setattr(
@@ -83,8 +87,9 @@ class FakeWorkspace:
                                  skipped=self.skips.get(package, 0))
         return self.rc[stage]
 
-    def _fake_tooling(self, repo_root, build_base):
+    def _fake_tooling(self, repo_root, build_base, tier='fast'):
         self.events.append(TOOLING)
+        self.tooling_tier = tier
         if self.tooling_produces is not None:
             write_result(build_base, guard.TOOLING_PACKAGE,
                          tests=self.tooling_produces)
@@ -309,6 +314,33 @@ def test_a_bad_source_dir_fails_before_anything_is_run(workspace):
 
     assert exc.value.code != 0
     assert workspace.events == []
+
+
+def test_the_fast_tier_deselects_nightly_tests(workspace):
+    """The pull-request gate must not launch the ROS stack suites."""
+    workspace.main()
+
+    test_cmd = workspace.command(COLCON_TEST)
+    assert '--pytest-args' in test_cmd
+    pytest_args = test_cmd[test_cmd.index('--pytest-args') + 1:]
+    assert '-m' in pytest_args
+    assert pytest_args[pytest_args.index('-m') + 1] == 'not nightly'
+    assert workspace.tooling_tier == 'fast'
+
+
+def test_the_full_tier_runs_nightly_tests_against_its_own_baseline(
+        workspace, tmp_path):
+    """A full run must not deselect the stack tests, or ratchet the fast floor."""
+    baseline = tmp_path / 'full.json'
+    baseline.write_text('{"packages": {"robot_a": 5, "robot_b": 7}}\n')
+
+    rc = workspace.main('--tier', 'full', '--baseline', str(baseline))
+
+    assert rc == 0
+    test_cmd = workspace.command(COLCON_TEST)
+    pytest_args = test_cmd[test_cmd.index('--pytest-args') + 1:]
+    assert 'not nightly' not in pytest_args
+    assert workspace.tooling_tier == 'full'
 
 
 def test_a_missing_command_is_an_error_not_a_traceback(capsys):

@@ -424,6 +424,7 @@ def _position_controller_joint_order():
                 [POSITION_CONTROLLER]['ros__parameters']['joints'])
 
 
+@pytest.mark.nightly
 def test_joint_command_moves_sim_state():
     """End-to-end: sim spawns, ros2_control loads, a joint command moves state.
 
@@ -602,6 +603,7 @@ def _jaw_limits():
     return limits
 
 
+@pytest.mark.nightly
 def test_gripper_jaws_track_a_full_range_command():
     """End-to-end: the driven jaws track a full-range command, monotone, no jam.
 

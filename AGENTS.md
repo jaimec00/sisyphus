@@ -26,7 +26,8 @@ The environment is pixi with RoboStack (`robostack-jazzy`). Work inside
 pixi install
 vcs import src < robot.repos   # when the vendored sources are missing
 pixi run build                 # colcon build --symlink-install
-pixi run test                  # colcon test + results
+pixi run test                  # fast suite (PR gate)
+pixi run test-nightly          # also Nav2 / MoveIt / bringup stack launches
 ```
 
 Python (rclpy) is the primary language. C++ is reserved for a custom

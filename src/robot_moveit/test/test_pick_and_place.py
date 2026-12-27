@@ -396,6 +396,7 @@ def _stage_report(result):
         for name, ok, detail in result.stages)
 
 
+@pytest.mark.nightly
 def test_action_succeeds_with_every_verdict(observation):
     """Acceptance 1: the public action reports a complete, verified pick-place."""
     result = observation['result']
@@ -431,6 +432,7 @@ def test_action_succeeds_with_every_verdict(observation):
              result.jaw_angle, observation['seconds'], result.message))
 
 
+@pytest.mark.nightly
 def test_placed_object_is_at_the_target_pose_in_the_sim(observation):
     """Acceptance 1/2: the sim's own object pose is at the hand-off target."""
     final_pose = observation['final_object']
@@ -466,6 +468,7 @@ def test_placed_object_is_at_the_target_pose_in_the_sim(observation):
         % (reported, final_pose))
 
 
+@pytest.mark.nightly
 def test_gripper_is_open_after_placement(observation):
     """Acceptance 2: the jaws are open -- read independently from /joint_states."""
     angle = observation['jaw_angle']
@@ -482,6 +485,7 @@ def test_gripper_is_open_after_placement(observation):
         % (observation['result'].jaw_angle, angle))
 
 
+@pytest.mark.nightly
 def test_carry_tracking_is_measured_from_the_sim(observation):
     """Acceptance 2: during the carry the object tracked the gripper (no drop).
 
@@ -536,6 +540,7 @@ def test_carry_tracking_is_measured_from_the_sim(observation):
         % (displacement, MIN_CARRY_DISPLACEMENT_M))
 
 
+@pytest.mark.nightly
 def test_action_publishes_stage_feedback(observation):
     """R-C4: the node publishes a Feedback update for each stage."""
     stages = observation['stages']
@@ -550,6 +555,7 @@ def test_action_publishes_stage_feedback(observation):
         'no lower_* feedback was published; got %r' % stages)
 
 
+@pytest.mark.nightly
 def test_no_attach_or_equality_in_the_pick_and_place_path(observation):
     """Acceptance 3: no attach-on-close anywhere -- read off run artifacts."""
     assert os.path.exists(DERIVED_MJCF), (
@@ -593,6 +599,7 @@ def test_no_attach_or_equality_in_the_pick_and_place_path(observation):
         % sorted(observation['attached_after']))
 
 
+@pytest.mark.nightly
 def test_planning_scene_is_restored_after_the_pick_and_place(observation):
     """R-C1: the exclusion is temporary -- the object is mirrored again after."""
     assert gs.OBJECT_ID in observation['scene_ids_after'], (

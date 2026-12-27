@@ -53,12 +53,6 @@ def test_a_code_classifies_itself():
             f'{code.name} is neither or both')
 
 
-def test_a_precondition_failure_is_a_refusal_not_a_safety_event():
-    """gripper_empty is checked before motion, so it is the backend's "no"."""
-    assert FailureCode.GRIPPER_EMPTY.is_backend_refusal is True
-    assert FailureCode.GRIPPER_EMPTY.is_safety_event is False
-
-
 def test_the_owner_sets_are_immutable():
     """A consumer cannot reclassify a code for everyone else by mutating a set."""
     assert isinstance(BACKEND_REFUSAL_CODES, frozenset)

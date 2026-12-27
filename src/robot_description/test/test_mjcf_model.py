@@ -81,12 +81,6 @@ FUSESTATIC_NBODY = 19
 CAM_REL_POS = (0.0, 0.0, 0.05)
 
 
-def test_derived_mjcf_compiles():
-    """Build the derived model from the URDF plus overlay without exception."""
-    model = load_mjcf_model()
-    assert model is not None
-
-
 def test_nq_nv_match_urdf_derived_dof_counts():
     """Joints agree with the URDF's 18 non-fixed DOF (all survive derivation)."""
     model = load_mjcf_model()

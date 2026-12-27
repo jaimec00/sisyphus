@@ -60,6 +60,8 @@ import subprocess
 import threading
 import time
 
+import pytest
+
 #: A ROS domain of this suite's own (112 tf_tree, 113 mujoco, 115 world_write,
 #: 117 world_launch, 119 bridge_e2e): move_group is long-lived, so it must not
 #: collide with anything else on the machine.
@@ -180,6 +182,7 @@ def _terminate_group(process, group):
             pass
 
 
+@pytest.mark.nightly
 def test_move_group_starts_and_loads_arm_groups():
     """E2E: launch move_group headless and prove the R2 groups are loaded.
 
@@ -362,6 +365,7 @@ class _MoveGroupProbe:
         return future.result()
 
 
+@pytest.mark.nightly
 def test_move_group_planner_config_resolves():
     """R-fix3: the default_planner_config names resolve on the param server.
 
@@ -510,6 +514,7 @@ def _format_contacts(response):
     return lines
 
 
+@pytest.mark.nightly
 def test_move_group_neutral_pose_is_collision_free():
     """R-fix2 (extended by R2): the neutral (all-zeros) arm pose is collision free.
 
@@ -556,6 +561,7 @@ def test_move_group_neutral_pose_is_collision_free():
                 '(%d):\n%s' % (group, len(contacts), '\n'.join(contacts)))
 
 
+@pytest.mark.nightly
 def test_move_group_can_plan_for_an_arm():
     """BLOCK 1 end-to-end: a plan request succeeds and returns a trajectory.
 

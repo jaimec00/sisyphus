@@ -40,6 +40,8 @@ import tempfile
 import threading
 import time
 
+import pytest
+
 #: A ROS domain of this suite's own (112 tf_tree, 113 mujoco, 115 world_write,
 #: 117 world_launch in robot_bringup).
 NAV_DOMAIN_ID = '121'
@@ -209,6 +211,7 @@ def _write_world_file(path):
     write_document(path, default_seed_document())
 
 
+@pytest.mark.nightly
 def test_nav_localization_under_launch():
     """Acceptance: launch headless and assert the TF tree, /map, and ACTIVE.
 
