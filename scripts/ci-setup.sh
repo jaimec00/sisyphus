@@ -160,6 +160,8 @@ build_workspace() {
   export AR=llvm-ar
 
   log "building workspace with clang and lld"
+  # Also hides mujoco_ros2_control_examples, whose configure step downloads
+  # upstream assets and has failed CI when that download flakes.
   pixi run --frozen ensure-mujoco-ignore
   # Flags match pixi.toml's `build` task, plus the linker and FetchContent
   # overrides a clean clang/MuJoCo build needs. Extra args cannot be appended
