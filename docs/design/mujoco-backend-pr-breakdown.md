@@ -1,7 +1,10 @@
 # Roadmap #4 — MuJoCo RobotBackend (Mock → Sim swap): PR breakdown
 
-**Status:** not started. Recorded 2026-09-04 (D34). Canonical next step now that
-the URDF/MJCF body (roadmap #5, PR1–PR8b) is complete and merged.
+**Status: landed.** `MuJoCoBackend` implements the Sim half of the backend
+interface. Current robot state lives in [`spec.md`](spec.md).
+
+**Historical note:** recorded 2026-09-04, after the URDF/MJCF body
+(roadmap #5, PR1–PR8b) was complete and merged.
 
 **Decided (D34):** the `MuJoCoBackend` drives the sim **in-process** via the
 Python `mujoco` binding (conda `mujoco >=3.12,<4`, already in `pixi.toml`),

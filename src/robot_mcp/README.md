@@ -5,8 +5,9 @@ by tool calls alone: perceive with `get_observation`, act with one tool per
 skill, read the returned scene, decide the next call.
 
 Pure Python over the official MCP SDK (`mcp >= 2.0`), stdio transport, backed by
-`MockBackend` — **no ROS graph is required to run or test it** (enforced by
-`test/test_no_ros_runtime.py`), and no simulator or hardware either.
+`MockBackend` by default (`--backend mujoco` hosts the MuJoCo backend) —
+**no ROS graph is required to run or test it** (enforced by
+`test/test_no_ros_runtime.py`).
 
 ## Contents
 - `schemas.py` — JSON Schemas derived from the skill dataclasses. Nothing is
@@ -45,7 +46,7 @@ exist) comes back with `isError`, carrying the seam's own message.
 ## The safety gate
 
 Every **skill** tool call passes through `robot_safety.SafetyLayer` before the
-backend sees it (D4/D17, invariant 3). The verdict is taken inside the router's
+backend sees it (invariant 3). The verdict is taken inside the router's
 lock, against an observation sampled inside that same lock, so nothing can move
 the world between "judged" and "executed". `get_observation` and `reset` do not
 go through it — they command no motion.
@@ -149,7 +150,7 @@ No `env` block: the path is discovered, not configured.
 ### Where the world lives
 
 By default the world is **in memory**: it starts from the shipped demo
-apartment and dies with the process, which is the pre-D23 behaviour and stays
+apartment and dies with the process, which stays
 the default so the documented command never writes to disk behind your back.
 
 | option | env var | meaning |
@@ -193,7 +194,7 @@ async with Client(build_server(backend)) as client:          # no transport
 ```
 
 `build_server` takes any `RobotBackend`, so the same server will front a Sim or
-Real backend later (D9) with no change here; a fresh `MockBackend` is the
+Real backend later with no change here; a fresh `MockBackend` is the
 default. One server owns one backend for its lifetime, and `reset` is the only
 way back to the seed world.
 
@@ -202,7 +203,7 @@ way back to the seed world.
 **No max-steps, no chore timeout, no stuck-detection, no one-task-at-a-time.**
 `PROJECT.md` §"System topology" is explicit that these live server-side, below
 the tool boundary, "never trusted to the LLM" — and they are **not built**.
-They are the deferred D16 items, and this package ships none of them. What
+They are unbuilt, and this package ships none of them. What
 exists today is not equivalent:
 
 - the only step bound is a sentence in the agent's prompt (`robot_brain`'s
@@ -225,5 +226,5 @@ there is no in-flight command to cancel. Giving the agent a cancel tool would
 require an async execution model, which is a design decision this package does
 not get to make (see the issue's out-of-scope list). The safety layer's e-stop
 check runs on every call, but nothing in this repo can engage the line yet — an
-e-stop the *agent* could trip would be the wrong shape anyway (D21: enforcement
-lives below the tool boundary, never in the LLM's hands).
+e-stop the *agent* could trip would be the wrong shape anyway: enforcement
+lives below the tool boundary.

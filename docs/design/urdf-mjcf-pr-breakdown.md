@@ -1,16 +1,19 @@
 # Roadmap #5 — URDF/MJCF robot body: PR breakdown
 
-**Status:** in progress. **PR1 is DONE** — merged as PR #62 (closes #61), ratified
-as **D27**. **PR2 is DONE** — closes #65, ratified as **D29**. **PR3 is DONE** —
-closes #73, ratified as **D31**. PR3.5–PR7 are not yet filed as issues.
+**Status: landed.** The URDF/MJCF body (base, column, arms, grippers, head
+camera, MJCF) is in `robot_description`. Current robot state lives in
+[`spec.md`](spec.md).
+
+**Historical note:** PR1 merged as PR #62 (closes #61). PR2 closes #65. PR3
+closes #73. Later PRs in this breakdown also landed.
 **Decided:** URDF-as-source (Jaime, 2026-08-12). URDF/Xacro is canonical for
 kinematics/geometry; MJCF carries a thin sim-only physics layer on top;
 `RobotModel`'s constants are *read from* the URDF, not hardcoded.
 **Hardware lineage:** the base/column/arm/gripper/camera picks and the crib
 targets (XLeRobot, Nori Bot, `so101_ros2`) live in
-[`spec.md`](spec.md) and are governed by [`decisions.md`](decisions.md) **D26** —
-this doc does not restate them. What it owns is the **roadmap**: how that body
-gets built, in what order, and what proves each step.
+[`spec.md`](spec.md). This doc does not restate them. What it owns is the
+**roadmap**: how that body gets built, in what order, and what proves each
+step.
 
 ## Ground truth this must preserve
 `RobotModel` lives in `src/robot_backends/robot_backends/mock_world.py`. The 7

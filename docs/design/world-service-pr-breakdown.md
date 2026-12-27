@@ -1,6 +1,9 @@
 # Roadmap — ROS 2 world-state query service (PROJECT.md step 4): PR breakdown
 
-**Status:** not started. Recorded 2026-09-19 (D35). This is PROJECT.md step 4:
+**Status: landed.** `robot_world_ros` exposes the world store on the ROS 2
+graph. Current robot state lives in [`spec.md`](spec.md).
+
+**Historical note:** recorded 2026-09-19. This is PROJECT.md step 4:
 wrap `robot_world` in a ROS 2 query service so perception (invariant 4) can
 write into it and ROS 2 nodes can read it.
 

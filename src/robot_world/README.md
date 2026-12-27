@@ -1,6 +1,6 @@
 # robot_world
 
-The **world-state store** (D23): the map (named locations) and the object
+The **world-state store**: the map (named locations) and the object
 registry (id, label, pose, graspable, held-by), queried through one small
 surface and persisted as **JSON** so the world survives a process restart.
 
@@ -13,7 +13,7 @@ arithmetic, gripper book-keeping and refusal codes stay in the backend.
 ## Contents
 - `document.py` — `WorldDocument` / `WorldObject`: the one JSON schema both
   world files are written in, stamped with its **own** `world_schema_version`
-  (independent of the skill API's D18 `SCHEMA_VERSION`). Parsing reuses
+  (independent of the skill API's `SCHEMA_VERSION`). Parsing reuses
   `robot_skills.serialization`, so it is strict in the same way: unknown keys,
   missing keys and wrong types all raise.
 - `storage.py` — reading, and **atomic** writing (temp file in the target's own
@@ -61,6 +61,5 @@ world is asked for explicitly — `MockBackend(store=FileWorldStore(path))`, or
   durable against a power cut with a dirty page cache.
 - **No cross-process locking.** Two processes on one live file race on
   `os.replace`: last writer wins (no corruption, a possibly lost update). The
-  deployment model is a single robot-side service doing one task at a time
-  (D16/D21).
+  deployment model is a single robot-side service doing one task at a time.
 - **The map is read-only.** No skill adds or removes a location yet.
