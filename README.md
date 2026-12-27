@@ -48,7 +48,8 @@ the tests that grew it, while *lowering* one is deliberate
 the last run's results, with their age, without re-running anything — it never
 writes.
 
-Tests run on CI.
+Tests run on CI: GitHub Actions installs the stack and runs `pixi run test`
+(`.github/workflows/test.yml`).
 
 ## License
 MIT — see [`LICENSE`](LICENSE).
