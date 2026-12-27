@@ -37,5 +37,5 @@ jobs:
 
       - name: Test
         run: |
-          source install/setup.bash
-          pixi run test
+          pixi run ensure-mujoco-ignore
+          pixi run bash -c 'source install/setup.bash && python scripts/check_test_integrity.py'
