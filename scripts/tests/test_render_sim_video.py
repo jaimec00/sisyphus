@@ -4,7 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""The sim video exporter writes a non-empty MP4 of the apartment demo."""
+"""The sim video exporter writes a non-empty MP4 of the clear-the-table chore."""
 
 from pathlib import Path
 import subprocess
@@ -37,6 +37,7 @@ def test_renderer_writes_a_nonempty_mp4(tmp_path):
             '--width', '160',
             '--height', '120',
             '--frames-per-move', '2',
+            '--hold-frames', '1',
         ],
         check=False,
         capture_output=True,

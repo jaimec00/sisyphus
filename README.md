@@ -30,10 +30,12 @@ pixi install
 vcs import src < robot.repos   # when the vendored sources are missing
 pixi run build                 # colcon build --symlink-install
 pixi run test                  # colcon test + results + zero-test guard
-pixi run render-sim-video      # MP4 of the in-process MuJoCo apartment demo
+pixi run render-sim-video      # MP4 of the clear-the-table chore
 ```
 
 `pixi run render-sim-video` writes `artifacts/sim-demo.mp4` by default.
+The clip shows the robot picking up the book and the cup and setting them
+on the kitchen counter.
 Pass a path with
 `pixi run bash -c 'source install/setup.bash && python scripts/render_sim_video.py --output /tmp/sim-demo.mp4'`.
 Rendering is headless: the script uses MuJoCo's offscreen renderer and, when

@@ -5,12 +5,13 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""Render a short in-process MuJoCo apartment run to an MP4.
+"""Render the clear-the-table chore to an MP4.
 
 The clip drives :class:`~robot_backends.MuJoCoBackend` over the shipped
-apartment seed, so it needs no ROS graph.  Skills on that backend teleport
-or snap joints; this script interpolates the simulator state between skill
-endpoints so the robot is visibly moving.
+apartment seed, so it needs no ROS graph.  The robot picks up the book and
+the cup from the table and sets them on the kitchen counter.  Skills on that
+backend teleport or snap joints; this script interpolates the simulator
+state between skill endpoints so the robot is visibly moving.
 
 Headless rendering uses MuJoCo's offscreen ``Renderer``.  If ``MUJOCO_GL``
 is unset, the script selects OSMesa when ``libOSMesa`` is present, otherwise
@@ -73,12 +74,10 @@ import numpy as np  # noqa: E402
 
 from robot_backends import MuJoCoBackend  # noqa: E402
 from robot_skills import (  # noqa: E402
-    ExtendColumn,
-    MoveGripper,
+    Grasp,
     NavigateTo,
-    Point,
+    Place,
     Pose,
-    Side,
     SkillStatus,
 )
 
@@ -91,6 +90,14 @@ EXIT_OFFSCREEN_UNAVAILABLE = 2
 #: Tiny files are container headers, not a watchable clip.
 _MIN_VIDEO_BYTES = 1024
 
+#: Counter drop used by the clear-the-table chore.  The shipped counter sits
+#: at ``(2.15, 0.62, 0.40)``; the near edge, inset onto the top, is
+#: ``y = 0.40`` and the release height is just above the counter top.
+_COUNTER_DROP_Y = 0.40
+_COUNTER_DROP_Z = 0.95
+_FIRST_DROP_X = 2.15
+_SECOND_DROP_X = 2.00
+
 
 class OffscreenUnavailable(RuntimeError):
     """Raised when MuJoCo cannot create an offscreen rendering context."""
@@ -100,8 +107,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI flags for output path, duration, and frame size."""
     parser = argparse.ArgumentParser(
         description=(
-            'Render a short MuJoCo apartment run to an MP4 using the '
-            'in-process backend (no ROS graph).'))
+            'Render the clear-the-table chore to an MP4 using the '
+            'in-process MuJoCo backend (no ROS graph).'))
     parser.add_argument(
         '--output', '-o', type=Path, default=DEFAULT_OUTPUT,
         help=f'MP4 path to write (default: {DEFAULT_OUTPUT})')
@@ -115,8 +122,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         '--height', type=int, default=480,
         help='frame height in pixels (default: 480)')
     parser.add_argument(
-        '--frames-per-move', type=int, default=36,
-        help='interpolated frames for each motion segment (default: 36)')
+        '--frames-per-move', type=int, default=28,
+        help='interpolated frames for each motion segment (default: 28)')
+    parser.add_argument(
+        '--hold-frames', type=int, default=10,
+        help='still frames held after a grasp or place (default: 10)')
     return parser.parse_args(argv)
 
 
@@ -171,31 +181,38 @@ def _execute_ok(backend: MuJoCoBackend, skill) -> None:
             f'{skill!r} failed: {result.failure_code} {result.reason}')
 
 
-def _demo_keyframes(backend: MuJoCoBackend) -> list[np.ndarray]:
-    """Drive the default apartment demo and return qpos after each skill."""
+def _chore_keyframes(
+        backend: MuJoCoBackend,
+) -> list[tuple[np.ndarray, str, bool]]:
+    """Drive clear-the-table and return ``(qpos, caption, hold)`` keyframes.
+
+    ``hold`` asks the renderer to pause on that pose so a grasp or a place
+    is readable.  The drop poses match the reachable counter edge used by
+    the clear-the-table chore.
+    """
     backend.reset()
-    frames = [_snapshot_qpos(backend)]
+    frames = [(_snapshot_qpos(backend), 'Clear the table', False)]
 
-    _execute_ok(backend, NavigateTo('kitchen'))
-    frames.append(_snapshot_qpos(backend))
+    def step(skill, caption: str, hold: bool = False) -> None:
+        _execute_ok(backend, skill)
+        frames.append((_snapshot_qpos(backend), caption, hold))
 
-    _execute_ok(backend, ExtendColumn(0.9))
-    frames.append(_snapshot_qpos(backend))
-
-    left = backend.get_observation().robot.grippers[0]
-    raised = Pose(
-        Point(
-            left.pose.position.x,
-            left.pose.position.y,
-            left.pose.position.z + 0.05,
-        ),
-        left.pose.orientation,
+    step(NavigateTo('table'), 'Drive to the table')
+    step(Grasp('book_1'), 'Pick up the book', hold=True)
+    step(NavigateTo('kitchen'), 'Carry the book to the kitchen')
+    step(
+        Place(Pose.from_xyz(_FIRST_DROP_X, _COUNTER_DROP_Y, _COUNTER_DROP_Z)),
+        'Set the book on the counter',
+        hold=True,
     )
-    _execute_ok(backend, MoveGripper(Side.LEFT, raised))
-    frames.append(_snapshot_qpos(backend))
-
-    _execute_ok(backend, NavigateTo('table'))
-    frames.append(_snapshot_qpos(backend))
+    step(NavigateTo('table'), 'Return for the cup')
+    step(Grasp('cup_1'), 'Pick up the cup', hold=True)
+    step(NavigateTo('kitchen'), 'Carry the cup to the kitchen')
+    step(
+        Place(Pose.from_xyz(_SECOND_DROP_X, _COUNTER_DROP_Y, _COUNTER_DROP_Z)),
+        'Set the cup beside the book',
+        hold=True,
+    )
     return frames
 
 
@@ -214,9 +231,9 @@ def _make_camera(model: mujoco.MjModel, data: mujoco.MjData) -> mujoco.MjvCamera
     """Return a free camera that follows the mobile base."""
     camera = mujoco.MjvCamera()
     mujoco.mjv_defaultFreeCamera(model, camera)
-    camera.distance = 3.8
-    camera.azimuth = 140.0
-    camera.elevation = -18.0
+    camera.distance = 2.7
+    camera.azimuth = 135.0
+    camera.elevation = -22.0
     _aim_camera(model, data, camera)
     return camera
 
@@ -227,7 +244,7 @@ def _aim_camera(
     """Point ``camera.lookat`` at the current base, raised toward the column."""
     base_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'base_link')
     camera.lookat[:] = data.xpos[base_id]
-    camera.lookat[2] = float(data.xpos[base_id][2]) + 0.55
+    camera.lookat[2] = float(data.xpos[base_id][2]) + 0.45
 
 
 def _ensure_offscreen_buffer(
@@ -279,25 +296,43 @@ def _ffmpeg_command(output: Path, width: int, height: int, fps: int) -> list[str
     ]
 
 
+def _draw_caption(frame: np.ndarray, caption: str) -> np.ndarray:
+    """Burn ``caption`` into the top of ``frame`` when OpenCV is available."""
+    if not caption:
+        return frame
+    try:
+        import cv2
+    except ImportError:
+        return frame
+    painted = np.array(frame, copy=True)
+    cv2.putText(
+        painted, caption, (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+        (255, 255, 255), 2, cv2.LINE_AA)
+    return painted
+
+
 def render_sim_video(
         output: Path,
         *,
         fps: int = 24,
         width: int = 640,
         height: int = 480,
-        frames_per_move: int = 36,
+        frames_per_move: int = 28,
+        hold_frames: int = 10,
 ) -> Path:
-    """Render the default apartment demo to ``output`` and return that path.
+    """Render the clear-the-table chore to ``output`` and return that path.
 
     ``output``'s parent directory is created if needed.  The written file is
-    an H.264 MP4 of the robot navigating, raising the column, and moving the
-    left gripper.
+    an H.264 MP4 of the robot picking up the book and the cup and setting
+    them on the kitchen counter.
     """
     if fps < 1:
         raise ValueError(f'fps must be >= 1, got {fps}')
     if frames_per_move < 1:
         raise ValueError(
             f'frames_per_move must be >= 1, got {frames_per_move}')
+    if hold_frames < 0:
+        raise ValueError(f'hold_frames must be >= 0, got {hold_frames}')
     width = _require_even('width', width)
     height = _require_even('height', height)
 
@@ -305,7 +340,7 @@ def render_sim_video(
     output.parent.mkdir(parents=True, exist_ok=True)
 
     backend = MuJoCoBackend()
-    keyframes = _demo_keyframes(backend)
+    keyframes = _chore_keyframes(backend)
     model = backend._model
     data = backend._data
     _brighten_headlight(model)
@@ -320,20 +355,24 @@ def render_sim_video(
         stderr=subprocess.PIPE,
     )
     assert encoder.stdin is not None
-    try:
-        for start, end in zip(keyframes, keyframes[1:]):
-            for step in range(frames_per_move):
-                t = step / float(frames_per_move)
-                _apply_qpos(backend, _lerp_qpos(model, start, end, t))
-                _aim_camera(model, data, camera)
-                renderer.update_scene(data, camera=camera)
-                frame = renderer.render()
-                encoder.stdin.write(np.ascontiguousarray(frame).tobytes())
-        _apply_qpos(backend, keyframes[-1])
+
+    def write_pose(qpos: np.ndarray, caption: str) -> None:
+        _apply_qpos(backend, qpos)
         _aim_camera(model, data, camera)
         renderer.update_scene(data, camera=camera)
-        encoder.stdin.write(
-            np.ascontiguousarray(renderer.render()).tobytes())
+        frame = _draw_caption(renderer.render(), caption)
+        encoder.stdin.write(np.ascontiguousarray(frame).tobytes())
+
+    try:
+        write_pose(keyframes[0][0], keyframes[0][1])
+        for start, end in zip(keyframes, keyframes[1:]):
+            for step in range(1, frames_per_move + 1):
+                t = step / float(frames_per_move)
+                write_pose(
+                    _lerp_qpos(model, start[0], end[0], t), end[1])
+            if end[2]:
+                for _ in range(hold_frames):
+                    write_pose(end[0], end[1])
     finally:
         renderer.close()
         encoder.stdin.close()
@@ -360,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
             width=args.width,
             height=args.height,
             frames_per_move=args.frames_per_move,
+            hold_frames=args.hold_frames,
         )
     except OffscreenUnavailable as exc:
         print(exc, file=sys.stderr)
