@@ -22,16 +22,20 @@ such ordering -- nudging a ``Place`` out of a keep-out region would put the mug
 down somewhere the brain did not ask for, which is worse than refusing.
 """
 
-from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from dataclasses import dataclass, field
+import math
+from typing import Mapping, Protocol, runtime_checkable
 
 from robot_safety.events import SafetyEvent, SafetyEventKind
 from robot_safety.limits import KeepOutBox, SafetyConfigError, SafetyLimits
 from robot_safety.policy import policy_for
 from robot_safety.state import SafetyState
-from robot_skills import Pose, Skill
+from robot_skills import Grasp, NavigateTo, Point, Pose, Side, Skill
 
-__all__ = ['CollisionGuard', 'KeepOutBoxGuard', 'NullCollisionGuard', 'target_pose']
+__all__ = [
+    'CollisionGuard', 'KeepOutBoxGuard', 'NullCollisionGuard',
+    'segment_intersects_box', 'SweptSegmentKeepOutGuard', 'target_pose',
+]
 
 
 def target_pose(skill: Skill) -> Pose | None:
@@ -137,5 +141,200 @@ class KeepOutBoxGuard:
                         f'{skill.name} target ({position.x:g}, {position.y:g}, '
                         f'{position.z:g}) m lies inside keep-out region {box.label!r}'),
                     side=getattr(skill, 'side', None),
+                )
+        return None
+
+
+def _box_interval(box: KeepOutBox, axis: str, margin: float) -> tuple[float, float]:
+    lo = getattr(box, f'{axis}_min')
+    hi = getattr(box, f'{axis}_max')
+    low = -math.inf if lo is None else float(lo) - margin
+    high = math.inf if hi is None else float(hi) + margin
+    return low, high
+
+
+def segment_intersects_box(
+        start: Point, end: Point, box: KeepOutBox, margin: float = 0.0) -> bool:
+    """Return True iff segment ``start``->``end`` touches/inters ``box``.
+
+    Uses Liang-Barsky slab clipping in 3D; ``None`` bounds are unbounded
+    (half-spaces never overflow on far coordinates). Boundary touch counts
+    as intersection (safety margins are not clearances). ``margin >= 0``
+    inflates the box on bounded sides for clearance padding. Pure.
+    """
+    if not isinstance(start, Point) or not isinstance(end, Point):
+        raise TypeError('start and end must be Point instances')
+    if not isinstance(box, KeepOutBox):
+        raise TypeError(f'box must be a KeepOutBox, got {type(box).__name__}')
+    if not math.isfinite(float(margin)) or float(margin) < 0.0:
+        raise ValueError(f'margin must be finite and >= 0, got {margin!r}')
+    margin = float(margin)
+    t_min, t_max = 0.0, 1.0
+    for axis in ('x', 'y', 'z'):
+        low, high = _box_interval(box, axis, margin)
+        p = float(getattr(start, axis))
+        d = float(getattr(end, axis)) - p
+        if abs(d) < 1e-12:
+            if p < low or p > high:
+                return False
+            continue
+        ta = (low - p) / d
+        tb = (high - p) / d
+        enter, exit_ = (ta, tb) if ta <= tb else (tb, ta)
+        t_min = max(t_min, enter)
+        t_max = min(t_max, exit_)
+        if t_min - t_max > 1e-12:
+            return False
+    return True
+
+
+def _skill_side(skill: Skill) -> Side | None:
+    side = getattr(skill, 'side', None)
+    return side if isinstance(side, Side) else None
+
+
+def _gripper_starts(observation, side) -> tuple[Point, ...]:
+    grippers = observation.robot.grippers
+    if isinstance(side, Side):
+        chosen = tuple(g.pose.position for g in grippers if g.side == side)
+    else:
+        # Side unspecified (backend picks): check every candidate gripper.
+        chosen = tuple(g.pose.position for g in grippers)
+    if not chosen:
+        return (observation.robot.pose.position,)
+    return chosen
+
+
+@dataclass(frozen=True)
+class SweptSegmentKeepOutGuard:
+    """Keep-out guard checking destinations AND straight-line paths.
+
+    Extends ``KeepOutBoxGuard``'s point-only check in three honest ways:
+
+    * checks straight-line path segments (gripper->goal for Cartesian skills),
+      not only the endpoint, so a move whose endpoints are clear cannot tunnel
+      through a keep-out region;
+    * optionally checks ``navigate_to`` named destinations via a ``locations``
+      map (``location_name -> Pose`` from the world model), from the live base
+      pose to the named location;
+    * checks ``grasp`` target objects (``state.observation`` object poses),
+      which ``target_pose`` alone skips because ``Grasp`` has no ``pose``.
+
+    ``margin`` pads boxes outward for clearance. A location name absent from
+    ``locations`` or an ``object_id`` absent from observations returns
+    ``None`` (unknown-goal refusal belongs to the backend, per D17; this guard
+    never fabricates a location coordinate). Pure Python, no ROS graph.
+    """
+
+    boxes: tuple[KeepOutBox, ...] = ()
+    locations: Mapping[str, Pose] = field(default_factory=dict)
+    margin: float = 0.0
+
+    def __post_init__(self) -> None:
+        boxes = tuple(self.boxes)
+        for box in boxes:
+            if not isinstance(box, KeepOutBox):
+                raise TypeError(f'box must be a KeepOutBox, got {type(box).__name__}')
+        object.__setattr__(self, 'boxes', boxes)
+        locations = dict(self.locations)
+        for key, pose in locations.items():
+            if not isinstance(pose, Pose):
+                raise TypeError(f'locations[{key!r}] must be a Pose')
+        object.__setattr__(self, 'locations', locations)
+        if not math.isfinite(float(self.margin)) or float(self.margin) < 0.0:
+            raise ValueError(f'margin must be finite and >= 0, got {self.margin!r}')
+        object.__setattr__(self, 'margin', float(self.margin))
+
+    def _point_box(self, point: Point) -> KeepOutBox | None:
+        for box in self.boxes:
+            if segment_intersects_box(point, point, box, self.margin):
+                return box
+        return None
+
+    def _segment_box(self, starts, end: Point):
+        for start in starts:
+            for box in self.boxes:
+                if segment_intersects_box(start, end, box, self.margin):
+                    return box, start
+        return None
+
+    @staticmethod
+    def _fmt(point: Point) -> str:
+        return f'({point.x:g}, {point.y:g}, {point.z:g})'
+
+    def check(self, skill: Skill, state: SafetyState) -> SafetyEvent | None:
+        """Return a ``COLLISION_RISK`` abort event or ``None`` (total)."""
+        observation = state.observation
+        pose = target_pose(skill)
+        if pose is not None:
+            target = pose.position
+            box = self._point_box(target)
+            if box is not None:
+                return SafetyEvent(
+                    kind=SafetyEventKind.COLLISION_RISK,
+                    detail=(f'{skill.name} target {self._fmt(target)} lies '
+                            f'inside keep-out region {box.label!r}'),
+                    side=_skill_side(skill),
+                )
+            hit = self._segment_box(
+                _gripper_starts(observation, _skill_side(skill)), target)
+            if hit is not None:
+                box, start = hit
+                return SafetyEvent(
+                    kind=SafetyEventKind.COLLISION_RISK,
+                    detail=(f'{skill.name} path from {self._fmt(start)} to '
+                            f'{self._fmt(target)} crosses keep-out region '
+                            f'{box.label!r}'),
+                    side=_skill_side(skill),
+                )
+            return None
+        if isinstance(skill, NavigateTo):
+            loc_pose = self.locations.get(skill.location)
+            if loc_pose is None:
+                return None
+            target = loc_pose.position
+            box = self._point_box(target)
+            if box is not None:
+                return SafetyEvent(
+                    kind=SafetyEventKind.COLLISION_RISK,
+                    detail=(f'navigate_to destination {skill.location!r} at '
+                            f'{self._fmt(target)} lies inside keep-out region '
+                            f'{box.label!r}'),
+                )
+            start = observation.robot.pose.position
+            hit = self._segment_box((start,), target)
+            if hit is not None:
+                box, seg_start = hit
+                return SafetyEvent(
+                    kind=SafetyEventKind.COLLISION_RISK,
+                    detail=(f'navigate_to path from {self._fmt(seg_start)} to '
+                            f'{skill.location!r} crosses keep-out region '
+                            f'{box.label!r}'),
+                )
+            return None
+        if isinstance(skill, Grasp):
+            obj = observation.find_object(skill.object_id)
+            if obj is None:
+                return None
+            target = obj.pose.position
+            box = self._point_box(target)
+            if box is not None:
+                return SafetyEvent(
+                    kind=SafetyEventKind.COLLISION_RISK,
+                    detail=(f'grasp object {skill.object_id!r} at '
+                            f'{self._fmt(target)} lies inside keep-out '
+                            f'region {box.label!r}'),
+                    side=_skill_side(skill),
+                )
+            hit = self._segment_box(
+                _gripper_starts(observation, _skill_side(skill)), target)
+            if hit is not None:
+                box, start = hit
+                return SafetyEvent(
+                    kind=SafetyEventKind.COLLISION_RISK,
+                    detail=(f'grasp path to object {skill.object_id!r} from '
+                            f'{self._fmt(start)} crosses keep-out region '
+                            f'{box.label!r}'),
+                    side=_skill_side(skill),
                 )
         return None

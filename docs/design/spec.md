@@ -101,8 +101,6 @@ Nav2/MoveIt ROS stack. Those ROS skills run as their own classical track.
 - Perception is a skeleton.
 - The brain skill path is not wired to the Nav2/MoveIt ROS stack.
 - No hardware purchased.
-- Server-side chore guards (max-steps, timeout, stuck-detection,
-  one-task-at-a-time) are unbuilt.
 - Collision checking in the safety layer is still stub keep-out geometry.
 
 ## Stack notes
