@@ -107,3 +107,221 @@ def test_extended_column_arm_forward_pose_stays_upright():
     assert max_tilt < MAX_TILT_DEG, (
         'extended-column arm-forward pose tilted %.3f deg, limit %.1f deg'
         % (max_tilt, MAX_TILT_DEG))
+
+
+def _triangle_signed_margin_m(px, py, vertices):
+    """Signed distance (m) from point to closest triangle edge (+ inside).
+
+    ``vertices`` is three ``(x, y)`` vertices in CCW or CW order. Pure.
+    """
+    ax, ay = vertices[0]
+    bx, by = vertices[1]
+    cx, cy = vertices[2]
+    signed_area2 = ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax))
+    orient = 1.0 if signed_area2 >= 0.0 else -1.0
+    margins = []
+    for x1, y1, x2, y2 in (
+            (ax, ay, bx, by), (bx, by, cx, cy), (cx, cy, ax, ay)):
+        length = math.hypot(x2 - x1, y2 - y1)
+        cross = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
+        margins.append(orient * cross / length)
+    return min(margins)
+
+
+def _joint_body_id(model, joint_name):
+    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, joint_name)
+    assert jid >= 0, joint_name
+    return int(model.jnt_bodyid[jid])
+
+
+def _support_vertices(model, data):
+    """Wheel-centre triangle ``(x, y)`` vertices in world coordinates."""
+    pts = []
+    for wheel in _WHEEL_JOINTS:
+        bid = _joint_body_id(model, wheel)
+        pts.append((float(data.xpos[bid][0]), float(data.xpos[bid][1])))
+    return pts
+
+
+def _whole_body_com_xy(model, data):
+    masses = np.asarray(model.body_mass[1:], dtype=float)
+    positions = np.asarray(data.xipos[1:], dtype=float)
+    total = float(masses.sum())
+    com = (positions * masses[:, None]).sum(axis=0) / total
+    return float(com[0]), float(com[1]), total
+
+
+def _body_x_in_base(model, data, body_id):
+    base_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'base_link')
+    base_pos = data.xpos[base_id]
+    return float(data.xpos[body_id][0] - base_pos[0])
+
+
+def _forward_shoulder_value(model, data, side):
+    """Find in-range shoulder_lift angle that maximizes forward wrist reach.
+
+    Measures forward wrist x at 0 and +-0.4 rad (clamped to joint limits) so
+    the sweep never assumes SO-101 joint sign convention blindly.
+    """
+    name = f'{side}_shoulder_lift'
+    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
+    low, high = (float(model.jnt_range[jid][0]),
+                 float(model.jnt_range[jid][1]))
+    wrist_id = _joint_body_id(model, f'{side}_wrist_roll')
+    base_value = float(data.qpos[_joint_qposadr(model, name)])
+    best_value, best_x = base_value, -1e9
+    for delta in (0.0, -0.4, 0.4, -0.8, 0.8):
+        value = min(max(base_value + delta, low), high)
+        _set_joint(model, data, name, value)
+        mujoco.mj_forward(model, data)
+        x = _body_x_in_base(model, data, wrist_id)
+        if x > best_x + 1e-4:
+            best_value, best_x = value, x
+    _set_joint(model, data, name, base_value)
+    mujoco.mj_forward(model, data)
+    return best_value
+
+
+def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
+    """Simulate one envelope cell; return measured tilt & margin summary dict."""
+    model = load_mjcf_model_with_scene(FLOOR_BODIES)
+    data = mujoco.MjData(model)
+    _home_extended_forward(model, data)
+    _set_joint(model, data, 'column_lift', float(column_m))
+
+    fwd_left = _forward_shoulder_value(model, data, 'left')
+    fwd_right = _forward_shoulder_value(model, data, 'right')
+    if mode == 'both_zero':
+        left_v, right_v = 0.0, 0.0
+    elif mode == 'both_reach':
+        left_v, right_v = fwd_left, fwd_right
+    elif mode == 'left_reach':
+        left_v, right_v = fwd_left, 0.0
+    else:
+        raise ValueError(f'unknown mode {mode!r}')
+    _set_joint(model, data, 'left_shoulder_lift', left_v)
+    _set_joint(model, data, 'right_shoulder_lift', right_v)
+
+    if payload_kg > 0.0:
+        bid = _joint_body_id(model, 'left_wrist_roll')
+        old_mass = float(model.body_mass[bid])
+        new_mass = old_mass + float(payload_kg)
+        model.body_inertia[bid] = (
+            np.asarray(model.body_inertia[bid], dtype=float)
+            * (new_mass / old_mass))
+        model.body_mass[bid] = new_mass
+        mujoco.mj_setConst(model, data)
+
+    mujoco.mj_forward(model, data)
+    base_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'base_link')
+    dt = float(model.opt.timestep)
+    max_tilt = 0.0
+    min_margin = 1e9
+
+    def _sample():
+        nonlocal max_tilt, min_margin
+        tilt = _base_tilt_deg(data, base_id)
+        px, py, _ = _whole_body_com_xy(model, data)
+        margin = _triangle_signed_margin_m(px, py, _support_vertices(model, data))
+        max_tilt = max(max_tilt, tilt)
+        min_margin = min(min_margin, margin)
+
+    # Settle onto PD targets before applying disturbance.
+    for _ in range(int(round(0.4 / dt))):
+        mujoco.mj_step(model, data)
+        _sample()
+    settle_tilt = _base_tilt_deg(data, base_id)
+
+    if accel_mps2 > 0.0:
+        _, _, total_mass = _whole_body_com_xy(model, data)
+        # Smooth 0.2 s ramp up, 0.2 s hold, 0.2 s ramp down force pulse on base.
+        segments = [0.2, 0.2, 0.2]  # ramp up, hold, ramp down durations
+        force_max = total_mass * accel_mps2
+        for seg_idx, seg_dur in enumerate(segments):
+            n_steps = int(round(seg_dur / dt))
+            for step_i in range(n_steps):
+                frac = (step_i + 1) / float(n_steps)
+                if seg_idx == 0:
+                    scale = frac
+                elif seg_idx == 1:
+                    scale = 1.0
+                else:
+                    scale = 1.0 - frac
+                data.xfrc_applied[base_id, 0] = force_max * scale
+                mujoco.mj_step(model, data)
+                _sample()
+        data.xfrc_applied[base_id, :] = 0.0
+
+    for _ in range(int(round(1.0 / dt))):
+        mujoco.mj_step(model, data)
+        _sample()
+
+    return {
+        'column': column_m, 'mode': mode, 'payload': payload_kg,
+        'accel': accel_mps2, 'settle_tilt': settle_tilt,
+        'max_tilt': max_tilt, 'min_margin_m': min_margin,
+    }
+
+
+def _format_envelope_table(rows):
+    lines = ['column mode       payload accel  settle_tilt  max_tilt  min_margin_m']
+    for r in rows:
+        lines.append(
+            f"{r['column']:6.2f} {r['mode']:9s} {r['payload']:7.2f} "
+            f"{r['accel']:5.2f} {r['settle_tilt']:11.3f} {r['max_tilt']:9.3f} "
+            f"{r['min_margin_m']:12.4f}")
+    return '\n'.join(lines)
+
+
+def test_triangle_signed_margin_centroid_positive():
+    tri = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]
+    assert math.isclose(
+        _triangle_signed_margin_m(0.25, 0.25, tri), 0.25, abs_tol=1e-9)
+
+
+def test_triangle_signed_margin_on_edge_is_zero():
+    tri = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]
+    assert math.isclose(
+        abs(_triangle_signed_margin_m(0.5, 0.0, tri)), 0.0, abs_tol=1e-9)
+
+
+def test_triangle_signed_margin_outside_negative_cw_same_as_ccw():
+    ccw = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]
+    cw = list(reversed(ccw))
+    assert math.isclose(
+        _triangle_signed_margin_m(-0.1, 0.5, ccw), -0.1, abs_tol=1e-9)
+    assert math.isclose(
+        _triangle_signed_margin_m(-0.1, 0.5, cw), -0.1, abs_tol=1e-9)
+
+
+def test_stability_envelope_static_columns_reaches_and_payloads():
+    """Static sweep: 27 cells of column, arm reach and payload all upright."""
+    rows = []
+    for column in (0.3, 0.6, 1.2):
+        for mode in ('both_zero', 'both_reach', 'left_reach'):
+            for payload in (0.0, 0.25, 0.5):
+                rows.append(_run_stability_cell(column, mode, payload, 0.0))
+    print('\n[stability-envelope] static matrix (CoM margin to 3-wheel polygon):\n'
+          + _format_envelope_table(rows), flush=True)
+    bad = [r for r in rows
+           if r['max_tilt'] >= MAX_TILT_DEG or r['min_margin_m'] <= 0.0]
+    assert not bad, (
+        'cells outside upright / support-polygon envelope:\n'
+        + _format_envelope_table(bad))
+
+
+def test_stability_envelope_forward_base_accel_stays_upright():
+    """Dynamic sweep: 0.2-0.4s forward acceleration pulse to 1.0 m/s^2."""
+    rows = []
+    for column in (0.3, 1.2):
+        for mode in ('both_zero', 'both_reach', 'left_reach'):
+            for payload in (0.0, 0.25):
+                rows.append(
+                    _run_stability_cell(column, mode, payload, 1.0))
+    print('\n[stability-envelope] accel matrix (a=1.0 m/s^2 pulse):\n'
+          + _format_envelope_table(rows), flush=True)
+    bad = [r for r in rows
+           if r['max_tilt'] >= MAX_TILT_DEG or r['min_margin_m'] <= 0.0]
+    assert not bad, (
+        'cells tipped or left support polygon during accel:\n'
+        + _format_envelope_table(bad))
