@@ -101,8 +101,11 @@ def _spawn_launch(env, world_state_path):
         env=env, start_new_session=True)
     group = os.getpgid(process.pid)
     output = []
-    reader = threading.Thread(
-        target=lambda: output.append(process.stdout.read()), daemon=True)
+    def _pump():
+        for line in iter(process.stdout.readline, ''):
+            output.append(line)
+
+    reader = threading.Thread(target=_pump, daemon=True)
     reader.start()
     return process, group, output, reader
 

@@ -130,8 +130,11 @@ def _spawn_one(args, env):
         env=env, start_new_session=True)
     group = os.getpgid(process.pid)
     output = []
-    reader = threading.Thread(
-        target=lambda: output.append(process.stdout.read()), daemon=True)
+    def _pump():
+        for line in iter(process.stdout.readline, ''):
+            output.append(line)
+
+    reader = threading.Thread(target=_pump, daemon=True)
     reader.start()
     return process, group, output, reader
 
@@ -327,19 +330,32 @@ def test_nav_localization_under_launch():
 
         # -- 3. lifecycle: map_node ACTIVE, and the real Nav2 map_server too.
         def _lifecycle_state(service_name):
+            # Poll until ACTIVE or deadline, keeping at most one GetState
+            # request in flight. Previously this checked state ONCE after
+            # the service appeared -- map_server can be configured (INACTIVE,
+            # state 2) and milliseconds from ACTIVE when checked (full-tier
+            # flake on run 52397538855: got 2). On timeout return last state.
             client = node.create_client(GetState, service_name)
+            pending = None
+            last_state = None
             deadline = time.monotonic() + READ_TIMEOUT_S
-            while time.monotonic() < deadline:
-                executor.spin_once(timeout_sec=0.1)
-                if client.service_is_ready():
-                    break
-            else:
-                return None
-            future = client.call_async(GetState.Request())
-            executor.spin_until_future_complete(future, timeout_sec=READ_TIMEOUT_S)
-            if not future.done() or future.result() is None:
-                return None
-            return future.result().current_state.id
+            try:
+                while time.monotonic() < deadline:
+                    executor.spin_once(timeout_sec=0.1)
+                    if pending is not None and pending.done():
+                        response = pending.result()
+                        if response is not None:
+                            last_state = response.current_state.id
+                            if last_state == State.PRIMARY_STATE_ACTIVE:
+                                return last_state
+                        pending = None
+                    if pending is None and client.service_is_ready():
+                        pending = client.call_async(GetState.Request())
+                if pending is not None and not pending.done():
+                    pending.cancel()
+                return last_state
+            finally:
+                node.destroy_client(client)
 
         map_node_state = _lifecycle_state('/map_node/get_state')
         assert map_node_state == State.PRIMARY_STATE_ACTIVE, (
