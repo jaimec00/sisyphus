@@ -37,7 +37,7 @@ from robot_skills import (
     Pose,
     Side,
 )
-from safety_fixtures import make_limits, make_state
+from safety_fixtures import EXAMPLE_SKILLS, make_limits, make_observation, make_state
 
 STOVE = KeepOutBox('stove_top', x_min=1.0, x_max=1.5, y_min=0.0, y_max=0.5, z_min=0.8)
 BELOW_FLOOR = KeepOutBox('below_floor', z_max=-0.02)
@@ -221,3 +221,136 @@ def test_building_a_box_guard_from_a_boxless_config_is_refused():
 
     assert KeepOutBoxGuard(()).boxes == ()
     assert KeepOutBoxGuard.from_limits(SafetyLimits.defaults()).boxes
+
+
+def test_swept_segment_pure_slab_cases():
+    from robot_safety import segment_intersects_box
+    box = KeepOutBox('box', x_min=0.0, x_max=1.0, y_min=0.0, y_max=1.0,
+                     z_min=0.0, z_max=1.0)
+    assert not segment_intersects_box(Point(-1, -1, -1), Point(-0.5, -1, -1), box)
+    assert segment_intersects_box(Point(-1, 0.5, 0.5), Point(2, 0.5, 0.5), box)
+    assert segment_intersects_box(Point(0.5, 0.5, 0.5), Point(5, 5, 5), box)
+    assert segment_intersects_box(Point(3, 3, 3), Point(0.5, 0.5, 0.5), box)
+
+
+def test_swept_segment_point_segment_and_boundary_touch():
+    from robot_safety import segment_intersects_box
+    box = KeepOutBox('box', x_min=0.0, x_max=1.0, y_min=0.0, y_max=1.0,
+                     z_min=0.0, z_max=1.0)
+    assert segment_intersects_box(Point(0.5, 0.5, 0.5), Point(0.5, 0.5, 0.5), box)
+    assert not segment_intersects_box(Point(2, 2, 2), Point(2, 2, 2), box)
+    # Exact boundary touch counts (inclusive box bounds, conservative safety).
+    assert segment_intersects_box(Point(1.0, 0.5, 0.5), Point(1.0, 0.5, 0.5), box)
+    assert segment_intersects_box(Point(-1, 0.5, 0.5), Point(1.0, 0.5, 0.5), box)
+
+
+def test_swept_segment_halfspace_and_margin():
+    from robot_safety import segment_intersects_box
+    floor = KeepOutBox('below_floor', z_max=-0.02)
+    assert segment_intersects_box(Point(1000.0, -1000.0, 0.5),
+                                  Point(-1000.0, 1000.0, -0.5), floor)
+    assert not segment_intersects_box(Point(1000.0, 0.0, 0.5),
+                                      Point(1000.0, 10.0, 0.5), floor)
+    box = KeepOutBox('box', x_min=0.0, x_max=1.0, y_min=0.0, y_max=1.0,
+                     z_min=0.0, z_max=1.0)
+    padded_clear = segment_intersects_box(Point(1.15, 0.5, 0.5),
+                                          Point(2.0, 0.5, 0.5), box, margin=0.2)
+    assert padded_clear
+    with pytest.raises(ValueError):
+        segment_intersects_box(Point(0, 0, 0), Point(1, 1, 1), box, margin=-0.1)
+
+
+def test_swept_guard_protocol_conformance_and_default_boxes():
+    from robot_safety import SweptSegmentKeepOutGuard
+    guard = SweptSegmentKeepOutGuard(boxes=(STOVE,))
+    assert isinstance(guard, CollisionGuard)
+    state = make_state()
+    # All registered skills pass cleanly and return event-or-None (total).
+    for skill in EXAMPLE_SKILLS.values():
+        out = guard.check(skill, state)
+        assert out is None or isinstance(out, SafetyEvent)
+    # Invalid inputs rejected cleanly.
+    with pytest.raises(TypeError):
+        SweptSegmentKeepOutGuard(boxes=('not-a-box',))
+
+
+def test_swept_guard_catches_endpoint_inside_box():
+    from robot_safety import SweptSegmentKeepOutGuard
+    guard = SweptSegmentKeepOutGuard(boxes=(STOVE,))
+    # Left gripper starts outside stove_top bounds (fixture gripper at x=0.3).
+    skill = MoveGripper(Side.LEFT, Pose.from_xyz(1.2, 0.2, 1.0))
+    event = guard.check(skill, make_state())
+    assert event is not None
+    assert event.kind is SafetyEventKind.COLLISION_RISK
+    assert 'stove_top' in event.detail
+
+
+def test_swept_guard_catches_segment_tunnelling_that_point_guard_misses():
+    from robot_safety import SweptSegmentKeepOutGuard
+    # Left gripper starts at (0.3, 0.2, 0.8). Put box midway around (0.65, 0.2, 0.8)
+    # and target at (1.0, 0.2, 0.8): both endpoints outside box, segment crosses.
+    tunnel_box = KeepOutBox('wall_mid', x_min=0.5, x_max=0.7,
+                            y_min=0.0, y_max=0.4, z_min=0.6, z_max=1.0)
+    skill = MoveGripper(Side.LEFT, Pose.from_xyz(1.0, 0.2, 0.8))
+    state = make_state()
+    assert KeepOutBoxGuard((tunnel_box,)).check(skill, state) is None
+    event = SweptSegmentKeepOutGuard(boxes=(tunnel_box,)).check(skill, state)
+    assert event is not None and event.kind is SafetyEventKind.COLLISION_RISK
+    assert 'wall_mid' in event.detail and 'crosses' in event.detail
+
+
+def test_swept_guard_clear_path_returns_none():
+    from robot_safety import SweptSegmentKeepOutGuard
+    far_box = KeepOutBox('far', x_min=10.0, x_max=11.0)
+    guard = SweptSegmentKeepOutGuard(boxes=(far_box,))
+    skill = MoveGripper(Side.LEFT, Pose.from_xyz(0.5, 0.3, 0.9))
+    assert guard.check(skill, make_state()) is None
+
+
+def test_swept_guard_navigate_destination_and_path():
+    from robot_safety import SweptSegmentKeepOutGuard
+    # Robot base pose in fixture is at (1.0, 2.0, 0.0).
+    loc_box = KeepOutBox('near_kitchen', x_min=1.8, x_max=2.2,
+                         y_min=1.8, y_max=2.2, z_min=-0.5, z_max=0.5)
+    dest_locations = {'kitchen': Pose.from_xyz(2.0, 2.0, 0.0),
+                      'table': Pose.from_xyz(0.0, 0.0, 0.0)}
+    guard = SweptSegmentKeepOutGuard(boxes=(loc_box,), locations=dest_locations)
+    hit = guard.check(NavigateTo('kitchen'), make_state())
+    assert hit is not None and 'kitchen' in hit.detail
+    # Path from (1.0, 2.0, 0.0) to (0.0, 0.0, 0.0) stays x<=1, y<=2: use a wall
+    # between them for path test.
+    path_box = KeepOutBox('path_wall', x_min=0.4, x_max=0.6,
+                          y_min=0.8, y_max=1.4, z_min=-0.1, z_max=0.1)
+    guard_path = SweptSegmentKeepOutGuard(
+        boxes=(path_box,), locations=dest_locations)
+    assert guard_path.check(NavigateTo('table'), make_state()) is not None
+    # Unknown location in locations map -> None (backend owns unknown refusal).
+    assert guard_path.check(NavigateTo('attic'), make_state()) is None
+
+
+def test_swept_guard_grasp_object_inside_box_checked():
+    from robot_safety import SweptSegmentKeepOutGuard
+    # Fixture object mug_1 sits at (1.3, 0.2, 0.9).
+    mug_box = KeepOutBox('mug_zone', x_min=1.2, x_max=1.4,
+                         y_min=0.1, y_max=0.3, z_min=0.8, z_max=1.0)
+    grasp = Grasp('mug_1', side=Side.LEFT)
+    state = make_state()
+    assert KeepOutBoxGuard((mug_box,)).check(grasp, state) is None
+    event = SweptSegmentKeepOutGuard(boxes=(mug_box,)).check(grasp, state)
+    assert event is not None and 'mug_zone' in event.detail
+    # Unknown object id -> None (backend returns UNKNOWN_OBJECT).
+    assert SweptSegmentKeepOutGuard(boxes=(mug_box,)).check(
+        Grasp('ghost', side=Side.LEFT), state) is None
+
+
+def test_swept_guard_integrates_with_safety_layer_filter():
+    from robot_safety import SweptSegmentKeepOutGuard
+    tunnel_box = KeepOutBox('wall_mid', x_min=0.5, x_max=0.7,
+                            y_min=0.0, y_max=0.4, z_min=0.6, z_max=1.0)
+    layer = SafetyLayer(limits=make_limits(),
+                        collision_guard=SweptSegmentKeepOutGuard(
+                            boxes=(tunnel_box,)))
+    verdict = layer.filter(MoveGripper(Side.LEFT, Pose.from_xyz(1.0, 0.2, 0.8)),
+                           make_state())
+    assert isinstance(verdict, SafetyEvent)
+    assert verdict.failure_code.value == 'rejected'
