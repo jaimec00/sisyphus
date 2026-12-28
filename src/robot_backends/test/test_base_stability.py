@@ -208,6 +208,8 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
     mujoco.mj_forward(model, data)
     base_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'base_link')
     col_adr = _joint_qposadr(model, 'column_lift')
+    col_dof = int(model.jnt_dofadr[mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_JOINT, 'column_lift')])
     dt = float(model.opt.timestep)
     max_tilt = 0.0
     min_margin = 1e9
@@ -215,6 +217,25 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
     ctrl_trace = []
     sample_counter = [0]
     col_act = _actuator_id(model, 'column_lift')
+    col_min = [float(data.qpos[col_adr])]
+    col_max = [float(data.qpos[col_adr])]
+    ctrl_event = []
+
+    def _step_checked():
+        if not ctrl_event and abs(float(data.ctrl[col_act]) - float(column_m)) > 1e-6:
+            ctrl_event.append(('before_step', round(float(data.time), 5),
+                               round(float(data.qpos[col_adr]), 5),
+                               round(float(data.qvel[col_dof]), 5),
+                               round(float(data.ctrl[col_act]), 6)))
+        mujoco.mj_step(model, data)
+        if not ctrl_event and abs(float(data.ctrl[col_act]) - float(column_m)) > 1e-6:
+            ctrl_event.append(('after_step', round(float(data.time), 5),
+                               round(float(data.qpos[col_adr]), 5),
+                               round(float(data.qvel[col_dof]), 5),
+                               round(float(data.ctrl[col_act]), 6)))
+        cnow = float(data.qpos[col_adr])
+        col_min[0] = min(col_min[0], cnow)
+        col_max[0] = max(col_max[0], cnow)
 
     def _sample():
         nonlocal max_tilt, min_margin
@@ -230,7 +251,7 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
                               if col_act >= 0 else None)
 
     for _ in range(int(round(0.4 / dt))):
-        mujoco.mj_step(model, data)
+        _step_checked()
         _sample()
     settle_tilt = _base_tilt_deg(data, base_id)
 
@@ -243,12 +264,12 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
                 frac = (step_i + 1) / float(n_steps)
                 scale = frac if seg_idx == 0 else (1.0 if seg_idx == 1 else 1.0 - frac)
                 data.xfrc_applied[base_id, 0] = force_max * scale
-                mujoco.mj_step(model, data)
+                _step_checked()
                 _sample()
         data.xfrc_applied[base_id, :] = 0.0
 
     for _ in range(int(round(1.0 / dt))):
-        mujoco.mj_step(model, data)
+        _step_checked()
         _sample()
 
     col_act = _actuator_id(model, 'column_lift')
@@ -257,6 +278,7 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
         'accel': accel_mps2, 'settle_tilt': settle_tilt,
         'max_tilt': max_tilt, 'final_tilt': _base_tilt_deg(data, base_id),
         'col_end': float(data.qpos[col_adr]), 'min_margin_m': min_margin,
+        'col_min': col_min[0], 'col_max': col_max[0], 'ctrl_event': ctrl_event,
         'ctrl_end': float(data.ctrl[col_act]) if col_act >= 0 else None,
         'ctrl_trace': ctrl_trace,
         'ctrlrange': (tuple(float(v) for v in model.actuator_ctrlrange[col_act])
@@ -314,7 +336,8 @@ def test_stability_envelope_static_columns_reaches_and_payloads():
         'cells outside upright / support-polygon envelope (full table):\n'
         + _format_envelope_table(rows)
         + '\nFailing row traces: '
-        + repr([{k: r[k] for k in ('column', 'payload', 'ctrl_end', 'col_end',
+        + repr([{k: r[k] for k in ('column', 'payload', 'col_min', 'col_max',
+                                         'ctrl_event', 'ctrl_end', 'col_end',
                                    'ctrllim', 'ctrlrange', 'jnt_lim', 'col_trace', 'ctrl_trace')}
                 for r in bad]))
 
