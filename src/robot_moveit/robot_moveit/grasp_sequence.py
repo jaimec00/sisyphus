@@ -304,9 +304,11 @@ PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
 LIFT_STEPS = (0.023, 0.023, 0.023)
 #: Goal position tolerance (m) during fine lift/carry/lower legs. The
 #: node's 0.02 m default on a 0.023 m lift leg lets a 'SUCCEEDED' step
-#: advance as little as 3 mm (3 legs = 9 mm, matching measured CI rise
-#: of 0.010 m). At 5 mm each 23 mm leg must advance >= 18 mm.
-LIFT_GOAL_TOLERANCE_M = 0.005
+#: advance as little as 3 mm (measured CI rise of 0.010 m); a 5 mm gate
+#: is unreachable on tight 5-deg cones (CI carry_1 status=3 refusal).
+#: At 10 mm under a fixed-anchor 10 deg cone each 23 mm leg advances
+#: >= 13 mm (3 lift legs >= 39 mm) without stalling into grid fallback.
+LIFT_GOAL_TOLERANCE_M = 0.010
 #: Five 25 mm legs (125 mm requested): four legs measured 75-91 mm of world x
 #: travel and left the acceptance's 0.10 m displacement (measured from the
 #: fixture) marginal at 0.089-0.098 m. The extra leg buys the margin. M25 tried
@@ -414,7 +416,7 @@ CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 #: the grip axis), so there is less wedge for the tilt to open. The alignment
 #: servo leaves this disabled (0): it corrects position and must stay free to
 #: re-orient.
-GRIP_ORIENTATION_HOLD_RAD = 0.08726646259971647  # 5 deg
+GRIP_ORIENTATION_HOLD_RAD = math.radians(10.0)  # 10 deg from anchor
 
 #: How long the pinch settles before the arm moves (R2(b)).
 #: RULING M26 (a): 2.0 -> 0.3. The close walk ends with its own 0.12 s step

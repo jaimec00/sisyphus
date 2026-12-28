@@ -937,9 +937,14 @@ def test_move_preserving_grip_captures_hold_reference_once_across_legs():
 
 
 def test_lift_goal_tolerance_leaves_real_progress_per_lift_leg():
-    """3 fine lift legs must commandably exceed the 0.03 m rise floor."""
+    """3 fine lift legs must commandably exceed the 0.03 m rise floor.
+
+    Tolerance must leave >= 12 mm progress per 23 mm leg (3 legs >= 35 mm,
+    above 0.03 m rise), and the orientation hold cone must stay strictly below
+    the 15 deg placement upright bound (and remote's ~21.8 deg tipping angle).
+    """
     min_progress_per_leg = min(gs.LIFT_STEPS) - gs.LIFT_GOAL_TOLERANCE_M
-    # Each leg must advance >= 15 mm after tolerance slack -> 3 legs >= 45 mm.
-    assert min_progress_per_leg >= 0.015
-    assert len(gs.LIFT_STEPS) * min_progress_per_leg >= 0.045
-    assert gs.LIFT_GOAL_TOLERANCE_M <= gs.ALIGN_TOLERANCE_M
+    assert min_progress_per_leg >= 0.012
+    assert len(gs.LIFT_STEPS) * min_progress_per_leg >= 0.035
+    assert gs.LIFT_GOAL_TOLERANCE_M <= 0.010
+    assert gs.GRIP_ORIENTATION_HOLD_RAD < math.radians(15.0)
