@@ -101,6 +101,7 @@ def _spawn_launch(env, world_state_path):
         env=env, start_new_session=True)
     group = os.getpgid(process.pid)
     output = []
+
     def _pump():
         for line in iter(process.stdout.readline, ''):
             output.append(line)

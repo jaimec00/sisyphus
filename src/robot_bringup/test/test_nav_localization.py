@@ -130,6 +130,7 @@ def _spawn_one(args, env):
         env=env, start_new_session=True)
     group = os.getpgid(process.pid)
     output = []
+
     def _pump():
         for line in iter(process.stdout.readline, ''):
             output.append(line)
