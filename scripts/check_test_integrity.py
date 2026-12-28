@@ -1057,6 +1057,24 @@ def _positive_int(text):
     return value
 
 
+#: Transport default for test subprocess trees. Dozens of short-lived ROS
+#: stacks spawn and die per run; FastDDS shared-memory transport uses
+#: host-global /dev/shm segment locks and fastrtps_port numbers that survive
+#: SIGKILL teardown and collide across domains (markers already listed in
+#: test_pr2_navigate: "open_and_lock_file failed", "Failed init_port
+#: fastrtps_port") and produced lifecycle "async_send_request failed" aborts
+#: (CI run 52397538855). UDPv4 keeps localhost discovery/traffic domain-scoped
+#: without host-global SHM state; an explicit caller setting always wins.
+DEFAULT_TEST_TRANSPORT_ENV = {'FASTDDS_BUILTIN_TRANSPORTS': 'UDPv4'}
+
+
+def apply_test_transport_defaults(environ=None):
+    """Apply default DDS transport env into ``environ`` (default os.environ)."""
+    env = os.environ if environ is None else environ
+    for key, value in DEFAULT_TEST_TRANSPORT_ENV.items():
+        env.setdefault(key, value)
+
+
 def _env_flag(name, environ=None):
     """Return True when environment variable ``name`` is set to a yes.
 
@@ -1290,6 +1308,7 @@ def main(argv=None):
                 prune=not narrowed, explicit=True)
         return 1 if (rc or baseline_error) else 0
 
+    apply_test_transport_defaults()
     print(f'tier: {args.tier}', flush=True)
     if narrowed:
         print('*** PARTIAL RUN: only {} -- not a whole-workspace verdict ***'
