@@ -24,11 +24,16 @@ one yields ``None``, and the refusal names every location (mirroring the store's
 wording).
 """
 
+from types import SimpleNamespace
+
+from builtin_interfaces.msg import Time as RosTime
 from geometry_msgs.msg import Pose as RosPose
 from robot_nav.semantic_nav import (
     pose_from_robot_pose,
     resolve_location,
+    SemanticNavNode,
     unknown_location_error,
+    WaitBudget,
 )
 from robot_skills import Point, Pose, Quaternion
 from robot_world import WorldDocument
@@ -123,3 +128,205 @@ def test_the_shipped_world_resolves_kitchen():
     # The message the bridge would send keeps the identity orientation.
     message = pose_from_robot_pose(pose)
     assert message.orientation.w == 1.0
+
+
+class _FakeTime:
+
+    def __init__(self, ns):
+        self.ns = ns
+
+    def __sub__(self, other):
+        return SimpleNamespace(nanoseconds=self.ns - other.ns)
+
+    def to_msg(self):
+        return RosTime()
+
+
+class _FakeClock:
+
+    def __init__(self, active=False):
+        self.ns = 0
+        self.active = active
+
+    def now(self):
+        return _FakeTime(self.ns)
+
+    def advance(self, seconds):
+        self.ns += int(seconds * 1e9)
+
+    @property
+    def ros_time_is_active(self):
+        # Match real rclpy Clock.ros_time_is_active (a bool @property).
+        return self.active
+
+
+class _FakeMonotonic:
+
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds):
+        self.t += seconds
+
+
+def _budget(timeout_s=120.0, use_sim_time=True, clock_active=True):
+    clock = _FakeClock(active=clock_active)
+    mono = _FakeMonotonic()
+    return WaitBudget(clock, timeout_s, use_sim_time, monotonic=mono), clock, mono
+
+
+def test_wait_budget_measures_sim_seconds_when_sim_time_is_active():
+    budget, clock, mono = _budget(timeout_s=120.0)
+
+    # 120 wall seconds pass while sim only advances 50s: must NOT time out.
+    mono.advance(120.0)
+    clock.advance(50.0)
+    assert not budget.expired()
+
+    # Now reach 120 simulated seconds: expires.
+    mono.advance(0.0)
+    clock.advance(70.0)
+    assert budget.expired()
+
+
+def test_wait_budget_wall_ceiling_stops_a_frozen_sim_clock():
+    budget, clock, mono = _budget(timeout_s=10.0)
+    # Ceiling = 10 * 3 + 30 = 60 wall seconds; clock stays frozen at 0.
+    mono.advance(30.0)
+    assert not budget.expired()
+    mono.advance(31.0)
+    assert budget.expired()
+    assert 'wall elapsed 61.0s' in budget.timeout_reason()
+
+
+def test_wait_budget_supports_legacy_method_style_ros_time_active():
+    """Duck-typed clocks exposing ``ros_time_is_active()`` method also work."""
+    class _MethodClock:
+        def __init__(self):
+            self.ns = 0
+            self.t = _FakeTime(0)
+
+        def now(self):
+            return self.t
+
+        def ros_time_is_active(self):
+            return True
+
+    clock = _MethodClock()
+    mono = _FakeMonotonic()
+    budget = WaitBudget(clock, 20.0, True, monotonic=mono)
+    mono.advance(30.0)
+    assert not budget.expired()
+    clock.t = _FakeTime(21 * 10**9)
+    assert budget.expired()
+
+
+def test_wait_budget_uses_wall_clock_without_active_sim_time():
+    # use_sim_time=False: plain wall budget regardless of clock advances.
+    budget, clock, mono = _budget(timeout_s=20.0, use_sim_time=False)
+    clock.advance(500.0)
+    assert not budget.expired()
+    mono.advance(20.1)
+    assert budget.expired()
+
+    # use_sim_time=True but sim clock inactive: falls back to wall budget.
+    budget2, _, mono2 = _budget(
+        timeout_s=20.0, use_sim_time=True, clock_active=False)
+    mono2.advance(20.1)
+    assert budget2.expired()
+
+
+def _drive_node_stub(wait_results, send_future=None):
+    results = iter(wait_results)
+
+    def _fake_wait(predicate, what, timeout):
+        return next(results)
+
+    clock = _FakeClock(active=True)
+    client = SimpleNamespace(
+        server_is_ready=lambda: True,
+        send_goal_async=lambda goal: send_future,
+    )
+    return SimpleNamespace(
+        _wait_for=_fake_wait,
+        _navigate_client=client,
+        _navigate_action='/navigate_to_pose',
+        get_clock=lambda: clock,
+    ), client
+
+
+def test_drive_to_cancels_nav2_goal_when_result_times_out():
+    cancels = []
+    goal_handle = SimpleNamespace(
+        accepted=True,
+        get_result_async=lambda: SimpleNamespace(done=lambda: False),
+        cancel_goal_async=lambda: cancels.append('goal_cancel'),
+    )
+    send_future = SimpleNamespace(result=lambda: goal_handle)
+    node, _ = _drive_node_stub(
+        [True, True, False], send_future=send_future)
+
+    ok, message = SemanticNavNode._drive_to(node, RosPose(), 120.0)
+
+    assert not ok
+    assert '120' in message
+    assert cancels == ['goal_cancel']
+
+
+def test_drive_to_cancels_send_future_when_accept_times_out():
+    cancels = []
+    send_future = SimpleNamespace(
+        cancel=lambda: cancels.append('send_cancel'))
+    node, _ = _drive_node_stub(
+        [True, False], send_future=send_future)
+
+    ok, message = SemanticNavNode._drive_to(node, RosPose(), 120.0)
+
+    assert not ok
+    assert 'accept' in message
+    assert cancels == ['send_cancel']
+
+
+def test_record_arrival_cancels_world_write_future_on_timeout():
+    cancels = []
+    future = SimpleNamespace(cancel=lambda: cancels.append('write_cancel'))
+    results = iter([True, False])
+    client = SimpleNamespace(
+        service_is_ready=lambda: True,
+        call_async=lambda request: future,
+    )
+    node = SimpleNamespace(
+        _wait_for=lambda predicate, what, timeout: next(results),
+        _set_start_client=client,
+        _set_start_service='/world_query/set_start_location',
+    )
+
+    error = SemanticNavNode._record_arrival(node, 'kitchen', 30.0)
+
+    assert 'did not answer' in error
+    assert cancels == ['write_cancel']
+
+
+def test_execute_internal_exception_returns_nonempty_reason():
+    calls = []
+    logs = []
+    handle = SimpleNamespace(
+        request=SimpleNamespace(location='kitchen'),
+        abort=lambda: calls.append('abort'),
+        succeed=lambda: calls.append('succeed'),
+    )
+    node = SimpleNamespace(
+        _execute_inner=lambda gh, res: (_ for _ in ()).throw(
+            RuntimeError('boom inside bridge')),
+        get_logger=lambda: SimpleNamespace(error=lambda msg: logs.append(msg)),
+    )
+
+    result = SemanticNavNode._execute(node, handle)
+
+    assert result.success is False
+    assert 'RuntimeError' in result.error and 'boom inside bridge' in result.error
+    assert calls == ['abort'] and 'succeed' not in calls
+    assert logs and 'Traceback' in logs[0]
