@@ -298,6 +298,8 @@ def test_orientation_error_is_zero_for_the_same_rotation_and_bounded():
     assert q == pytest.approx(
         (0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2)), abs=1e-9)
     assert _orientation_error(rotated, quaternion) == pytest.approx(yaw)
+
+
 def _parent_map(edges):
     parents = {}
     for _name, parent, child in edges:
