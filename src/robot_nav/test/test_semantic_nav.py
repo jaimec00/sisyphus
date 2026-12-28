@@ -330,3 +330,65 @@ def test_execute_internal_exception_returns_nonempty_reason():
     assert 'RuntimeError' in result.error and 'boom inside bridge' in result.error
     assert calls == ['abort'] and 'succeed' not in calls
     assert logs and 'Traceback' in logs[0]
+
+
+def _nav_goal_handle(location='kitchen'):
+    calls = []
+    handle = SimpleNamespace(
+        request=SimpleNamespace(location=location),
+        abort=lambda: calls.append('abort'),
+        succeed=lambda: calls.append('succeed'),
+    )
+    return handle, calls
+
+
+def test_semantic_nav_rejects_second_goal_as_busy_without_calling_nav():
+    import threading
+
+    lock = threading.Lock()
+    lock.acquire()
+    try:
+        handle, calls = _nav_goal_handle('kitchen')
+        node = SimpleNamespace(_goal_lock=lock)
+        result = SemanticNavNode._execute(node, handle)
+        assert result.success is False
+        assert 'busy' in result.error
+        assert calls == ['abort']
+        assert lock.locked()
+    finally:
+        lock.release()
+    assert not lock.locked()
+
+
+def test_semantic_nav_busy_lock_released_on_success_and_exception():
+    import threading
+    from robot_skills import Pose
+
+    lock = threading.Lock()
+    handle, calls = _nav_goal_handle('kitchen')
+    document = SimpleNamespace(locations={'kitchen': Pose()})
+
+    node = SimpleNamespace(
+        _goal_lock=lock,
+        get_parameter=lambda name: SimpleNamespace(
+            get_parameter_value=lambda: SimpleNamespace(double_value=1.0)),
+        get_logger=lambda: SimpleNamespace(error=lambda msg: None),
+        _read_world=lambda timeout: document,
+        _drive_to=lambda pose, timeout: (True, 4),
+        _record_arrival=lambda location, timeout: '',
+    )
+    node._execute_inner = lambda gh, res: SemanticNavNode._execute_inner(
+        node, gh, res)
+    result = SemanticNavNode._execute(node, handle)
+    assert result.success is True
+    assert calls == ['succeed']
+    assert not lock.locked()
+
+    def _boom(pose, timeout):
+        raise RuntimeError('simulated drive crash')
+
+    node._drive_to = _boom
+    result2 = SemanticNavNode._execute(node, handle)
+    assert result2.success is False
+    assert 'simulated drive crash' in result2.error
+    assert not lock.locked()
