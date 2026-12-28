@@ -369,6 +369,21 @@ def observation(stack):
         stack, scene_client, gs.OBJECT_ID, present=True, timeout=60.0)
     record['scene_ids_after'] = world_after or set()
     record['attached_after'] = attached_after or set()
+
+    # Read the object's pose back from robot_world via its D35 service (not
+    # the file directly) to verify world store reflects the moved object.
+    import json
+    from robot_world import WorldDocument
+    from robot_world_ros_interfaces.srv import GetWorld
+    world_client = stack.client(GetWorld, pp.WORLD_SERVICE)
+    world_response = stack.call(world_client, GetWorld.Request(), timeout=15.0)
+    assert world_response is not None
+    world_doc = WorldDocument.from_dict(json.loads(world_response.world_json))
+    wobj = next((o for o in world_doc.objects
+                 if o.object_id == gs.OBJECT_ID), None)
+    record['world_object_pos_after'] = (
+        (wobj.pose.position.x, wobj.pose.position.y, wobj.pose.position.z)
+        if wobj is not None else None)
     for stage, _ in record['feedback']:
         record['stages'].append(stage)
     lines = stack.logs.splitlines()
@@ -606,6 +621,15 @@ def test_planning_scene_is_restored_after_the_pick_and_place(observation):
         'the planning scene never got %r back after the action; the exclusion '
         'was left in place (scene: %r)'
         % (gs.OBJECT_ID, sorted(observation['scene_ids_after'])))
+    # World store pose must agree with the sim's resting object (not stale seed).
+    wpos = observation['world_object_pos_after']
+    sim_pos = observation['final_object'][0]
+    assert wpos is not None, 'remote missing from world document after action'
+    assert math.dist(wpos, sim_pos) <= 0.03, (
+        'world store object pose %r does not match sim resting pose %r'
+        % (wpos, sim_pos))
+    assert 'sync_world_pose' in observation['stages'], (
+        'sync_world_pose stage never emitted: %r' % observation['stages'][-8:])
 
 
 # -- pure helpers (no robot, no graph) --------------------------------------
@@ -840,3 +864,54 @@ def test_pose_conversion_round_trips_through_the_action_message():
     assert normalized == ((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0))
     normalized = pp.normalized_pose(((0.0, 0.0, 0.0), (2.0, 0.0, 0.0, 0.0)))
     assert normalized == ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0))
+
+
+def test_sync_object_pose_to_world_writes_measured_pose_via_service():
+    """Sends measured pose to update_object_pose and returns it on success."""
+    from types import SimpleNamespace
+
+    seq = object.__new__(pp.PickAndPlaceSequencer)
+    seq._object_id = 'remote_1'
+    measured = ((0.15, -0.25, 0.67), (0.0, 0.0, 0.0, 1.0))
+    seq.object_world_pose = lambda: measured
+    seen = {}
+    fake_client = object()
+
+    def _fake_client(srv_type, name):
+        seen['srv_type'] = srv_type
+        seen['name'] = name
+        return fake_client
+
+    def _fake_call(client, request):
+        seen['request'] = request
+        return SimpleNamespace(success=True, error='')
+
+    seq._client = _fake_client
+    seq._call = _fake_call
+
+    result = seq.sync_object_pose_to_world()
+
+    assert result == measured
+    assert seen['srv_type'] is pp.UpdateObjectPose
+    assert seen['name'] == pp.WORLD_UPDATE_POSE_SERVICE
+    request = seen['request']
+    assert request.object_id == 'remote_1'
+    assert request.pose.position.x == 0.15
+    assert request.pose.position.y == -0.25
+    assert request.pose.position.z == 0.67
+    assert request.pose.orientation.w == 1.0
+
+
+def test_sync_object_pose_to_world_refusal_raises_sequence_error():
+    """A refused store write raises SequenceError (stage records failure)."""
+    from types import SimpleNamespace
+
+    seq = object.__new__(pp.PickAndPlaceSequencer)
+    seq._object_id = 'remote_1'
+    seq.object_world_pose = lambda: ((0.15, -0.25, 0.67), (0.0, 0.0, 0.0, 1.0))
+    seq._client = lambda srv_type, name: object()
+    seq._call = lambda client, request: SimpleNamespace(
+        success=False, error='store refused write')
+
+    with pytest.raises(gs.SequenceError, match='store refused write'):
+        seq.sync_object_pose_to_world()

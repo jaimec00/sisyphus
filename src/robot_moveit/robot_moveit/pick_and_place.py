@@ -96,13 +96,14 @@ from robot_moveit.grasp_sequence import (
 )
 from robot_moveit_ros_interfaces.action import PickAndPlace
 from robot_world import WorldDocument
-from robot_world_ros_interfaces.srv import GetWorld
+from robot_world_ros_interfaces.srv import GetWorld, UpdateObjectPose
 
 __all__ = [
     'ACTION_NAME', 'CARRY_STEP_M', 'GRIPPER_OPEN_RAD', 'LOWER_STEP_M',
     'PART_FOLLOWED_MIN_DISPLACEMENT_M', 'PLACE_CLEARANCE_M',
     'PLACE_ORIENTATION_TOL_DEG', 'PLACE_TOLERANCE_M',
     'PLACE_UPRIGHT_TOL_DEG', 'RELEASE_CLEAR_ANGLE', 'RELEASE_MAX_STEPS',
+    'WORLD_UPDATE_POSE_SERVICE',
     'RELEASE_SETTLE_S', 'RELEASE_STEP_RAD', 'REST_HALF_HEIGHT_M',
     'TIP_SUPPORT_CLEARANCE_M', 'PickAndPlaceNode', 'PickAndPlaceResult',
     'PickAndPlaceSequencer', 'carry_verdict', 'gripper_open_verdict',
@@ -118,6 +119,9 @@ ACTION_NAME = 'pick_and_place'
 #: The world query service a ``target_location`` is resolved from (D35). Read
 #: only: the pick-and-place path never writes the world document.
 WORLD_SERVICE = '/world_query/get_world'
+
+#: World-service write path used to persist the object's resting pose.
+WORLD_UPDATE_POSE_SERVICE = '/world_query/update_object_pose'
 
 #: How long the node waits for the world query for a location target.
 WORLD_WAIT_TIMEOUT_S = 30.0
@@ -688,6 +692,14 @@ class PickAndPlaceSequencer(GraspSequencer):
             # the scene exclusion OR the tightened search parameters behind
             # would silently change how the next caller plans.
             try:
+                # _stage already recorded ('sync_world_pose', False, detail)
+                # on failure (which makes result.success False); catch here so
+                # scene restore and parameter cleanup always still run.
+                self._stage(result, 'sync_world_pose',
+                            self.sync_object_pose_to_world)
+            except SequenceError:
+                pass
+            try:
                 self._stage(result, 'restore_scene',
                             self.restore_planning_scene)
             except SequenceError as exc:
@@ -841,6 +853,31 @@ class PickAndPlaceSequencer(GraspSequencer):
                 break
         else:
             self._log('lower stopped at %d legs' % LOWER_MAX_LEGS)
+
+    def sync_object_pose_to_world(self):
+        """Write the sim's measured object pose into ``robot_world`` via service.
+
+        Runs before ``restore_scene`` clears ``excluded_object_ids`` so the
+        planning-scene bridge (which mirrors ``get_world`` on its timer) re-adds
+        the object at its actual resting pose instead of the seed pose. Uses
+        the D35 world write service (never store/file internals) and never
+        touches ``held_by`` (D30). Returns the measured pose tuple.
+
+        Raises ``SequenceError`` if the pose cannot be read or the store
+        refuses/does not durably write it.
+        """
+        pose = self.object_world_pose()
+        request = UpdateObjectPose.Request()
+        request.object_id = self._object_id
+        request.pose = pose_message_from_tuple(pose)
+        response = self._call(
+            self._client(UpdateObjectPose, WORLD_UPDATE_POSE_SERVICE),
+            request)
+        if not response.success:
+            raise SequenceError(
+                'world pose update refused for %s: %s'
+                % (self._object_id, response.error))
+        return pose
 
     def _partial_release(self):
         """Unload the pinch to ``RELEASE_CLEAR_ANGLE`` in measured steps.
