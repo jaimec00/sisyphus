@@ -12,16 +12,22 @@ Neither test skips: CI installs ``libosmesa6`` in ``ci-setup.sh`` and OSMesa is
 verified to render headless there, so a skip would hide a broken renderer.
 """
 
+import multiprocessing
 import os
 import signal
 import subprocess
 import threading
 import time
+import traceback
 
 import numpy as np
 import pytest
 
 pytestmark = pytest.mark.nightly
+
+# Bind MuJoCo's GL backend to OSMesa before anything in this process imports mujoco.
+if not os.environ.get('MUJOCO_GL', '').strip():
+    os.environ['MUJOCO_GL'] = 'osmesa'
 
 BRIDGE_TEST_DOMAIN = '170'
 
@@ -67,37 +73,68 @@ def _stop(process, group, reader):
     reader.join(timeout=2.0)
 
 
-def test_offscreen_renderer_produces_valid_rgbd_on_osmesa(tmp_path):
-    """Pure offscreen OSMesa render returns finite metric RGB+depth without skips."""
-    from robot_description.mjcf_model import write_mjcf_model
-    from robot_perception.rgbd_core import (
-        DEFAULT_CAMERA_NAME,
-        inject_head_camera,
-        render_rgbd_frame,
-    )
-    import mujoco
-
-    assert os.environ.get('MUJOCO_GL') == 'osmesa', (
-        'CI should default to OSMesa (libOSMesa present), got MUJOCO_GL=%r'
-        % os.environ.get('MUJOCO_GL'))
-    xml_text = write_mjcf_model(
-        str(tmp_path / 'scene.xml'), base_free_joint=True)
-    injected = inject_head_camera(xml_text, fovy_deg=50.0)
-    model = mujoco.MjModel.from_xml_string(injected)
-    data = mujoco.MjData(model)
-    mujoco.mj_forward(model, data)
-    renderer = mujoco.Renderer(model, 120, 160)
+def _offscreen_render_worker(out_dir, out_q):
+    """Spawned child: bind OSMesa before importing mujoco, render one frame."""
+    os.environ['MUJOCO_GL'] = 'osmesa'
     try:
-        rgb, depth = render_rgbd_frame(
-            model, data, renderer, DEFAULT_CAMERA_NAME)
-    finally:
-        renderer.close()
+        from robot_description.mjcf_model import write_mjcf_model
+        from robot_perception.rgbd_core import (
+            DEFAULT_CAMERA_NAME,
+            inject_head_camera,
+            render_rgbd_frame,
+        )
+        import mujoco
+        import numpy as np
 
-    assert rgb.shape == (120, 160, 3) and rgb.dtype == np.uint8
-    assert depth.shape == (120, 160) and depth.dtype == np.float32
-    assert int(np.max(rgb)) > int(np.min(rgb)), 'rendered RGB frame has no contrast'
-    assert np.all(np.isfinite(depth)), 'depth image contains NaN or inf'
-    assert float(np.max(depth)) > 0.5, 'no scene geometry visible in depth frame'
+        xml_text = write_mjcf_model(
+            os.path.join(out_dir, 'scene.xml'), base_free_joint=True)
+        injected = inject_head_camera(xml_text, fovy_deg=50.0)
+        model = mujoco.MjModel.from_xml_string(injected)
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        renderer = mujoco.Renderer(model, 120, 160)
+        try:
+            rgb, depth = render_rgbd_frame(
+                model, data, renderer, DEFAULT_CAMERA_NAME)
+        finally:
+            renderer.close()
+
+        checks = {
+            'rgb_shape_dtype': (rgb.shape == (120, 160, 3)
+                                and rgb.dtype == np.uint8),
+            'depth_shape_dtype': (depth.shape == (120, 160)
+                                  and depth.dtype == np.float32),
+            'rgb_contrast': int(np.max(rgb)) > int(np.min(rgb)),
+            'depth_finite': bool(np.all(np.isfinite(depth))),
+            'depth_visible_geometry': float(np.max(depth)) > 0.5,
+        }
+        if not all(checks.values()):
+            raise AssertionError(f'offscreen RGB-D checks failed: {checks}')
+        out_q.put(('ok', f'checks passed: {checks}'))
+    except Exception:  # noqa: BLE001 - forward full child traceback to parent
+        out_q.put(('error', traceback.format_exc()))
+
+
+def test_offscreen_renderer_produces_valid_rgbd_on_osmesa(tmp_path):
+    """Spawned interpreter renders RGB-D on OSMesa (isolated from import order)."""
+    ctx = multiprocessing.get_context('spawn')
+    out_q = ctx.Queue()
+    proc = ctx.Process(
+        target=_offscreen_render_worker, args=(str(tmp_path), out_q))
+    proc.start()
+    proc.join(timeout=90.0)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(timeout=10.0)
+        raise AssertionError('offscreen OSMesa render subprocess timed out (>90s)')
+    try:
+        status, detail = out_q.get(timeout=5.0)
+    except Exception as exc:  # noqa: BLE001 - report child exitcode if queue empty
+        raise AssertionError(
+            f'offscreen worker exited without result: exitcode={proc.exitcode} '
+            f'({exc!r})') from exc
+    assert status == 'ok' and proc.exitcode == 0, (
+        f'offscreen OSMesa worker failed (exitcode={proc.exitcode}):\n{detail}')
 
 
 def test_ros_bridge_publishes_rgb_depth_and_camera_info_from_live_sim(tmp_path):

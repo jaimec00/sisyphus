@@ -30,6 +30,7 @@ import ctypes.util
 from dataclasses import dataclass
 import math
 import os
+import time
 import xml.etree.ElementTree as ET
 
 if not os.environ.get('MUJOCO_GL', '').strip():
@@ -45,6 +46,7 @@ __all__ = [
     'DEFAULT_SITE_NAME',
     'Intrinsics',
     'build_camera_info_msg',
+    'collect_batch_futures',
     'build_image_msgs',
     'inject_head_camera',
     'free_joint_bodies',
@@ -344,3 +346,29 @@ def hinge_joint_names(model) -> list[tuple[int, str]]:
         jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j)
         out.append((adr, str(jname)))
     return out
+
+
+def collect_batch_futures(futures_by_key, timeout_s, *,
+                          monotonic=time.monotonic, sleep=time.sleep):
+    """Wait once for already-dispatched futures under ONE shared deadline.
+
+    Sequential per-key waits stack N timeout windows when several peers fail
+    to answer; batching futures and waiting on all of them under one deadline
+    bounds the whole round to ``timeout_s`` seconds. Returns
+    ``(done_dict, sorted_unfinished_keys)``; unfinished futures are cancelled
+    and never included in ``done_dict``.
+    """
+    if timeout_s < 0:
+        raise ValueError(f'timeout_s must be >= 0, got {timeout_s!r}')
+    deadline = float(monotonic()) + float(timeout_s)
+    while True:
+        missing = sorted(k for k, f in futures_by_key.items() if not f.done())
+        if not missing:
+            return dict(futures_by_key), []
+        remaining = deadline - float(monotonic())
+        if remaining <= 0.0:
+            for key in missing:
+                futures_by_key[key].cancel()
+            done = {k: f for k, f in futures_by_key.items() if f.done()}
+            return done, missing
+        sleep(min(0.005, remaining))

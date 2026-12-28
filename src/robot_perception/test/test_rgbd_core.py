@@ -21,6 +21,7 @@ import pytest
 from robot_perception.rgbd_core import (
     build_camera_info_msg,
     build_image_msgs,
+    collect_batch_futures,
     DEFAULT_CAMERA_NAME,
     free_joint_bodies,
     hinge_joint_names,
@@ -187,3 +188,59 @@ def test_write_free_joint_pose_and_joint_maps_match_ros_conventions(derived_xml)
     col_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, 'column_lift')
     with pytest.raises(ValueError):
         write_free_joint_pose(model, data, col_jid, (0, 0, 0), (0, 0, 0, 1))
+
+
+class _FakeFuture:
+    """Minimal future double with controllable completion."""
+
+    def __init__(self):
+        self._done = False
+        self.cancelled = False
+
+    def done(self):
+        """Return whether the future is complete."""
+        return self._done
+
+    def cancel(self):
+        """Mark cancelled and record that cancellation happened."""
+        self.cancelled = True
+        return True
+
+    def complete(self):
+        """Mark complete without cancelling."""
+        self._done = True
+
+
+def test_collect_batch_futures_returns_immediately_when_all_done():
+    """No sleeping and no cancelling when every future is already done."""
+    futures = {'a': _FakeFuture(), 'b': _FakeFuture()}
+    for f in futures.values():
+        f.complete()
+
+    def _no_sleep(_s):
+        raise AssertionError('sleep must not be called when all done')
+
+    done, missing = collect_batch_futures(futures, 0.5, sleep=_no_sleep)
+    assert set(done) == {'a', 'b'} and missing == []
+    assert all(not f.cancelled for f in futures.values())
+
+
+def test_collect_batch_futures_uses_one_shared_deadline_and_cancels_rest():
+    """Late and missing keys share one window; only unfinished are cancelled."""
+    futures = {'a': _FakeFuture(), 'b': _FakeFuture(), 'c': _FakeFuture()}
+    clock = {'t': 100.0}
+
+    def _sleep(seconds):
+        clock['t'] += seconds
+        if clock['t'] >= 100.03:
+            futures['a'].complete()
+        if clock['t'] >= 100.11:
+            futures['b'].complete()
+
+    done, missing = collect_batch_futures(
+        futures, 0.2, monotonic=lambda: clock['t'], sleep=_sleep)
+    assert set(done) == {'a', 'b'}
+    assert missing == ['c']
+    assert futures['c'].cancelled and futures['c'] not in done.values()
+    assert not futures['a'].cancelled and not futures['b'].cancelled
+    assert clock['t'] <= 100.2 + 1e-6

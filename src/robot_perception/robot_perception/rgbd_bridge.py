@@ -41,6 +41,7 @@ from rclpy.node import Node  # noqa: E402
 from robot_perception.rgbd_core import (  # noqa: E402
     build_camera_info_msg,
     build_image_msgs,
+    collect_batch_futures,
     DEFAULT_CAMERA_NAME,
     DEFAULT_FOVY_DEG,
     DEFAULT_SITE_NAME,
@@ -101,6 +102,7 @@ class HeadlessRgbdBridgeNode(Node):
         self._free_joints = []
         self._joint_map = {}
         self._busy = False
+        self._logged_first_frame = False
 
         self._group = ReentrantCallbackGroup()
         self._color_pub = self.create_publisher(
@@ -156,43 +158,61 @@ class HeadlessRgbdBridgeNode(Node):
             f'camera {self._camera_name!r} -> {self._frame_id!r}')
         return True
 
-    def _read_body_pose(self, body_name: str):
+    def _read_body_poses_batch(self, body_names):
+        """Query all ``body_names`` concurrently; return ``(poses, errors)``."""
+        poses = {}
+        errors = {}
+        if not body_names:
+            return poses, errors
         if not self._body_client.service_is_ready():
             if not self._body_client.wait_for_service(
                     timeout_sec=self._service_timeout_s):
-                return None
-        req = GetBodyState.Request()
-        req.body_name = body_name
-        future = self._body_client.call_async(req)
-        deadline = time.monotonic() + self._service_timeout_s
-        while not future.done() and time.monotonic() < deadline:
-            time.sleep(0.003)
-        if not future.done():
-            future.cancel()
-            return None
-        try:
-            response = future.result()
-        except Exception:  # noqa: BLE001 - transport error -> skip frame
-            return None
-        if response is None or not response.success:
-            return None
-        p = response.pose.position
-        q = response.pose.orientation
-        return ((float(p.x), float(p.y), float(p.z)),
-                (float(q.x), float(q.y), float(q.z), float(q.w)))
+                for name in body_names:
+                    errors[name] = 'service not ready'
+                return poses, errors
 
-    def _sync_qpos(self) -> bool:
+        futures = {}
+        for name in body_names:
+            req = GetBodyState.Request()
+            req.body_name = name
+            futures[name] = self._body_client.call_async(req)
+
+        done, missing = collect_batch_futures(
+            futures, self._service_timeout_s)
+        for name in missing:
+            errors[name] = 'response timeout'
+        for name, future in done.items():
+            try:
+                response = future.result()
+            except Exception as exc:  # noqa: BLE001 - report transport error
+                errors[name] = f'{type(exc).__name__}: {exc}'
+                continue
+            if response is None or not response.success:
+                msg = getattr(response, 'message', 'no response')
+                errors[name] = f'refused ({msg})'
+                continue
+            p = response.pose.position
+            q = response.pose.orientation
+            poses[name] = ((float(p.x), float(p.y), float(p.z)),
+                           (float(q.x), float(q.y), float(q.z), float(q.w)))
+        return poses, errors
+
+    def _sync_qpos(self):
+        """Sync mirror qpos from live sim; return ``(ok, detail_message)``."""
         for adr, jname in self._hinges:
             if jname in self._joint_map:
                 self._data.qpos[adr] = self._joint_map[jname]
+        names = [body_name for _jid, body_name in self._free_joints]
+        poses, errors = self._read_body_poses_batch(names)
+        if errors:
+            first = sorted(errors.items())[0]
+            return False, (f'{len(errors)}/{len(names)} body poses failed '
+                           f'(first {first[0]!r}: {first[1]})')
         for joint_id, body_name in self._free_joints:
-            pose = self._read_body_pose(body_name)
-            if pose is None:
-                return False
-            write_free_joint_pose(
-                self._model, self._data, joint_id, pose[0], pose[1])
+            pos, quat = poses[body_name]
+            write_free_joint_pose(self._model, self._data, joint_id, pos, quat)
         mujoco.mj_forward(self._model, self._data)
-        return True
+        return True, 'ok'
 
     def _on_timer(self) -> None:
         if self._busy:
@@ -201,10 +221,17 @@ class HeadlessRgbdBridgeNode(Node):
         try:
             if not self._ensure_model():
                 return
-            if not self._sync_qpos():
+            t0 = time.monotonic()
+            ok, detail = self._sync_qpos()
+            t1 = time.monotonic()
+            if not ok:
+                self.get_logger().warn(
+                    f'RGB-D frame skipped ({t1 - t0:.3f}s sync): {detail}',
+                    throttle_duration_sec=2.0)
                 return
             rgb, depth = render_rgbd_frame(
                 self._model, self._data, self._renderer, self._camera_name)
+            t2 = time.monotonic()
             stamp = self.get_clock().now().to_msg()
             color_msg, depth_msg = build_image_msgs(
                 rgb, depth, stamp, self._frame_id)
@@ -216,6 +243,18 @@ class HeadlessRgbdBridgeNode(Node):
             self._depth_pub.publish(depth_msg)
             self._color_info_pub.publish(color_info)
             self._depth_info_pub.publish(depth_info)
+            if not self._logged_first_frame:
+                self._logged_first_frame = True
+                self.get_logger().info(
+                    f'RGB-D first frame published ({self._width}x{self._height}): '
+                    f'sync={t1 - t0:.3f}s render={t2 - t1:.3f}s')
+            elif t2 - t1 > 2.0:
+                self.get_logger().warn(
+                    f'RGB-D slow render: {t2 - t1:.3f}s',
+                    throttle_duration_sec=10.0)
+        except Exception as exc:  # noqa: BLE001 - timer must not kill node silently
+            self.get_logger().error(
+                f'RGB-D timer error: {type(exc).__name__}: {exc}')
         finally:
             self._busy = False
 
