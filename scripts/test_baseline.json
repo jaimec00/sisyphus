@@ -4,7 +4,7 @@
     "_workspace_tooling": 177,
     "robot_backends": 116,
     "robot_brain": 33,
-    "robot_bringup": 9,
+    "robot_bringup": 12,
     "robot_description": 103,
     "robot_mcp": 102,
     "robot_moveit": 55,

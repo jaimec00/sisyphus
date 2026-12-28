@@ -51,6 +51,7 @@ import threading
 import time
 
 import pytest
+from test_mujoco_launch import SingleFlight
 
 # Full Nav2 + MuJoCo drive. Deselected by `pixi run test`; run with
 # `pixi run test-nightly`.
@@ -584,19 +585,16 @@ def _drive_probe_worker(vx, wz, duration, domain_id):
         # -- the nav stack is up: bt_navigator + controller_server ACTIVE.
         def _lifecycle_active(node_name):
             client = node.create_client(GetState, '/%s/get_state' % node_name)
+            calls = SingleFlight(client, GetState.Request)
             deadline = time.monotonic() + LAUNCH_READY_TIMEOUT_S
             while time.monotonic() < deadline:
-                executor.spin_once(timeout_sec=0.1)
                 if _bringup_aborted():
                     return False
-                if not client.service_is_ready():
-                    continue
-                future = client.call_async(GetState.Request())
-                executor.spin_until_future_complete(future, timeout_sec=5.0)
-                if future.done() and future.result() is not None:
-                    if future.result().current_state.id == (
-                            State.PRIMARY_STATE_ACTIVE):
-                        return True
+                response = calls.poll(executor)
+                if response is not None and (
+                        response.current_state.id == (
+                            State.PRIMARY_STATE_ACTIVE)):
+                    return True
             return False
 
         assert _lifecycle_active('bt_navigator'), (
@@ -609,20 +607,16 @@ def _drive_probe_worker(vx, wz, duration, domain_id):
             ListControllers, '/controller_manager/list_controllers')
         deadline = time.monotonic() + LAUNCH_READY_TIMEOUT_S
         base_active = False
+        cm_calls = SingleFlight(cm_client, ListControllers.Request)
         while time.monotonic() < deadline:
-            executor.spin_once(timeout_sec=0.1)
             if _bringup_aborted():
                 break
-            if not cm_client.service_is_ready():
-                continue
-            future = cm_client.call_async(ListControllers.Request())
-            executor.spin_until_future_complete(future, timeout_sec=5.0)
-            if future.done() and future.result() is not None:
-                if any(c.name == 'base_velocity_controller'
-                       and c.state == 'active'
-                       for c in future.result().controller):
-                    base_active = True
-                    break
+            response = cm_calls.poll(executor)
+            if response is not None and any(
+                    c.name == 'base_velocity_controller' and c.state == 'active'
+                    for c in response.controller):
+                base_active = True
+                break
         assert base_active, (
             'base_velocity_controller never became active\n%s' % _logs())
 
@@ -631,18 +625,16 @@ def _drive_probe_worker(vx, wz, duration, domain_id):
         assert state_client.wait_for_service(timeout_sec=30.0), (
             '/mujoco_get_body_state not available\n%s' % _logs())
 
-        def _base_state():
-            executor.spin_once(timeout_sec=0.05)
-            if not state_client.service_is_ready():
-                return None
+        def _base_state_request():
             request = GetBodyState.Request()
             request.body_name = 'base_link'
-            future = state_client.call_async(request)
-            executor.spin_until_future_complete(future, timeout_sec=5.0)
-            if not future.done() or future.result() is None:
-                return None
-            response = future.result()
-            if not response.success:
+            return request
+
+        state_calls = SingleFlight(state_client, _base_state_request)
+
+        def _base_state():
+            response = state_calls.poll(executor, spin_timeout_s=0.05)
+            if response is None or not response.success:
                 return None
             return response.pose
 
@@ -655,7 +647,10 @@ def _drive_probe_worker(vx, wz, duration, domain_id):
         twist.linear.x = float(vx)
         twist.angular.z = float(wz)
 
-        start = _base_state()
+        start_deadline = time.monotonic() + 30.0
+        start = None
+        while time.monotonic() < start_deadline and start is None:
+            start = _base_state()
         assert start is not None, (
             'GetBodyState(base_link) failed; is the base free?\n%s' % _logs())
         start_xy = (start.position.x, start.position.y)
@@ -811,19 +806,16 @@ def _goal_probe_worker(domain_id, goal=(GOAL_X, GOAL_Y, GOAL_YAW)):
 
         def _lifecycle_active(node_name):
             client = node.create_client(GetState, '/%s/get_state' % node_name)
+            calls = SingleFlight(client, GetState.Request)
             deadline = time.monotonic() + LAUNCH_READY_TIMEOUT_S
             while time.monotonic() < deadline:
-                executor.spin_once(timeout_sec=0.1)
                 if _bringup_aborted():
                     return False
-                if not client.service_is_ready():
-                    continue
-                future = client.call_async(GetState.Request())
-                executor.spin_until_future_complete(future, timeout_sec=5.0)
-                if future.done() and future.result() is not None:
-                    if future.result().current_state.id == (
-                            State.PRIMARY_STATE_ACTIVE):
-                        return True
+                response = calls.poll(executor)
+                if response is not None and (
+                        response.current_state.id == (
+                            State.PRIMARY_STATE_ACTIVE)):
+                    return True
             return False
 
         assert _lifecycle_active('bt_navigator'), (
@@ -835,22 +827,23 @@ def _goal_probe_worker(domain_id, goal=(GOAL_X, GOAL_Y, GOAL_YAW)):
         assert state_client.wait_for_service(timeout_sec=30.0), (
             '/mujoco_get_body_state not available\n%s' % _logs())
 
-        def _base_state():
-            executor.spin_once(timeout_sec=0.05)
-            if not state_client.service_is_ready():
-                return None
+        def _base_state_request():
             request = GetBodyState.Request()
             request.body_name = 'base_link'
-            future = state_client.call_async(request)
-            executor.spin_until_future_complete(future, timeout_sec=5.0)
-            if not future.done() or future.result() is None:
-                return None
-            response = future.result()
-            if not response.success:
+            return request
+
+        state_calls = SingleFlight(state_client, _base_state_request)
+
+        def _base_state():
+            response = state_calls.poll(executor, spin_timeout_s=0.05)
+            if response is None or not response.success:
                 return None
             return response.pose
 
-        start = _base_state()
+        start_deadline = time.monotonic() + 30.0
+        start = None
+        while time.monotonic() < start_deadline and start is None:
+            start = _base_state()
         assert start is not None, (
             'GetBodyState(base_link) failed; is the base free?\n%s' % _logs())
 

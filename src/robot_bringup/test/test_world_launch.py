@@ -308,9 +308,17 @@ def test_query_write_query_round_trip_under_launch():
             future = client.call_async(request)
             executor.spin_until_future_complete(
                 future, timeout_sec=SERVICE_CALL_TIMEOUT_S)
-            assert future.done(), 'service call did not complete'
+            if not future.done():
+                # Never leave an abandoned future outstanding on the client.
+                future.cancel()
+                executor.spin_once(timeout_sec=0.05)
+            assert future.done(), (
+                'service call did not complete within %.0fs; launch tail:\n%s'
+                % (SERVICE_CALL_TIMEOUT_S, ''.join(output)[-8000:]))
             result = future.result()
-            assert result is not None, 'service call returned no response'
+            assert result is not None, (
+                'service call returned no response; launch tail:\n%s'
+                % ''.join(output)[-8000:])
             return result
 
         def _query_document():
