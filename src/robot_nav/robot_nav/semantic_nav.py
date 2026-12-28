@@ -68,6 +68,7 @@ at a time, so serialising *them* is correct.
 
 import json
 import time
+import traceback
 
 from geometry_msgs.msg import Pose as RosPose
 from nav2_msgs.action import NavigateToPose
@@ -390,8 +391,30 @@ class SemanticNavNode(Node):
     # -- the action --------------------------------------------------------
 
     def _execute(self, goal_handle):
-        """Resolve -> drive -> record, and fill the result (R2/R3/R4)."""
+        """Resolve -> drive -> record; internal errors return reasons too.
+
+        Without this guard an exception escaping ``execute_callback`` is
+        swallowed by rclpy into a default-constructed ``Result`` with empty
+        ``error`` -- leaving the brain with ``success=False, error=''`` and no
+        way to reason about what failed.
+        """
         result = NavigateToLocation.Result()
+        try:
+            return self._execute_inner(goal_handle, result)
+        except Exception as exc:  # noqa: BLE001 - report reason, keep server up
+            self.get_logger().error(
+                f'semantic_nav goal failed internally: {traceback.format_exc()}')
+            if result.error == '':
+                result.error = f'{type(exc).__name__}: {exc}'
+            result.success = False
+            try:
+                goal_handle.abort()
+            except Exception:  # noqa: BLE001 - goal may already be terminal
+                pass
+            return result
+
+    def _execute_inner(self, goal_handle, result):
+        """Inner goal body (caller handles unexpected exceptions)."""
         location = goal_handle.request.location
         server_wait = float(self.get_parameter(
             'server_wait_s').get_parameter_value().double_value)

@@ -663,7 +663,8 @@ def test_navigate_to_location_drives_the_base_and_updates_the_world():
 
     assert succeeded, (
         "NavigateToLocation('%s') reported failure: %r (dx=%.3f dy=%.3f "
-        'xy_err=%.3f)' % (TARGET_LOCATION, error, dx, dy, error_xy))
+        'xy_err=%.3f)' % (TARGET_LOCATION, error, dx, dy, error_xy)
+        + '\n%s' % _logs())
     assert (dx > MIN_ARRIVAL_DX
             and abs(dy) < MAX_ARRIVAL_ABS_DY
             and abs(dyaw) < MAX_ARRIVAL_ABS_DYAW), (

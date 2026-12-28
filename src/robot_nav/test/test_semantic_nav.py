@@ -284,3 +284,25 @@ def test_record_arrival_cancels_world_write_future_on_timeout():
 
     assert 'did not answer' in error
     assert cancels == ['write_cancel']
+
+
+def test_execute_internal_exception_returns_nonempty_reason():
+    calls = []
+    logs = []
+    handle = SimpleNamespace(
+        request=SimpleNamespace(location='kitchen'),
+        abort=lambda: calls.append('abort'),
+        succeed=lambda: calls.append('succeed'),
+    )
+    node = SimpleNamespace(
+        _execute_inner=lambda gh, res: (_ for _ in ()).throw(
+            RuntimeError('boom inside bridge')),
+        get_logger=lambda: SimpleNamespace(error=lambda msg: logs.append(msg)),
+    )
+
+    result = SemanticNavNode._execute(node, handle)
+
+    assert result.success is False
+    assert 'RuntimeError' in result.error and 'boom inside bridge' in result.error
+    assert calls == ['abort'] and 'succeed' not in calls
+    assert logs and 'Traceback' in logs[0]
