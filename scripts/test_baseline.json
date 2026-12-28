@@ -12,7 +12,7 @@
     "robot_moveit_ros_interfaces": 2,
     "robot_nav": 43,
     "robot_nav_interfaces": 1,
-    "robot_perception": 0,
+    "robot_perception": 10,
     "robot_safety": 176,
     "robot_skills": 105,
     "robot_world": 68,
