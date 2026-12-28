@@ -435,6 +435,22 @@ def _orientation_error(rotation, preferred_quaternion):
     return 2.0 * math.acos(min(1.0, max(-1.0, dot)))
 
 
+def _within_orientation_hold(rotation, seed_quaternion, hold,
+                             hold_reference_quaternion=None):
+    """Return True when ``rotation`` is within ``hold`` of the hold anchor.
+
+    The anchor is ``hold_reference_quaternion`` when given (fixed orientation
+    captured at grasp completion, in the goal-link frame) and otherwise
+    ``seed_quaternion`` (the per-leg seed). Comparing each leg to the previous
+    leg's seed let every 2.5 cm step add another ``hold`` of world rotation,
+    accumulating 18-28 deg over a carry -- past a narrow-based part's tipping
+    angle at release. Pure.
+    """
+    reference = (seed_quaternion if hold_reference_quaternion is None
+                 else hold_reference_quaternion)
+    return _orientation_error(rotation, reference) <= hold
+
+
 def _parameter_or_none(node, name):
     """Return a declared parameter's value, or ``None`` while it is uninitialized.
 
@@ -654,6 +670,11 @@ class CartesianGoalNode(Node):
         # DLS is under-constrained here: the axis gates allow ~20 deg and
         # nothing else pins the roll.
         self.declare_parameter('orientation_hold_rad', 0.0)
+        # Optional fixed joint anchor for orientation_hold (empty = per-seed
+        # hold, the pre-fix behaviour). Lift/carry/lower set this once at
+        # grasp completion so each leg cannot add another hold of drift.
+        self.declare_parameter('orientation_hold_ref_joints',
+                               Parameter.Type.DOUBLE_ARRAY)
         self.declare_parameter('start_tolerance_rad',
                                DEFAULT_START_TOLERANCE_RAD)
         # Issue #155 / R5: optional orientation constraints (empty = disabled,
@@ -850,7 +871,8 @@ class CartesianGoalNode(Node):
             # are this node's own switches, not MoveIt config -- they must not
             # be replayed into MoveItPy's parameter set.
             'approach_axis', 'grasp_axis', 'axis_min_dot',
-            'prefer_orientation',
+            'prefer_orientation', 'orientation_hold_rad',
+            'orientation_hold_ref_joints',
             'max_velocity_scaling_factor', 'max_acceleration_scaling_factor',
         }
         params = {name: value for name, value in overrides.items()
@@ -1107,7 +1129,8 @@ class CartesianGoalNode(Node):
             return (_distance(point, target_xyz), rotation,
                     _axes_match(rotation, approach_axis, grasp_axis, min_dot))
 
-        def _solve(seed, axis_floor=None, orientation_hold=None):
+        def _solve(seed, axis_floor=None, orientation_hold=None,
+                   hold_reference_quaternion=None):
             """Damped-least-squares descent on the offset point from ``seed``.
 
             The same algorithm `robot_backends`' IK uses on this arm (a
@@ -1132,8 +1155,9 @@ class CartesianGoalNode(Node):
             never return a worse or wrong-axis configuration than where it
             started: a stalled descent returns the seed unchanged. A step may
             also not rotate the tool more than
-            ``orientation_hold`` away from the seed's own
-            orientation. Returns ``(positions, distance)``.
+            ``orientation_hold`` away from the hold reference
+            (``hold_reference_quaternion`` when given, else the seed's own
+            orientation). Returns ``(positions, distance)``.
             """
             import numpy as np
 
@@ -1191,8 +1215,9 @@ class CartesianGoalNode(Node):
                     if (float(np.linalg.norm(candidate_error)) < step_length
                             and _axis_quality(rotation, approach_axis,
                                               grasp_axis) >= floor
-                            and _orientation_error(
-                                rotation, seed_quaternion) <= hold):
+                            and _within_orientation_hold(
+                                rotation, seed_quaternion, hold,
+                                hold_reference_quaternion)):
                         accepted = True
                         break
                 if accepted:
@@ -1323,10 +1348,18 @@ class CartesianGoalNode(Node):
                     self, 'orientation_hold_rad')
                 hold_value = (float(orientation_hold)
                               if orientation_hold else None)
+                hold_reference_quat = None
+                if hold_value is not None:
+                    ref_joints = _as_seed(_parameter_or_none(
+                        self, 'orientation_hold_ref_joints'))
+                    if ref_joints is not None and len(ref_joints) == len(names):
+                        hold_reference_quat = _matrix_to_quaternion(
+                            _offset_point(ref_joints)[1])
                 refined, best_distance = _solve(
                     trial,
                     axis_floor=(0.0 if hold_value is not None else quality),
-                    orientation_hold=hold_value)
+                    orientation_hold=hold_value,
+                    hold_reference_quaternion=hold_reference_quat)
                 self.get_logger().info(
                     '%s seeded joint goal -> residual %.4f m (axis %.3f) %s'
                     % (side, best_distance, _axis_quality(

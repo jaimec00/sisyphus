@@ -962,6 +962,7 @@ class GraspSequencer:
         self._side = side
         self._object_id = object_id
         self._goal_link = '%s_gripper_base_link' % side
+        self._hold_ref_joints = None
         self._log = log or (lambda message: node.get_logger().info(message))
         self._clients = {}
 
@@ -1101,7 +1102,10 @@ class GraspSequencer:
             # Orientation hold is off while aligning (see
             # GRIP_ORIENTATION_HOLD_RAD); the lift/carry turn it on.
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
+            'orientation_hold_ref_joints': (
+                ParameterType.PARAMETER_DOUBLE_ARRAY, []),
         })
+        self._hold_ref_joints = None
 
     def clear_goal_constraints(self):
         """Restore ``cartesian_goal``'s default (unconstrained) search.
@@ -1124,12 +1128,15 @@ class GraspSequencer:
             'goal_offset': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
+            'orientation_hold_ref_joints': (
+                ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER, 0),
             'max_velocity_scaling_factor': (
                 ParameterType.PARAMETER_DOUBLE, DEFAULT_VELOCITY_SCALING),
             'max_acceleration_scaling_factor': (
                 ParameterType.PARAMETER_DOUBLE, DEFAULT_ACCELERATION_SCALING),
         })
+        self._hold_ref_joints = None
 
     def exclude_from_planning_scene(self, object_id=None):
         """Ask the bridge to keep ``object_id`` out of MoveIt's scene (R3).
@@ -1507,11 +1514,20 @@ class GraspSequencer:
         except SequenceError as exc:
             self._log('no arm joint vector to seed the grip-preserving move '
                       'with (%s); using the global grid' % exc)
+        # Capture the orientation anchor ONCE (first lift leg): later legs
+        # still descend from their current joint seed for smooth position
+        # steps, but may not rotate the tool more than GRIP_ORIENTATION_HOLD_RAD
+        # from this fixed grasp orientation (stops 5-deg-per-leg random walk).
+        if self._hold_ref_joints is None and seed:
+            self._hold_ref_joints = [float(v) for v in seed]
         values = {
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE,
                                      GRIP_ORIENTATION_HOLD_RAD),
             'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY,
                             [float(v) for v in seed]),
+            'orientation_hold_ref_joints': (
+                ParameterType.PARAMETER_DOUBLE_ARRAY,
+                list(self._hold_ref_joints or [])),
         }
         if scaling.get('velocity_scaling') is not None:
             values['max_velocity_scaling_factor'] = (

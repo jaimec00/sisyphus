@@ -795,8 +795,9 @@ def test_clear_goal_constraints_restores_every_parameter_the_sequence_sets():
     # _move_preserving_grip (orientation hold / refine seed / both scalings).
     for name in ('axis_min_dot', 'max_velocity_scaling_factor',
                  'max_acceleration_scaling_factor', 'orientation_hold_rad',
-                 'refine_seed'):
+                 'orientation_hold_ref_joints', 'refine_seed'):
         assert name in clear_values, name
+    assert clear_values['orientation_hold_ref_joints'][1] == []
     assert clear_values['axis_min_dot'][1] == gs.DEFAULT_AXIS_MIN_DOT
     assert (clear_values['max_velocity_scaling_factor'][1]
             == gs.DEFAULT_VELOCITY_SCALING)
@@ -867,3 +868,64 @@ def test_part_followed_verdict_fails_success_when_the_part_is_not_carried():
     carried.object_pose_after_carry = ((0.12, 0.0, 0.035), unit_orientation)
     sequencer._record_grasp_checks(carried)
     assert carried.success
+
+
+def test_within_orientation_hold_anchors_to_fixed_reference_not_per_seed():
+    """A drifted seed must not let a candidate drift another hold past anchor."""
+    from robot_moveit.cartesian_goal import _within_orientation_hold
+
+    def z_rot(deg):
+        rad = math.radians(deg)
+        c, s = math.cos(rad), math.sin(rad)
+        return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+
+    def z_quat(deg):
+        rad = math.radians(deg / 2.0)
+        return (0.0, 0.0, math.sin(rad), math.cos(rad))
+
+    ref_q = z_quat(0.0)
+    seed_q = z_quat(6.0)
+    hold = math.radians(5.0)
+    rot_10deg = z_rot(10.0)
+
+    assert _within_orientation_hold(rot_10deg, seed_q, hold)
+    assert not _within_orientation_hold(
+        rot_10deg, seed_q, hold, hold_reference_quaternion=ref_q)
+    assert _within_orientation_hold(
+        z_rot(3.0), seed_q, hold, hold_reference_quaternion=ref_q)
+
+
+def test_move_preserving_grip_captures_hold_reference_once_across_legs():
+    """Across legs, hold reference stays fixed while refine_seed tracks pose."""
+    from types import SimpleNamespace
+
+    sequencer = object.__new__(gs.GraspSequencer)
+    sequencer._hold_ref_joints = None
+    seeds = iter([
+        [0.1, -0.2, 0.3, 0.4, 0.5],
+        [0.25, -0.15, 0.35, 0.45, 0.55],
+    ])
+    sequencer.achieved_arm_joints = lambda: list(next(seeds))
+    writes = []
+    sequencer._set_parameters = lambda node_name, values: writes.append(values)
+    sequencer._log = lambda *args, **kwargs: None
+    sequencer.move_to_world = (
+        lambda point, **scaling: SimpleNamespace(message='ok'))
+
+    def _no_sim(*args, **kwargs):
+        raise gs.SequenceError('unit test: no sim')
+
+    sequencer.pad_midpoint_world = _no_sim
+    sequencer.object_world_point = _no_sim
+    sequencer.grip_geometry = _no_sim
+    sequencer.jaw_angle = _no_sim
+
+    sequencer._move_preserving_grip((0.2, -0.2, 0.7))
+    sequencer._move_preserving_grip((0.18, -0.2, 0.73))
+
+    first_ref = writes[0]['orientation_hold_ref_joints'][1]
+    second_ref = writes[1]['orientation_hold_ref_joints'][1]
+    assert first_ref == [0.1, -0.2, 0.3, 0.4, 0.5]
+    assert second_ref == first_ref
+    assert writes[0]['refine_seed'][1] == [0.1, -0.2, 0.3, 0.4, 0.5]
+    assert writes[1]['refine_seed'][1] == [0.25, -0.15, 0.35, 0.45, 0.55]
