@@ -37,7 +37,7 @@ from robot_skills import (
     Pose,
     Side,
 )
-from safety_fixtures import EXAMPLE_SKILLS, make_limits, make_observation, make_state
+from safety_fixtures import EXAMPLE_SKILLS, make_limits, make_state
 
 STOVE = KeepOutBox('stove_top', x_min=1.0, x_max=1.5, y_min=0.0, y_max=0.5, z_min=0.8)
 BELOW_FLOOR = KeepOutBox('below_floor', z_max=-0.02)
