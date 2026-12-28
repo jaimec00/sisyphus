@@ -33,13 +33,11 @@ if not os.environ.get('MUJOCO_GL', '').strip():
         'osmesa' if ctypes.util.find_library('OSMesa') else 'egl')
 
 import mujoco  # noqa: E402
-import rclpy  # noqa: E402
 from mujoco_ros2_control.srv import GetBodyState  # noqa: E402
+import rclpy  # noqa: E402
 from rclpy.callback_groups import ReentrantCallbackGroup  # noqa: E402
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor  # noqa: E402
 from rclpy.node import Node  # noqa: E402
-from sensor_msgs.msg import CameraInfo, Image, JointState  # noqa: E402
-
 from robot_perception.rgbd_core import (  # noqa: E402
     build_camera_info_msg,
     build_image_msgs,
@@ -53,6 +51,7 @@ from robot_perception.rgbd_core import (  # noqa: E402
     render_rgbd_frame,
     write_free_joint_pose,
 )
+from sensor_msgs.msg import CameraInfo, Image, JointState  # noqa: E402
 
 __all__ = ['HeadlessRgbdBridgeNode', 'main']
 

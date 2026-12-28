@@ -15,7 +15,6 @@ verified to render headless there, so a skip would hide a broken renderer.
 import os
 import signal
 import subprocess
-import tempfile
 import threading
 import time
 

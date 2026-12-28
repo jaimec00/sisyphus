@@ -344,4 +344,3 @@ def hinge_joint_names(model) -> list[tuple[int, str]]:
         jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j)
         out.append((adr, str(jname)))
     return out
-

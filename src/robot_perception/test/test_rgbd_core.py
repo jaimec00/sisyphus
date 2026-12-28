@@ -30,6 +30,7 @@ from robot_perception.rgbd_core import (
     pixel_to_optical_point,
     quat_from_mat,
     quat_mul,
+    quat_normalize,
     quat_to_mat,
     write_free_joint_pose,
 )
@@ -80,7 +81,7 @@ def test_pixel_to_optical_point_center_offset_and_invalid_depth():
 def test_quaternion_hamilton_and_matrix_conversions_roundtrip():
     assert quat_to_mat((0.0, 1.0, 0.0, 0.0)) == [
         [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]
-    q = (0.9, 0.1, -0.2, 0.3)
+    q = quat_normalize((0.9, 0.1, -0.2, 0.3))
     m = quat_to_mat(q)
     back = quat_from_mat(m)
     dot = abs(sum(a * b for a, b in zip(q, back)))
@@ -164,7 +165,7 @@ def test_build_camera_info_msg_layout_and_frame():
 def test_write_free_joint_pose_and_joint_maps_match_ros_conventions(derived_xml):
     model = mujoco.MjModel.from_xml_string(derived_xml)
     data = mujoco.MjData(model)
-    free_map = dict((body, jid) for jid, body in free_joint_bodies(model))
+    free_map = {body: jid for jid, body in free_joint_bodies(model)}
     hinge_names = [name for _adr, name in hinge_joint_names(model)]
     assert 'base_link' in free_map
     assert 'column_lift' in hinge_names
