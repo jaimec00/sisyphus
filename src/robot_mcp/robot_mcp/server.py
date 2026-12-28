@@ -52,6 +52,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 import mcp_types as types
 from robot_backends import MockBackend, MuJoCoBackend, RobotBackend
+from robot_mcp.guards import ChoreGuard
 from robot_mcp.tools import OBSERVATION_TOOL, RESET_TOOL, TOOL_NAMES, TOOLS
 from robot_safety import (
     KeepOutBoxGuard,
@@ -207,7 +208,12 @@ class SkillToolRouter:
     the tool boundary, never in the prompt.
     """
 
-    def __init__(self, backend: RobotBackend, safety: SafetyLayer | None = None) -> None:
+    def __init__(
+        self, backend: RobotBackend, safety: SafetyLayer | None = None, *,
+        max_skills_per_task: int = 200, task_timeout_s: float = 600.0,
+        stuck_repeat_limit: int = 6, allow_reset: bool = True,
+        monotonic=None,
+    ) -> None:
         """Wrap ``backend`` behind ``safety`` (:func:`default_safety_layer` if none).
 
         An injected layer is used **as given** -- nothing is layered on top of
@@ -226,6 +232,11 @@ class SkillToolRouter:
         self._backend = backend
         self._safety = safety
         self._lock = anyio.Lock()
+        self._allow_reset = bool(allow_reset)
+        self._chore = ChoreGuard(
+            max_skills=max_skills_per_task, task_timeout_s=task_timeout_s,
+            stuck_repeat_limit=stuck_repeat_limit, task_idle_s=120.0,
+            monotonic=monotonic)
 
     @property
     def safety(self) -> SafetyLayer:
@@ -258,9 +269,16 @@ class SkillToolRouter:
         if name in (OBSERVATION_TOOL, RESET_TOOL):
             _reject_arguments(name, arguments)
             async with self._lock:
-                observation = (
-                    self._backend.get_observation() if name == OBSERVATION_TOOL
-                    else self._backend.reset())
+                if name == RESET_TOOL:
+                    if not self._allow_reset:
+                        raise ToolCallError(
+                            'reset_disabled',
+                            'reset is disabled on this server (hardware-safe '
+                            'mode); motion stays held at current state')
+                    observation = self._backend.reset()
+                    self._chore.reset_task()
+                else:
+                    observation = self._backend.get_observation()
             return observation.to_dict()
         if name not in SKILL_TYPES:
             known = ', '.join(sorted(TOOL_NAMES))
@@ -273,7 +291,14 @@ class SkillToolRouter:
                 f'{name}: {SKILL_KEY!r} is not an argument -- the tool name is the skill')
         skill = skill_from_dict({SKILL_KEY: name, **arguments})
         async with self._lock:
-            result = self._gated_execute(skill)
+            refusal = self._chore.before_skill(skill)
+            if refusal is not None:
+                code, reason = refusal
+                result = SkillResult.failure(
+                    skill, self._backend.get_observation(), code, reason)
+            else:
+                result = self._gated_execute(skill)
+                self._chore.after_skill(skill, result.observation)
         return result.to_dict()
 
     def _gated_execute(self, skill: Skill) -> SkillResult:
@@ -326,7 +351,10 @@ def _reject_arguments(name: str, arguments: Mapping[str, Any]) -> None:
 
 def build_server(
     backend: RobotBackend | None = None,
-    safety: SafetyLayer | None = None,
+    safety: SafetyLayer | None = None, *,
+    max_skills_per_task: int = 200, task_timeout_s: float = 600.0,
+    stuck_repeat_limit: int = 6, allow_reset: bool = True,
+    monotonic=None,
 ) -> Server:
     """Return a server exposing ``backend`` (a fresh Mock by default) as tools.
 
@@ -339,7 +367,11 @@ def build_server(
     the shipped ``limits.yaml``, geometry included), never *no gate*.  There is
     no way to build an ungated server (invariant 3).
     """
-    router = SkillToolRouter(MockBackend() if backend is None else backend, safety)
+    router = SkillToolRouter(
+        MockBackend() if backend is None else backend, safety,
+        max_skills_per_task=max_skills_per_task, task_timeout_s=task_timeout_s,
+        stuck_repeat_limit=stuck_repeat_limit, allow_reset=allow_reset,
+        monotonic=monotonic)
     return Server(
         SERVER_NAME,
         version=SERVER_VERSION,

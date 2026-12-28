@@ -72,6 +72,7 @@ Usage::
     python scripts/check_test_integrity.py --tier full      # + nightly stack
     python scripts/check_test_integrity.py --audit-only     # just re-read XML
     python scripts/check_test_integrity.py --packages-select robot_skills
+    python scripts/check_test_integrity.py --parallel-workers 4  # parallel
     python scripts/check_test_integrity.py --allow-decrease   # re-cut down
     python scripts/check_test_integrity.py --update-baseline  # + prune
 """
@@ -1043,6 +1044,37 @@ def _baseline_notes(baseline, packages, narrowed, error, updating=False):
         for name in sorted(set(baseline) - set(packages))]
 
 
+def _positive_int(text):
+    """Return positive ``int(text)`` or raise ``ArgumentTypeError``."""
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            f'expected a positive integer, got {text!r}') from error
+    if value < 1:
+        raise argparse.ArgumentTypeError(
+            f'expected a positive integer, got {value}')
+    return value
+
+
+#: Transport default for test subprocess trees. Dozens of short-lived ROS
+#: stacks spawn and die per run; FastDDS shared-memory transport uses
+#: host-global /dev/shm segment locks and fastrtps_port numbers that survive
+#: SIGKILL teardown and collide across domains (markers already listed in
+#: test_pr2_navigate: "open_and_lock_file failed", "Failed init_port
+#: fastrtps_port") and produced lifecycle "async_send_request failed" aborts
+#: (CI run 52397538855). UDPv4 keeps localhost discovery/traffic domain-scoped
+#: without host-global SHM state; an explicit caller setting always wins.
+DEFAULT_TEST_TRANSPORT_ENV = {'FASTDDS_BUILTIN_TRANSPORTS': 'UDPv4'}
+
+
+def apply_test_transport_defaults(environ=None):
+    """Apply default DDS transport env into ``environ`` (default os.environ)."""
+    env = os.environ if environ is None else environ
+    for key, value in DEFAULT_TEST_TRANSPORT_ENV.items():
+        env.setdefault(key, value)
+
+
 def _env_flag(name, environ=None):
     """Return True when environment variable ``name`` is set to a yes.
 
@@ -1146,6 +1178,12 @@ def main(argv=None):
         help='fast (default) deselects @pytest.mark.nightly and ratchets '
              f'scripts/{BASELINE_FILENAME}; full runs those stack tests too '
              f'and ratchets scripts/{FULL_BASELINE_FILENAME}')
+    parser.add_argument(
+        '--parallel-workers', type=_positive_int, default=1,
+        help='maximum packages colcon test runs at once (default: 1 -- '
+             'parallel packages run whole ROS stacks side by side on a '
+             'shared runner, contending on CPU and FastDDS shared-memory '
+             'ports; raise only on isolated local machines)')
     parser.add_argument(
         '--packages-select', nargs='+', metavar='NAME', default=None,
         help='narrow the run to these packages; the result is a PARTIAL '
@@ -1270,6 +1308,7 @@ def main(argv=None):
                 prune=not narrowed, explicit=True)
         return 1 if (rc or baseline_error) else 0
 
+    apply_test_transport_defaults()
     print(f'tier: {args.tier}', flush=True)
     if narrowed:
         print('*** PARTIAL RUN: only {} -- not a whole-workspace verdict ***'
@@ -1286,6 +1325,7 @@ def main(argv=None):
                    '--base-paths', str(args.source_dir),
                    '--build-base', str(args.build_base),
                    '--test-result-base', str(args.build_base),
+                   '--parallel-workers', str(args.parallel_workers),
                    '--pytest-args', *pytest_tier_args(args.tier)]
     if narrowed:
         colcon_test += ['--packages-select'] + packages

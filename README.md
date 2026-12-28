@@ -47,7 +47,11 @@ EGL. Install the software GL library with `sudo apt-get install -y libosmesa6`
 on a machine that has neither a GPU EGL device nor a display.
 
 `pixi run test` runs the pull-request suite through
-[`scripts/check_test_integrity.py`](scripts/check_test_integrity.py). That
+[`scripts/check_test_integrity.py`](scripts/check_test_integrity.py).
+By default `colcon test` runs one package at a time (`--parallel-workers 1`)
+so live ROS stack suites never share CPU and FastDDS shared-memory ports on a
+CI runner; pass `--parallel-workers N` to `check_test_integrity.py` on an
+isolated machine if you want parallel packages. That
 suite covers the skill API, safety layer, Mock and in-process MuJoCo backends,
 world store, MCP server, and the structural launch checks. It deselects tests
 marked `@pytest.mark.nightly`: the launches that bring up Nav2, MoveIt, and

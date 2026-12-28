@@ -63,23 +63,31 @@ def test_seed_transform_matches_the_world():
         assert collision.header.frame_id == 'world'
         assert len(collision.primitives) == 1
         assert len(collision.primitive_poses) == 1
-        # The primitive sits at the object origin; the object's own pose is the
-        # world pose (asserted through the descriptor that produced it).
-        position = collision.primitive_poses[0].position
-        assert (position.x, position.y, position.z) == (0.0, 0.0, 0.0)
-
-        descriptor = next(d for d in descriptors
-                          if d.object_id == world_object.object_id)
-        assert descriptor.frame_id == collision.header.frame_id
-        assert descriptor.position == (
+        # The object's own pose is the world pose ON THE OUTPUT MESSAGE
+        # (previously only primitive_poses[0] and the input descriptor were
+        # asserted, never collision.pose -- which hid collision.pose never
+        # being assigned). Primitive offset is identity with w=1.
+        position = collision.pose.position
+        assert (position.x, position.y, position.z) == (
             world_object.pose.position.x,
             world_object.pose.position.y,
             world_object.pose.position.z)
-        assert descriptor.orientation == (
+        orientation = collision.pose.orientation
+        assert (orientation.x, orientation.y, orientation.z, orientation.w) == (
             world_object.pose.orientation.x,
             world_object.pose.orientation.y,
             world_object.pose.orientation.z,
             world_object.pose.orientation.w)
+        prim = collision.primitive_poses[0]
+        assert (prim.position.x, prim.position.y, prim.position.z) == (
+            0.0, 0.0, 0.0)
+        assert (prim.orientation.x, prim.orientation.y,
+                prim.orientation.z, prim.orientation.w) == (
+                    0.0, 0.0, 0.0, 1.0)
+
+        descriptor = next(d for d in descriptors
+                          if d.object_id == world_object.object_id)
+        assert descriptor.frame_id == collision.header.frame_id
 
     # Spot-check two known labels' primitives against the R5 table exactly.
     mug = by_id['mug_1'].primitives[0]
@@ -147,3 +155,67 @@ def test_world_json_round_trip_is_the_seed():
     parsed = json.loads(_seed_world_json())
     assert parsed['objects'][0]['object_id'] == document.objects[0].object_id
     assert len(parsed['objects']) == len(document.objects)
+
+
+def test_collision_object_pose_composes_with_primitive_offset_to_world_pose():
+    """A non-identity orientation must survive into collision.pose unchanged."""
+    import math
+    from robot_moveit.planning_scene_bridge import collision_object_for
+    from robot_moveit.world_to_scene import SceneObject, ShapeSpec
+    from robot_moveit.scene_geometry import BOX
+
+    yaw = math.radians(37.0)
+    quat = (0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0))
+    desc = SceneObject(
+        object_id='part_x',
+        label='part',
+        shape=ShapeSpec(kind=BOX, dimensions=(0.1, 0.05, 0.02),
+                        estimated=True),
+        position=(1.25, -0.75, 0.65),
+        orientation=quat,
+        frame_id='world',
+    )
+    collision = collision_object_for(desc)
+
+    assert collision.pose.position.x == 1.25
+    assert collision.pose.position.y == -0.75
+    assert collision.pose.position.z == 0.65
+    qx, qy, qz, qw = (collision.pose.orientation.x, collision.pose.orientation.y,
+                      collision.pose.orientation.z, collision.pose.orientation.w)
+    assert (qx, qy, qz, qw) == quat
+    # Shape centre in world = collision.pose position + R(collision.pose) * offset
+    # With identity primitive offset, shape centre equals object position.
+    prim_qw = collision.primitive_poses[0].orientation.w
+    assert prim_qw == 1.0
+
+
+def test_diff_scene_replacement_updates_pose_when_object_moves():
+    """Re-applying a moved object replaces its pose (no stale position)."""
+    from robot_moveit.planning_scene_bridge import diff_scene
+    from robot_moveit.world_to_scene import SceneObject, ShapeSpec
+    from robot_moveit.scene_geometry import BOX
+
+    first = SceneObject(
+        object_id='remote_1',
+        label='remote',
+        shape=ShapeSpec(kind=BOX, dimensions=(0.18, 0.05, 0.02),
+                        estimated=True),
+        position=(0.25, -0.25, 0.65),
+        orientation=(0.0, 0.0, 0.0, 1.0),
+        frame_id='world',
+    )
+    moved = SceneObject(
+        object_id='remote_1',
+        label='remote',
+        shape=first.shape,
+        position=(0.15, -0.26, 0.67),
+        orientation=(0.0, 0.0, 0.0, 1.0),
+        frame_id='world',
+    )
+    first_msg = diff_scene([first], set())[0]
+    replaced = diff_scene([moved], {first_msg.id})
+    assert len(replaced) == 1
+    assert replaced[0].operation == replaced[0].ADD
+    assert replaced[0].pose.position.x == 0.15
+    assert replaced[0].pose.position.y == -0.26
+    assert replaced[0].pose.position.z == 0.67

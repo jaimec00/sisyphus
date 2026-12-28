@@ -272,6 +272,37 @@ def test_colcon_is_pointed_at_the_directories_the_audit_reads(workspace):
         str(workspace.build_base)
 
 
+def test_colcon_test_defaults_to_one_worker_for_isolation(workspace):
+    """Stack suites must not run side by side on shared CI runners."""
+    rc = workspace.main()
+
+    assert rc == 0
+    test_cmd = workspace.command(COLCON_TEST)
+    assert '--parallel-workers' in test_cmd
+    assert test_cmd[test_cmd.index('--parallel-workers') + 1] == '1'
+    # Placement before --pytest-args must not leak flags into pytest's argv.
+    pytest_args = test_cmd[test_cmd.index('--pytest-args') + 1:]
+    assert '--parallel-workers' not in pytest_args
+
+
+def test_colcon_test_parallel_workers_override_is_forwarded(workspace):
+    """An isolated local machine can explicitly ask for parallel packages."""
+    rc = workspace.main('--parallel-workers', '4')
+
+    assert rc == 0
+    test_cmd = workspace.command(COLCON_TEST)
+    assert test_cmd[test_cmd.index('--parallel-workers') + 1] == '4'
+
+
+def test_colcon_test_rejects_non_positive_parallel_workers(workspace):
+    """Reject 0/negative worker counts before running anything."""
+    for bad in ('0', '-2', 'not-a-number'):
+        with pytest.raises(SystemExit) as exc:
+            workspace.main('--parallel-workers', bad)
+        assert exc.value.code != 0
+    assert workspace.events == []
+
+
 def test_a_narrowed_run_is_passed_through_and_stays_honest(workspace, capsys):
     """Narrowing must keep the guard, skip the tooling suite, and say so."""
     rc = workspace.main('--packages-select', 'robot_a')
@@ -350,3 +381,26 @@ def test_a_missing_command_is_an_error_not_a_traceback(capsys):
 
     assert rc != 0
     assert 'command not found' in out
+
+
+def test_transport_defaults_respect_explicit_caller_value():
+    """Default UDPv4 only fills in an unset transport variable."""
+    env = {}
+    guard.apply_test_transport_defaults(env)
+    assert env['FASTDDS_BUILTIN_TRANSPORTS'] == 'UDPv4'
+
+    explicit = {'FASTDDS_BUILTIN_TRANSPORTS': 'SHM'}
+    guard.apply_test_transport_defaults(explicit)
+    assert explicit['FASTDDS_BUILTIN_TRANSPORTS'] == 'SHM'
+
+
+def test_main_sets_transport_default_before_running_colcon(workspace, monkeypatch):
+    """A plain driver run exports UDPv4 for the colcon test subprocess tree."""
+    monkeypatch.delenv('FASTDDS_BUILTIN_TRANSPORTS', raising=False)
+
+    rc = workspace.main()
+
+    assert rc == 0
+    import os
+    assert os.environ['FASTDDS_BUILTIN_TRANSPORTS'] == 'UDPv4'
+    assert workspace.command(COLCON_TEST) is not None

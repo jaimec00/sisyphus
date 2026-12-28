@@ -123,12 +123,17 @@ def collision_object_for(scene_object: SceneObject) -> CollisionObject:
 
     collision = CollisionObject()
     collision.header.frame_id = scene_object.frame_id
+    collision.pose = pose
     collision.id = scene_object.object_id
     collision.primitives = [primitive]
-    # One primitive at the object's own pose: the primitive's pose is identity
-    # in the object frame (a later PR that places geometry off the origin, e.g.
-    # a plate lying on its side, sets primitive_poses instead of moving the id).
-    collision.primitive_poses = [Pose()]
+    # Per CollisionObject.msg, shapes sit relative to ``collision.pose``: the
+    # primitive's pose is identity in the object frame (explicit w=1 -- a
+    # default Pose() has w=0, an invalid quaternion). Previously ``pose`` was
+    # built above but never assigned to ``collision.pose``, leaving every
+    # object at frame origin with zero quaternions while tests checked ids.
+    primitive_pose = Pose()
+    primitive_pose.orientation.w = 1.0
+    collision.primitive_poses = [primitive_pose]
     collision.operation = CollisionObject.ADD
     return collision
 

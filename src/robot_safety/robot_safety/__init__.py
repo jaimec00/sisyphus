@@ -36,6 +36,8 @@ from robot_safety.collision import (
     CollisionGuard,
     KeepOutBoxGuard,
     NullCollisionGuard,
+    segment_intersects_box,
+    SweptSegmentKeepOutGuard,
     target_pose,
 )
 from robot_safety.events import SafetyEvent, SafetyEventKind
@@ -76,6 +78,8 @@ __all__ = [
     'SafetyState',
     'SKILL_POLICIES',
     'SkillPolicy',
+    'segment_intersects_box',
+    'SweptSegmentKeepOutGuard',
     'target_pose',
     'unclassified_skills',
     'unrecognised_reason',
