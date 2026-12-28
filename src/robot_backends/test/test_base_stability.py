@@ -157,29 +157,27 @@ def _body_x_in_base(model, data, body_id):
     return float(data.xpos[body_id][0] - base_pos[0])
 
 
-def _forward_shoulder_value(model, data, side):
-    """Find in-range shoulder_lift angle that maximizes forward wrist reach.
-
-    Measures forward wrist x at 0 and +-0.4 rad (clamped to joint limits) so
-    the sweep never assumes SO-101 joint sign convention blindly.
-    """
-    name = f'{side}_shoulder_lift'
-    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
-    low, high = (float(model.jnt_range[jid][0]),
-                 float(model.jnt_range[jid][1]))
-    wrist_id = _joint_body_id(model, f'{side}_wrist_roll')
-    base_value = float(data.qpos[_joint_qposadr(model, name)])
-    best_value, best_x = base_value, -1e9
-    for delta in (0.0, -0.4, 0.4, -0.8, 0.8):
-        value = min(max(base_value + delta, low), high)
-        _set_joint(model, data, name, value)
-        mujoco.mj_forward(model, data)
-        x = _body_x_in_base(model, data, wrist_id)
-        if x > best_x + 1e-4:
-            best_value, best_x = value, x
-    _set_joint(model, data, name, base_value)
-    mujoco.mj_forward(model, data)
-    return best_value
+def _arm_values_for_mode(model, mode):
+    """Return ``(left_shoulder, right_shoulder, left_elbow, right_elbow)``."""
+    if mode == 'both_zero':
+        return (0.0, 0.0, 0.0, 0.0)
+    # Fraction of joint range chosen to sit well inside limits and away from 0.
+    vals = []
+    for suffix, frac in (('shoulder_lift', 0.35), ('elbow_flex', 0.35)):
+        pair = []
+        for side in ('left', 'right'):
+            jid = mujoco.mj_name2id(
+                model, mujoco.mjtObj.mjOBJ_JOINT, f'{side}_{suffix}')
+            low = float(model.jnt_range[jid][0])
+            high = float(model.jnt_range[jid][1])
+            pair.append(low + frac * (high - low))
+        vals.append((pair[0], pair[1]))
+    (ls, rs), (le, re_) = vals
+    if mode == 'both_reach':
+        return (ls, rs, le, re_)
+    if mode == 'left_reach':
+        return (ls, 0.0, le, 0.0)
+    raise ValueError(f'unknown mode {mode!r}')
 
 
 def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
@@ -189,18 +187,11 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
     _home_extended_forward(model, data)
     _set_joint(model, data, 'column_lift', float(column_m))
 
-    fwd_left = _forward_shoulder_value(model, data, 'left')
-    fwd_right = _forward_shoulder_value(model, data, 'right')
-    if mode == 'both_zero':
-        left_v, right_v = 0.0, 0.0
-    elif mode == 'both_reach':
-        left_v, right_v = fwd_left, fwd_right
-    elif mode == 'left_reach':
-        left_v, right_v = fwd_left, 0.0
-    else:
-        raise ValueError(f'unknown mode {mode!r}')
-    _set_joint(model, data, 'left_shoulder_lift', left_v)
-    _set_joint(model, data, 'right_shoulder_lift', right_v)
+    ls, rs, le, re_ = _arm_values_for_mode(model, mode)
+    _set_joint(model, data, 'left_shoulder_lift', ls)
+    _set_joint(model, data, 'right_shoulder_lift', rs)
+    _set_joint(model, data, 'left_elbow_flex', le)
+    _set_joint(model, data, 'right_elbow_flex', re_)
 
     if payload_kg > 0.0:
         bid = _joint_body_id(model, 'left_wrist_roll')
@@ -212,8 +203,11 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
         model.body_mass[bid] = new_mass
         mujoco.mj_setConst(model, data)
 
+    # Zero residual velocities from qpos teleports and forward to clean state.
+    data.qvel[:] = 0.0
     mujoco.mj_forward(model, data)
     base_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'base_link')
+    col_adr = _joint_qposadr(model, 'column_lift')
     dt = float(model.opt.timestep)
     max_tilt = 0.0
     min_margin = 1e9
@@ -226,7 +220,6 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
         max_tilt = max(max_tilt, tilt)
         min_margin = min(min_margin, margin)
 
-    # Settle onto PD targets before applying disturbance.
     for _ in range(int(round(0.4 / dt))):
         mujoco.mj_step(model, data)
         _sample()
@@ -234,19 +227,12 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
 
     if accel_mps2 > 0.0:
         _, _, total_mass = _whole_body_com_xy(model, data)
-        # Smooth 0.2 s ramp up, 0.2 s hold, 0.2 s ramp down force pulse on base.
-        segments = [0.2, 0.2, 0.2]  # ramp up, hold, ramp down durations
         force_max = total_mass * accel_mps2
-        for seg_idx, seg_dur in enumerate(segments):
+        for seg_idx, seg_dur in enumerate((0.2, 0.2, 0.2)):
             n_steps = int(round(seg_dur / dt))
             for step_i in range(n_steps):
                 frac = (step_i + 1) / float(n_steps)
-                if seg_idx == 0:
-                    scale = frac
-                elif seg_idx == 1:
-                    scale = 1.0
-                else:
-                    scale = 1.0 - frac
+                scale = frac if seg_idx == 0 else (1.0 if seg_idx == 1 else 1.0 - frac)
                 data.xfrc_applied[base_id, 0] = force_max * scale
                 mujoco.mj_step(model, data)
                 _sample()
@@ -259,17 +245,18 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
     return {
         'column': column_m, 'mode': mode, 'payload': payload_kg,
         'accel': accel_mps2, 'settle_tilt': settle_tilt,
-        'max_tilt': max_tilt, 'min_margin_m': min_margin,
+        'max_tilt': max_tilt, 'final_tilt': _base_tilt_deg(data, base_id),
+        'col_end': float(data.qpos[col_adr]), 'min_margin_m': min_margin,
     }
 
 
 def _format_envelope_table(rows):
-    lines = ['column mode       payload accel  settle_tilt  max_tilt  min_margin_m']
+    lines = ['column mode      payload accel settle_t max_tilt final_t col_end margin']
     for r in rows:
         lines.append(
             f"{r['column']:6.2f} {r['mode']:9s} {r['payload']:7.2f} "
-            f"{r['accel']:5.2f} {r['settle_tilt']:11.3f} {r['max_tilt']:9.3f} "
-            f"{r['min_margin_m']:12.4f}")
+            f"{r['accel']:5.2f} {r['settle_tilt']:8.3f} {r['max_tilt']:8.3f} "
+            f"{r['final_tilt']:7.3f} {r['col_end']:7.4f} {r['min_margin_m']:7.4f}")
     return '\n'.join(lines)
 
 
@@ -306,8 +293,8 @@ def test_stability_envelope_static_columns_reaches_and_payloads():
     bad = [r for r in rows
            if r['max_tilt'] >= MAX_TILT_DEG or r['min_margin_m'] <= 0.0]
     assert not bad, (
-        'cells outside upright / support-polygon envelope:\n'
-        + _format_envelope_table(bad))
+        'cells outside upright / support-polygon envelope (full table):\n'
+        + _format_envelope_table(rows))
 
 
 def test_stability_envelope_forward_base_accel_stays_upright():
@@ -323,5 +310,5 @@ def test_stability_envelope_forward_base_accel_stays_upright():
     bad = [r for r in rows
            if r['max_tilt'] >= MAX_TILT_DEG or r['min_margin_m'] <= 0.0]
     assert not bad, (
-        'cells tipped or left support polygon during accel:\n'
-        + _format_envelope_table(bad))
+        'cells tipped or left support polygon during accel (full table):\n'
+        + _format_envelope_table(rows))
