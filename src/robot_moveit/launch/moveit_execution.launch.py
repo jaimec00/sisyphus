@@ -93,6 +93,31 @@ def _moveit_config():
     )
 
 
+def static_tf_plan(nav_enabled: bool):
+    """Return static ``(node_name, parent, child)`` TF edges for the launch.
+
+    ``world`` (world-store coordinates) is pinned to ``map`` with a static
+    identity (Nav2 goals already treat world-document locations as ``map``).
+    With ``nav`` off, Nav2's ``map -> odom`` and ``odom -> base_link`` edges are
+    not running, so a static identity ``map -> base_link`` completes the tree
+    at the origin (``world -> base_link`` lookups still resolve to identity).
+    With ``nav`` on, ``map -> base_link`` is deliberately omitted so live
+    ``map -> odom`` (``map_node``) and ``odom -> base_link``
+    (``ground_truth_odom``) drive the arm's ``base_link`` through TF.
+
+    Pure Python so tests verify the graph without launching ROS.
+    """
+    plan = [('world_to_map', 'world', 'map')]
+    if not nav_enabled:
+        plan.append(('map_to_base_link', 'map', 'base_link'))
+    return plan
+
+
+def _nav_enabled(value: str) -> bool:
+    """Parse a resolved launch boolean string."""
+    return value.strip().lower() in ('true', '1', 'yes', 'on')
+
+
 def _launch_setup(context, *args, **kwargs):
     """Build the execution stack now that the launch args are resolved.
 
@@ -146,28 +171,22 @@ def _launch_setup(context, *args, **kwargs):
         additional_env={'DISPLAY': os.environ.get('DISPLAY', '')},
     )
 
-    # Static identity world -> base_link. World object poses carry the ``world``
-    # frame (robot_world's frame name) and nothing publishes it, so a goal
-    # expressed in ``world`` cannot resolve into the planner's ``base_link``
-    # without this -- the same statement PR1's planning_scene_bridge.launch.py
-    # makes, for the same reason: the robot starts at the world origin (the
-    # seed's ``start_location: charger`` is the (0,0,0) location).
-    #
-    # It is published onto ``base_link`` and NOT onto ``map`` because Nav2 is
-    # off by default here (see the `nav` argument): with no ``map -> odom ->
-    # base_link`` chain, hanging ``world`` off ``map`` would leave ``world`` and
-    # the arm in two unconnected trees and TF would refuse the lookup. A caller
-    # that turns Nav2 on also gets the live ``map -> odom -> base_link`` chain
-    # and should move this transform to `map` -- until the base actually moves,
-    # `base_link` and `map` coincide (ground-truth odom), so the two are the
-    # same statement today.
-    world_to_base_link = Node(
-        package='tf2_ros',
-        executable='static_transform_publisher',
-        name='world_to_base_link',
-        output='log',
-        arguments=['--frame-id', 'world', '--child-frame-id', 'base_link'],
-    )
+    # World/object frame ``world`` hangs off fixed ``map`` (never directly off
+    # ``base_link``, which moves once Nav2 drives the base). With Nav2 off a
+    # static identity ``map -> base_link`` stands in for the absent odom chain;
+    # with Nav2 on ``map -> odom -> base_link`` comes from map_node and
+    # ground_truth_odom so every frame has exactly one parent.
+    nav_enabled = _nav_enabled(LaunchConfiguration('nav').perform(context))
+    static_tf_nodes = [
+        Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name=name,
+            output='log',
+            arguments=['--frame-id', parent, '--child-frame-id', child],
+        )
+        for name, parent, child in static_tf_plan(nav_enabled)
+    ]
 
     # The world -> planning-scene bridge (PR1). It polls the world service and
     # mirrors objects in, so a goal aimed at a world object is checked against
@@ -233,7 +252,7 @@ def _launch_setup(context, *args, **kwargs):
 
     return [
         sim,
-        world_to_base_link,
+        *static_tf_nodes,
         move_group_node,
         planning_scene_bridge,
         cartesian_goal,
@@ -269,9 +288,9 @@ def generate_launch_description():
             description='Run every node against the sim /clock.'),
         DeclareLaunchArgument(
             'nav', default_value='false',
-            description=('Bring up the Nav2 localization layer as well. Off by '
-                         'default: this stack drives the arm, and the base does '
-                         'not move in this PR.')),
+            description=('Include Nav2 localization/navigation from sim '
+                         'bringup. True uses live map->odom->base_link TF; '
+                         'false uses static identity map->base_link.')),
         DeclareLaunchArgument(
             'world_state_path', default_value=DEFAULT_WORLD_STATE,
             description=('Live world-state file the sim world service serves. '

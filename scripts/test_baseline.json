@@ -7,7 +7,7 @@
     "robot_bringup": 9,
     "robot_description": 103,
     "robot_mcp": 102,
-    "robot_moveit": 55,
+    "robot_moveit": 59,
     "robot_moveit_config": 5,
     "robot_moveit_ros_interfaces": 2,
     "robot_nav": 43,
