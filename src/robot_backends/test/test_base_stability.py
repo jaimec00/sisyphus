@@ -211,6 +211,8 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
     dt = float(model.opt.timestep)
     max_tilt = 0.0
     min_margin = 1e9
+    col_trace = []
+    sample_counter = [0]
 
     def _sample():
         nonlocal max_tilt, min_margin
@@ -219,6 +221,9 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
         margin = _triangle_signed_margin_m(px, py, _support_vertices(model, data))
         max_tilt = max(max_tilt, tilt)
         min_margin = min(min_margin, margin)
+        sample_counter[0] += 1
+        if sample_counter[0] % max(1, int(round(0.1 / dt))) == 0:
+            col_trace.append(round(float(data.qpos[col_adr]), 4))
 
     for _ in range(int(round(0.4 / dt))):
         mujoco.mj_step(model, data)
@@ -242,11 +247,19 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
         mujoco.mj_step(model, data)
         _sample()
 
+    col_act = _actuator_id(model, 'column_lift')
     return {
         'column': column_m, 'mode': mode, 'payload': payload_kg,
         'accel': accel_mps2, 'settle_tilt': settle_tilt,
         'max_tilt': max_tilt, 'final_tilt': _base_tilt_deg(data, base_id),
         'col_end': float(data.qpos[col_adr]), 'min_margin_m': min_margin,
+        'ctrl_end': float(data.ctrl[col_act]) if col_act >= 0 else None,
+        'ctrlrange': (tuple(float(v) for v in model.actuator_ctrlrange[col_act])
+                      if col_act >= 0 else None),
+        'ctrllim': int(model.actuator_ctrllimited[col_act]) if col_act >= 0 else -1,
+        'jnt_lim': tuple(float(v) for v in model.jnt_range[
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, 'column_lift')]),
+        'col_trace': col_trace,
     }
 
 
@@ -294,7 +307,11 @@ def test_stability_envelope_static_columns_reaches_and_payloads():
            if r['max_tilt'] >= MAX_TILT_DEG or r['min_margin_m'] <= 0.0]
     assert not bad, (
         'cells outside upright / support-polygon envelope (full table):\n'
-        + _format_envelope_table(rows))
+        + _format_envelope_table(rows)
+        + '\nFailing row traces: '
+        + repr([{k: r[k] for k in ('column', 'payload', 'ctrl_end', 'col_end',
+                                   'ctrllim', 'ctrlrange', 'jnt_lim', 'col_trace')}
+                for r in bad]))
 
 
 def test_stability_envelope_forward_base_accel_stays_upright():
