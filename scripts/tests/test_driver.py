@@ -381,3 +381,26 @@ def test_a_missing_command_is_an_error_not_a_traceback(capsys):
 
     assert rc != 0
     assert 'command not found' in out
+
+
+def test_transport_defaults_respect_explicit_caller_value():
+    """Default UDPv4 only fills in an unset transport variable."""
+    env = {}
+    guard.apply_test_transport_defaults(env)
+    assert env['FASTDDS_BUILTIN_TRANSPORTS'] == 'UDPv4'
+
+    explicit = {'FASTDDS_BUILTIN_TRANSPORTS': 'SHM'}
+    guard.apply_test_transport_defaults(explicit)
+    assert explicit['FASTDDS_BUILTIN_TRANSPORTS'] == 'SHM'
+
+
+def test_main_sets_transport_default_before_running_colcon(workspace, monkeypatch):
+    """A plain driver run exports UDPv4 for the colcon test subprocess tree."""
+    monkeypatch.delenv('FASTDDS_BUILTIN_TRANSPORTS', raising=False)
+
+    rc = workspace.main()
+
+    assert rc == 0
+    import os
+    assert os.environ['FASTDDS_BUILTIN_TRANSPORTS'] == 'UDPv4'
+    assert workspace.command(COLCON_TEST) is not None
