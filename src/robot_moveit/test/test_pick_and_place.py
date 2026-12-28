@@ -358,8 +358,15 @@ def observation(stack):
     record['status'] = int(wrapped.status)
     record['result'] = wrapped.result
     record['seconds'] = time.monotonic() - started
-    # Let any feedback/state messages published just before the result land.
-    stack.spin_for(0.5)
+    # Feedback rides the action feedback channel and result the result
+    # channel; all feedback comes from one publisher so once the terminal
+    # 'done' feedback is received every earlier stage feedback is in too.
+    # Wait until 'done' lands (bounded 3 s grace) instead of a blind 0.5 s.
+    grace_deadline = time.monotonic() + 3.0
+    while time.monotonic() < grace_deadline:
+        stack.spin_for(0.05)
+        if any(stage == 'done' for stage, _ in record['feedback']):
+            break
     record['final_object'] = _body_state(stack, sim_client, gs.OBJECT_ID)
     record['start_object'] = (record['samples'][0][1]
                               if record['samples'] else None)
@@ -557,17 +564,116 @@ def test_carry_tracking_is_measured_from_the_sim(observation):
 
 @pytest.mark.nightly
 def test_action_publishes_stage_feedback(observation):
-    """R-C4: the node publishes a Feedback update for each stage."""
+    """R-C4: feedback delivery contract holds on both success and abort runs.
+
+    Stage/verdict outcomes are published via ``_stage``/``_verdict``/``_emit``
+    and ``'done'`` is emitted after the cleanup ``finally``. When an earlier
+    physical stage fails (already asserted by the physics tests sharing this
+    ``observation``), later stages legitimately never run; the feedback
+    contract then requires the failed stage's own feedback, every cleanup
+    stage, ``'done'`` last, and no gaps in emitted leg index sequences.
+    """
     stages = observation['stages']
-    for expected in ('pre_grasp', 'align', 'lift_0', 'measure_after_carry',
-                     'partial_release', 'open', 'measure_after_place',
-                     'object_at_target', 'gripper_open', 'done'):
+    assert stages and stages[-1] == 'done', (
+        'terminal done feedback missing or not last: %r' % stages[-8:])
+    for expected in ('restore_scene', 'clear_goal_constraints', 'done'):
         assert expected in stages, (
             'no %r feedback was published; got %r' % (expected, stages))
-    assert any(stage.startswith('carry_') for stage in stages), (
-        'no carry_* feedback was published; got %r' % stages)
-    assert any(stage.startswith('lower_') for stage in stages), (
-        'no lower_* feedback was published; got %r' % stages)
+
+    for failure_name in (observation['result'].error or '').split('; '):
+        failure_name = failure_name.strip()
+        if (failure_name and failure_name not in ('aborted', 'cleanup')
+                and ':' not in failure_name):
+            assert failure_name in stages, (
+                'failed stage %r has no feedback message: %r'
+                % (failure_name, stages))
+
+    for prefix in ('lift_', 'carry_', 'lower_'):
+        indices = sorted(
+            int(stage[len(prefix):]) for stage in stages
+            if stage.startswith(prefix) and stage[len(prefix):].isdigit())
+        assert indices == list(range(len(indices))), (
+            '%s feedback sequence has gaps (dropped messages): %r (all: %r)'
+            % (prefix, indices, stages))
+
+    if observation['result'].success:
+        for expected in ('pre_grasp', 'align', 'lift_0',
+                         'measure_after_carry', 'partial_release', 'open',
+                         'measure_after_place', 'object_at_target',
+                         'gripper_open'):
+            assert expected in stages, (
+                'no %r feedback was published; got %r' % (expected, stages))
+        assert any(stage.startswith('carry_') for stage in stages), (
+            'no carry_* feedback was published; got %r' % stages)
+        assert any(stage.startswith('lower_') for stage in stages), (
+            'no lower_* feedback was published; got %r' % stages)
+
+
+def _feedback_harness(fail_at=None, fail_cleanups=()):
+    """Build a sim-free sequencer with real ``_stage``/``_emit`` plumbing."""
+    seq = object.__new__(pp.PickAndPlaceSequencer)
+    emitted = []
+    seq._feedback = lambda stage, detail: emitted.append((stage, detail))
+    seq._log = lambda *args, **kwargs: None
+    seq._spin = lambda seconds: None
+    seq.set_object_id(gs.OBJECT_ID)
+
+    def _maybe_fail(name, value=None):
+        def _run(*args, **kwargs):
+            if name == fail_at or name in fail_cleanups:
+                raise RuntimeError('injected failure in %s' % name)
+            return value
+        return _run
+
+    seq.set_goal_constraints = _maybe_fail('set_goal_constraints')
+    seq.exclude_from_planning_scene = _maybe_fail('exclude_from_scene')
+    seq._measure_pick_pose = _maybe_fail(
+        'measure_pick_pose', (0.25, -0.25, 0.66))
+    seq.move_to_world = _maybe_fail('move_to_world')
+    seq.set_jaw = _maybe_fail('set_jaw')
+    seq.align_pads_to_object = _maybe_fail(
+        'align', ((0.25, -0.25, 0.66), (0.0, 0.0, 0.0, 1.0)), )
+    seq.sync_object_pose_to_world = _maybe_fail('sync_world_pose')
+    seq.restore_planning_scene = _maybe_fail('restore_scene')
+    seq.clear_goal_constraints = _maybe_fail('clear_goal_constraints')
+    return seq, emitted
+
+
+def test_feedback_contract_reports_failed_stage_and_cleanup_on_abort():
+    """An aborting stage still emits its feedback and 'done' is last."""
+    seq, emitted = _feedback_harness(fail_at='align')
+    result = seq.pick_and_place(TARGET_POSE, target_location='test_target')
+
+    assert not result.success
+    stages = [stage for stage, _ in emitted]
+    assert stages == [
+        'set_goal_constraints', 'exclude_from_scene', 'measure_pick_pose',
+        'pre_grasp', 'open_jaws', 'pre_close', 'align', 'sync_world_pose',
+        'restore_scene', 'clear_goal_constraints', 'done',
+    ]
+    align_details = [d for s, d in emitted if s == 'align']
+    assert len(align_details) == 1 and align_details[0].startswith('failed:')
+
+
+def test_feedback_contract_emits_done_even_when_cleanups_fail():
+    """Failing cleanups in ``finally`` never swallow later cleanup or 'done'."""
+    seq, emitted = _feedback_harness(
+        fail_at='pre_grasp', fail_cleanups=('sync_world_pose', 'restore_scene'))
+    result = seq.pick_and_place(TARGET_POSE, target_location='test_target')
+
+    assert not result.success
+    stages = [stage for stage, _ in emitted]
+    assert 'lift_0' not in stages
+    assert stages[-4:] == [
+        'sync_world_pose', 'restore_scene',
+        'clear_goal_constraints', 'done',
+    ]
+    by_stage = {}
+    for stage, detail in emitted:
+        by_stage.setdefault(stage, []).append(detail)
+    assert by_stage['sync_world_pose'][0].startswith('failed:')
+    assert by_stage['restore_scene'][0].startswith('failed:')
+    assert 'failed:' not in by_stage['clear_goal_constraints'][0]
 
 
 @pytest.mark.nightly
