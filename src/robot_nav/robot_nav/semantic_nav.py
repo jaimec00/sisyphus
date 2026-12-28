@@ -185,6 +185,7 @@ class WaitBudget:
     def __init__(self, clock, timeout_s: float, use_sim_time: bool, *,
                  monotonic=time.monotonic) -> None:
         self._clock = clock
+        self._timeout_s = float(timeout_s)
         self._timeout_ns = int(timeout_s * 1e9)
         self._use_sim_time = bool(use_sim_time)
         self._monotonic = monotonic

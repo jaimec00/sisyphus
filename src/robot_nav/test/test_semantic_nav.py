@@ -29,11 +29,11 @@ from types import SimpleNamespace
 from builtin_interfaces.msg import Time as RosTime
 from geometry_msgs.msg import Pose as RosPose
 from robot_nav.semantic_nav import (
-    WaitBudget,
-    SemanticNavNode,
     pose_from_robot_pose,
     resolve_location,
+    SemanticNavNode,
     unknown_location_error,
+    WaitBudget,
 )
 from robot_skills import Point, Pose, Quaternion
 from robot_world import WorldDocument
@@ -128,7 +128,10 @@ def test_the_shipped_world_resolves_kitchen():
     # The message the bridge would send keeps the identity orientation.
     message = pose_from_robot_pose(pose)
     assert message.orientation.w == 1.0
+
+
 class _FakeTime:
+
     def __init__(self, ns):
         self.ns = ns
 
@@ -140,6 +143,7 @@ class _FakeTime:
 
 
 class _FakeClock:
+
     def __init__(self, active=False):
         self.ns = 0
         self.active = active
@@ -155,6 +159,7 @@ class _FakeClock:
 
 
 class _FakeMonotonic:
+
     def __init__(self):
         self.t = 1000.0
 
@@ -210,8 +215,9 @@ def test_wait_budget_uses_wall_clock_without_active_sim_time():
     assert budget2.expired()
 
 
-def _drive_node_stub(wait_results, goal_handle=None, send_future=None):
+def _drive_node_stub(wait_results, send_future=None):
     results = iter(wait_results)
+
 
     def _fake_wait(predicate, what, timeout):
         return next(results)
