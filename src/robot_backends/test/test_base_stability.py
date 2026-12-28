@@ -28,6 +28,9 @@ HOLD_SECONDS = 2.0
 #: well under 1 deg; a tip-over runs past 40 deg.  5 deg sits above contact
 #: chatter and below a fall.
 MAX_TILT_DEG = 5.0
+#: Minimum CoM signed margin inside the 3-wheel support triangle, m.
+#: 10 mm fails well before CoM reaches a support-polygon edge.
+MIN_SUPPORT_MARGIN_M = 0.010
 
 _ARM_JOINTS = (
     'shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll')
@@ -199,20 +202,44 @@ def _geom_name(model, geom_id):
 _TRACE_KEYS = (
     'column', 'mode', 'payload', 'accel', 'settle_tilt', 'max_tilt',
     'final_tilt', 'min_margin_m', 'col_min', 'col_max', 'col_end',
-    'ctrl_end', 'init_max_qacc', 'init_qacc_joint', 'init_pen_contacts',
     'blowup', 'warnings',
 )
 
 
-def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
-    """Simulate one envelope cell; return measured tilt & margin summary dict.
+def _configure_servo_holds_for_envelope(model):
+    """Configure test-private PD holds so target poses are actually held.
 
-    Auto-reset is disabled on this private test model so a numerical blowup
-    is reported explicitly with its offending joint instead of silently
-    calling ``mj_resetData`` (which zeroes ``ctrl`` and collapses the column).
+    ``overlay.xml`` ships placeholder ``<position kp=100>`` actuators with no
+    damping (``dampratio`` omitted for dfki-ric's classifier). On tiny gripper
+    jaw inertias an undamped ``kp=100`` spring is above the explicit-Euler
+    stability bound and diverges in ~0.1 s, and on the column ``kp=100`` droops
+    ~0.5 m under gravity. Real ball-screw lifts and servo loops do not droop
+    like that. On this **private in-memory test model only** (production MJCF
+    untouched) we switch to ``implicitfast`` integration and add viscous
+    damping on position actuators plus a stiff, damped column hold, so each
+    sweep cell holds its intended column/reach/payload pose.
     """
+    model.opt.integrator = int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST)
+    col_act = _actuator_id(model, 'column_lift')
+    for aid in range(int(model.nu)):
+        name = str(mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, aid))
+        if 'wheel' in name or aid == col_act:
+            continue
+        kp = float(model.actuator_gainprm[aid][0])
+        model.actuator_biasprm[aid][1] = -kp
+        kv = 0.5 if 'gripper' in name else 20.0
+        model.actuator_biasprm[aid][2] = -kv
+    model.actuator_gainprm[col_act][0] = 20000.0
+    model.actuator_biasprm[col_act][0] = 0.0
+    model.actuator_biasprm[col_act][1] = -20000.0
+    model.actuator_biasprm[col_act][2] = -1000.0
+
+
+def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
+    """Simulate one envelope cell; return measured tilt & margin summary dict."""
     model = load_mjcf_model_with_scene(FLOOR_BODIES)
     model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_AUTORESET)
+    _configure_servo_holds_for_envelope(model)
     data = mujoco.MjData(model)
     _home_extended_forward(model, data)
     _set_joint(model, data, 'column_lift', float(column_m))
@@ -223,15 +250,8 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
     _set_joint(model, data, 'left_elbow_flex', le)
     _set_joint(model, data, 'right_elbow_flex', re_)
 
-    if payload_kg > 0.0:
-        bid = _joint_body_id(model, 'left_wrist_roll')
-        old_mass = float(model.body_mass[bid])
-        new_mass = old_mass + float(payload_kg)
-        model.body_inertia[bid] = (
-            np.asarray(model.body_inertia[bid], dtype=float)
-            * (new_mass / old_mass))
-        model.body_mass[bid] = new_mass
-        mujoco.mj_setConst(model, data)
+    payload_bid = (
+        _joint_body_id(model, 'left_wrist_roll') if payload_kg > 0.0 else -1)
 
     data.qvel[:] = 0.0
     data.qacc_warmstart[:] = 0.0
@@ -241,20 +261,6 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
     col_act = _actuator_id(model, 'column_lift')
     dt = float(model.opt.timestep)
 
-    init_qacc = np.abs(np.asarray(data.qacc, dtype=float))
-    init_arg = int(np.argmax(init_qacc)) if init_qacc.size else 0
-    init_max_qacc = float(init_qacc[init_arg]) if init_qacc.size else 0.0
-    init_qacc_joint = _joint_name_for_dof(model, init_arg)
-    pen = [(float(data.contact[c].dist), c)
-           for c in range(int(data.ncon))
-           if float(data.contact[c].dist) < -0.001]
-    pen.sort(key=lambda item: item[0])
-    init_pen_contacts = [
-        (_geom_name(model, data.contact[c].geom1),
-         _geom_name(model, data.contact[c].geom2),
-         round(float(data.contact[c].dist), 5))
-        for _dist, c in pen[:5]]
-
     max_tilt = 0.0
     min_margin = 1e9
     col_min = [float(data.qpos[col_adr])]
@@ -262,25 +268,28 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
     blowup = []
     step_counter = [0]
 
+    def _apply_payload_force():
+        if payload_bid >= 0:
+            data.xfrc_applied[payload_bid, 2] = -float(payload_kg) * 9.81
+
     def _step_checked():
         step_counter[0] += 1
+        _apply_payload_force()
         mujoco.mj_step(model, data)
         cnow = float(data.qpos[col_adr])
-        col_min[0] = min(col_min[0], cnow)
-        col_max[0] = max(col_max[0], cnow)
+        if math.isfinite(cnow):
+            col_min[0] = min(col_min[0], cnow)
+            col_max[0] = max(col_max[0], cnow)
         if not blowup:
             qacc_abs = np.abs(np.asarray(data.qacc, dtype=float))
-            worst = int(np.argmax(qacc_abs)) if qacc_abs.size else 0
-            wval = float(qacc_abs[worst]) if qacc_abs.size else 0.0
-            qpos_finite = bool(np.all(np.isfinite(data.qpos)))
-            if not qpos_finite or wval > 1e6 or not math.isfinite(cnow):
-                wstr = round(wval, 3) if math.isfinite(wval) else str(wval)
+            wval = float(np.max(qacc_abs)) if qacc_abs.size else 0.0
+            if (not math.isfinite(wval) or wval > 1e6
+                    or not math.isfinite(cnow)
+                    or not bool(np.all(np.isfinite(data.qvel)))):
                 blowup.append((
-                    'nonfinite_or_huge_qacc', step_counter[0],
-                    round(float(data.time), 5),
-                    _joint_name_for_dof(model, worst), wstr,
-                    qpos_finite, round(cnow, 5)
-                    if math.isfinite(cnow) else 'nonfinite', int(data.ncon)))
+                    step_counter[0], round(float(data.time), 5),
+                    round(wval, 2) if math.isfinite(wval) else -1.0,
+                    round(cnow, 5) if math.isfinite(cnow) else -1.0))
 
     def _sample():
         nonlocal max_tilt, min_margin
@@ -288,6 +297,12 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
             return
         tilt = _base_tilt_deg(data, base_id)
         px, py, _ = _whole_body_com_xy(model, data)
+        if payload_bid >= 0 and payload_kg > 0.0:
+            masses_sum = float(np.sum(model.body_mass[1:]))
+            wx = float(data.xipos[payload_bid][0])
+            wy = float(data.xipos[payload_bid][1])
+            px = (px * masses_sum + wx * payload_kg) / (masses_sum + payload_kg)
+            py = (py * masses_sum + wy * payload_kg) / (masses_sum + payload_kg)
         margin = _triangle_signed_margin_m(px, py, _support_vertices(model, data))
         if math.isfinite(tilt):
             max_tilt = max(max_tilt, tilt)
@@ -297,17 +312,21 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
     for _ in range(int(round(0.4 / dt))):
         _step_checked()
         _sample()
-    settle_tilt = _base_tilt_deg(data, base_id) if not blowup else float('nan')
+    settle_tilt = _base_tilt_deg(data, base_id)
 
     if accel_mps2 > 0.0 and not blowup:
         _, _, total_mass = _whole_body_com_xy(model, data)
-        force_max = total_mass * accel_mps2
+        force_max = (total_mass + max(0.0, float(payload_kg))) * accel_mps2
         for seg_idx, seg_dur in enumerate((0.2, 0.2, 0.2)):
             n_steps = int(round(seg_dur / dt))
             for step_i in range(n_steps):
                 frac = (step_i + 1) / float(n_steps)
-                scale = (frac if seg_idx == 0
-                         else (1.0 if seg_idx == 1 else 1.0 - frac))
+                if seg_idx == 0:
+                    scale = frac
+                elif seg_idx == 1:
+                    scale = 1.0
+                else:
+                    scale = 1.0 - frac
                 data.xfrc_applied[base_id, 0] = force_max * scale
                 _step_checked()
                 _sample()
@@ -332,9 +351,7 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
         'col_end': float(data.qpos[col_adr]), 'min_margin_m': min_margin,
         'col_min': col_min[0], 'col_max': col_max[0],
         'ctrl_end': float(data.ctrl[col_act]),
-        'init_max_qacc': init_max_qacc, 'init_qacc_joint': init_qacc_joint,
-        'init_pen_contacts': init_pen_contacts, 'blowup': blowup,
-        'warnings': warnings,
+        'blowup': blowup, 'warnings': warnings,
     }
 
 
@@ -379,8 +396,10 @@ def test_stability_envelope_static_columns_reaches_and_payloads():
     print('\n[stability-envelope] static matrix (CoM margin to 3-wheel polygon):\n'
           + _format_envelope_table(rows), flush=True)
     bad = [r for r in rows
-           if r['blowup'] or r['max_tilt'] >= MAX_TILT_DEG
-           or r['min_margin_m'] <= 0.0]
+           if r['blowup'] or r['warnings']
+           or r['max_tilt'] >= MAX_TILT_DEG
+           or r['min_margin_m'] < MIN_SUPPORT_MARGIN_M
+           or abs(r['col_end'] - r['column']) > 0.02]
     traces = [{k: r[k] for k in _TRACE_KEYS} for r in bad]
     assert not bad, (
         'cells outside upright / support-polygon envelope (full table):\n'
@@ -399,8 +418,10 @@ def test_stability_envelope_forward_base_accel_stays_upright():
     print('\n[stability-envelope] accel matrix (a=1.0 m/s^2 pulse):\n'
           + _format_envelope_table(rows), flush=True)
     bad = [r for r in rows
-           if r['blowup'] or r['max_tilt'] >= MAX_TILT_DEG
-           or r['min_margin_m'] <= 0.0]
+           if r['blowup'] or r['warnings']
+           or r['max_tilt'] >= MAX_TILT_DEG
+           or r['min_margin_m'] < MIN_SUPPORT_MARGIN_M
+           or abs(r['col_end'] - r['column']) > 0.02]
     traces = [{k: r[k] for k in _TRACE_KEYS} for r in bad]
     assert not bad, (
         'cells tipped or left support polygon during accel (full table):\n'
