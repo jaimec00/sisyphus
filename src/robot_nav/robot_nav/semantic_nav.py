@@ -196,7 +196,11 @@ class WaitBudget:
             timeout_s * WALL_CEILING_SCALE + WALL_CEILING_SLACK_S)
 
     def _sim_mode(self) -> bool:
-        return self._use_sim_time and self._clock.ros_time_is_active()
+        # Real rclpy Clock.ros_time_is_active is a bool @property; older rclpy
+        # and some test doubles expose a zero-arg method. Support both.
+        active = self._clock.ros_time_is_active
+        is_active = active() if callable(active) else bool(active)
+        return self._use_sim_time and is_active
 
     def expired(self) -> bool:
         """Return True when the budget has been spent."""

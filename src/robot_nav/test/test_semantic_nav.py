@@ -154,7 +154,9 @@ class _FakeClock:
     def advance(self, seconds):
         self.ns += int(seconds * 1e9)
 
+    @property
     def ros_time_is_active(self):
+        # Match real rclpy Clock.ros_time_is_active (a bool @property).
         return self.active
 
 
@@ -198,6 +200,28 @@ def test_wait_budget_wall_ceiling_stops_a_frozen_sim_clock():
     mono.advance(31.0)
     assert budget.expired()
     assert 'wall elapsed 61.0s' in budget.timeout_reason()
+
+
+def test_wait_budget_supports_legacy_method_style_ros_time_active():
+    """Duck-typed clocks exposing ``ros_time_is_active()`` method also work."""
+    class _MethodClock:
+        def __init__(self):
+            self.ns = 0
+            self.t = _FakeTime(0)
+
+        def now(self):
+            return self.t
+
+        def ros_time_is_active(self):
+            return True
+
+    clock = _MethodClock()
+    mono = _FakeMonotonic()
+    budget = WaitBudget(clock, 20.0, True, monotonic=mono)
+    mono.advance(30.0)
+    assert not budget.expired()
+    clock.t = _FakeTime(21 * 10**9)
+    assert budget.expired()
 
 
 def test_wait_budget_uses_wall_clock_without_active_sim_time():
