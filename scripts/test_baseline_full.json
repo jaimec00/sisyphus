@@ -10,7 +10,7 @@
     "robot_moveit": 71,
     "robot_moveit_config": 9,
     "robot_moveit_ros_interfaces": 2,
-    "robot_nav": 43,
+    "robot_nav": 49,
     "robot_nav_interfaces": 1,
     "robot_perception": 0,
     "robot_safety": 176,
