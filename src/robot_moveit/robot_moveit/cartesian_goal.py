@@ -22,10 +22,12 @@ the backend's reach rule *before* planning: the target must lie within
 ``reach_radius`` (0.85 m) of the arm's own shoulder origin, both measured in
 ``base_link``.
 
-The ``world`` frame is published by the launch (a static identity
-``world -> base_link``, PR1's ``planning_scene_bridge.launch.py`` convention:
-the robot starts at the world origin), so a goal's ``world`` pose resolves
-through TF into ``base_link``. Nothing in this node invents a frame.
+The ``world`` frame is pinned to ``map`` by launch's static identity
+``world -> map`` (Nav2's map_node pins ``map -> odom``); ``base_link`` is
+reached through live ``odom -> base_link`` when ``nav:=true``, or a static
+identity ``map -> base_link`` when ``nav:=false``. A goal's ``world`` pose
+therefore resolves through TF into the live ``base_link`` even after the
+base has moved. Nothing in this node invents a frame.
 
 The shoulder origin comes from TF2, not a constant. That is deliberate: the
 shoulder rides the prismatic column, so its height depends on the current

@@ -298,3 +298,82 @@ def test_orientation_error_is_zero_for_the_same_rotation_and_bounded():
     assert q == pytest.approx(
         (0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2)), abs=1e-9)
     assert _orientation_error(rotated, quaternion) == pytest.approx(yaw)
+
+
+def _parent_map(edges):
+    parents = {}
+    for _name, parent, child in edges:
+        assert child not in parents, f'frame {child} has two parents'
+        parents[child] = parent
+    return parents
+
+
+def _reachable_from_root(edges, root):
+    children = {}
+    for _name, parent, child in edges:
+        children.setdefault(parent, set()).add(child)
+    seen = {root}
+    frontier = [root]
+    while frontier:
+        current = frontier.pop()
+        for child in children.get(current, ()):
+            if child not in seen:
+                seen.add(child)
+                frontier.append(child)
+    return seen
+
+
+def _load_execution_launch():
+    import importlib.util
+    import os
+    from ament_index_python.packages import get_package_share_directory
+    share = get_package_share_directory('robot_moveit')
+    path = os.path.join(share, 'launch', 'moveit_execution.launch.py')
+    spec = importlib.util.spec_from_file_location(
+        'moveit_execution_launch', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_tf_plan_without_nav_connects_world_to_base_at_origin():
+    edges = _load_execution_launch().static_tf_plan(False)
+
+    assert edges == [
+        ('world_to_map', 'world', 'map'),
+        ('map_to_base_link', 'map', 'base_link'),
+    ]
+    assert _parent_map(edges) == {'map': 'world', 'base_link': 'map'}
+    assert _reachable_from_root(edges, 'world') == {
+        'world', 'map', 'base_link'}
+
+
+def test_tf_plan_with_nav_leaves_base_edge_to_live_odom_chain():
+    edges = _load_execution_launch().static_tf_plan(True)
+
+    assert edges == [('world_to_map', 'world', 'map')]
+    assert all(child != 'base_link' for _n, _p, child in edges)
+
+
+def test_tf_plan_with_nav_combines_into_one_parented_live_tree():
+    static_edges = _load_execution_launch().static_tf_plan(True)
+    live_edges = [
+        ('map_to_odom', 'map', 'odom'),
+        ('odom_to_base_link', 'odom', 'base_link'),
+    ]
+    combined = static_edges + live_edges
+
+    parents = _parent_map(combined)
+    assert parents == {
+        'map': 'world', 'odom': 'map', 'base_link': 'odom'}
+    assert _reachable_from_root(combined, 'world') == {
+        'world', 'map', 'odom', 'base_link'}
+
+
+def test_tf_plan_bool_parsing_matches_launch_boolean_strings():
+    module = _load_execution_launch()
+
+    assert [module._nav_enabled(v) for v in ('true', 'True', '1', 'yes')] == \
+        [True] * 4
+    assert [module._nav_enabled(v) for v in ('false', 'False', '0', '')] == \
+        [False] * 4
