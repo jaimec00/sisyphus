@@ -218,7 +218,6 @@ def test_wait_budget_uses_wall_clock_without_active_sim_time():
 def _drive_node_stub(wait_results, send_future=None):
     results = iter(wait_results)
 
-
     def _fake_wait(predicate, what, timeout):
         return next(results)
 
