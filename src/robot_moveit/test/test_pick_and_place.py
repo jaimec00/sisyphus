@@ -376,6 +376,7 @@ def observation(stack):
            if any(token in line for token in (
                'pick base goal', 'verdict ', 'trace after_', 'carry stop',
                'carry reached', 'lower stop', 'partial release',
+               'stage wall times', 'grip-preserving move timing',
                'place settle'))]
     print('[i149-prc] sequence evidence:\n' + '\n'.join(key[-24:]))
     if not record['result'].success:
@@ -840,3 +841,39 @@ def test_pose_conversion_round_trips_through_the_action_message():
     assert normalized == ((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0))
     normalized = pp.normalized_pose(((0.0, 0.0, 0.0), (2.0, 0.0, 0.0, 0.0)))
     assert normalized == ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0))
+
+
+def test_carry_to_stops_within_goal_reach_tolerance_without_tail_grinding():
+    """Closed-loop carry stops within 12 mm stop band instead of chasing 2 mm."""
+    from types import MethodType
+
+    seq = object.__new__(pp.PickAndPlaceSequencer)
+    seq._log = lambda *args, **kwargs: None
+    state = {'x': 0.0, 'y': 0.0}
+    target = (0.125, 0.0)
+
+    def _pad_mid():
+        return (state['x'], state['y'], 0.66)
+
+    def _move(goal, **kwargs):
+        cur = _pad_mid()
+        state['x'] = cur[0] + 0.8 * (goal[0] - cur[0])
+        state['y'] = cur[1] + 0.8 * (goal[1] - cur[1])
+        return 'moved'
+
+    seq.object_world_point = lambda: (state['x'], state['y'], 0.66)
+    seq.pad_midpoint_world = _pad_mid
+    seq._move_preserving_grip = _move
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+
+    result = pp.PickAndPlaceResult()
+    seq._carry_to(result, target)
+
+    residual = math.hypot(state['x'] - target[0], state['y'] - target[1])
+    carry_stages = [s[0] for s in result.stages if s[0].startswith('carry_')]
+    assert 0.0 < residual <= pp.CARRY_GOAL_REACH_TOL_M + 1e-9, (
+        'carry stopped outside its own stop band: residual %.5f m (legs %r)'
+        % (residual, carry_stages))
+    assert len(carry_stages) < pp.CARRY_MAX_LEGS
+    indices = [int(n.split('_')[1]) for n in carry_stages]
+    assert indices == list(range(len(indices)))

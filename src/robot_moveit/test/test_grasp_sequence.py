@@ -227,9 +227,10 @@ def _wait_for_sim_service(stack):
 
 
 def _stage_report(result):
-    """Return a readable dump of the sequence's audit trail."""
+    """Return a readable dump of the sequence's audit trail and stage times."""
     lines = ['  %-24s %s %s' % (name, 'ok ' if ok else 'FAIL', detail)
              for name, ok, detail in result.stages]
+    lines.append('  stage wall times: %s' % gs.stage_timing_summary(result))
     return '\n'.join(lines)
 
 
@@ -994,3 +995,39 @@ def test_outer_lift_stops_bounded_on_stall_or_max_legs():
         velocity_scaling=None, acceleration_scaling=None)
     cap_legs = [s for s in result_cap.stages if s[0].startswith('lift_')]
     assert len(cap_legs) == gs.LIFT_MAX_LEGS
+
+
+def test_service_call_returns_immediately_when_future_already_done():
+    """_call checks done() before spinning so completed replies cost 0 ticks."""
+    from types import SimpleNamespace
+
+    seq = object.__new__(gs.GraspSequencer)
+    expected = SimpleNamespace(value=42)
+    future = SimpleNamespace(done=lambda: True, result=lambda: expected)
+
+    class _Client:
+        srv_name = '/unit_fake_service'
+
+        def service_is_ready(self):
+            return True
+
+        def call_async(self, request):
+            return future
+
+    def _no_spin(_s):
+        raise AssertionError('_spin must not run when future is already done')
+
+    seq._spin = _no_spin
+    got = seq._call(_Client(), object(), timeout=1.0)
+    assert got is expected
+
+
+def test_stage_records_wall_durations_and_summary():
+    """_stage records non-negative wall durations into GraspResult audit."""
+    result = gs.GraspResult()
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *args, **kwargs: None
+    out = seq._stage(result, 'unit_stage_a', lambda: 7)
+    assert out == 7
+    assert result.stage_durations['unit_stage_a'] >= 0.0
+    assert 'unit_stage_a=' in gs.stage_timing_summary(result)

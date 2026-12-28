@@ -99,17 +99,41 @@ from robot_world import WorldDocument
 from robot_world_ros_interfaces.srv import GetWorld
 
 __all__ = [
-    'ACTION_NAME', 'CARRY_STEP_M', 'GRIPPER_OPEN_RAD', 'LOWER_STEP_M',
-    'PART_FOLLOWED_MIN_DISPLACEMENT_M', 'PLACE_CLEARANCE_M',
-    'PLACE_ORIENTATION_TOL_DEG', 'PLACE_TOLERANCE_M',
-    'PLACE_UPRIGHT_TOL_DEG', 'RELEASE_CLEAR_ANGLE', 'RELEASE_MAX_STEPS',
-    'RELEASE_SETTLE_S', 'RELEASE_STEP_RAD', 'REST_HALF_HEIGHT_M',
-    'TIP_SUPPORT_CLEARANCE_M', 'PickAndPlaceNode', 'PickAndPlaceResult',
-    'PickAndPlaceSequencer', 'carry_verdict', 'gripper_open_verdict',
-    'lower_step', 'main', 'normalized_pose', 'placement_errors',
-    'placement_verdict', 'pose_message_from_tuple', 'pose_tuple_from_message',
-    'release_command', 'resolve_target', 'result_message', 'step_toward',
-    'unknown_location_error', 'validate_goal', 'xy_step',
+    'ACTION_NAME',
+    'CARRY_GOAL_REACH_TOL_M',
+    'CARRY_STEP_M',
+    'carry_verdict',
+    'GRIPPER_OPEN_RAD',
+    'gripper_open_verdict',
+    'lower_step',
+    'LOWER_STEP_M',
+    'main',
+    'normalized_pose',
+    'PART_FOLLOWED_MIN_DISPLACEMENT_M',
+    'PickAndPlaceNode',
+    'PickAndPlaceResult',
+    'PickAndPlaceSequencer',
+    'PLACE_CLEARANCE_M',
+    'PLACE_ORIENTATION_TOL_DEG',
+    'PLACE_TOLERANCE_M',
+    'PLACE_UPRIGHT_TOL_DEG',
+    'placement_errors',
+    'placement_verdict',
+    'pose_message_from_tuple',
+    'pose_tuple_from_message',
+    'RELEASE_CLEAR_ANGLE',
+    'release_command',
+    'RELEASE_MAX_STEPS',
+    'RELEASE_SETTLE_S',
+    'RELEASE_STEP_RAD',
+    'resolve_target',
+    'REST_HALF_HEIGHT_M',
+    'result_message',
+    'step_toward',
+    'TIP_SUPPORT_CLEARANCE_M',
+    'unknown_location_error',
+    'validate_goal',
+    'xy_step',
 ]
 
 #: The public action name (R3: a new action, not an overload of the skills).
@@ -181,6 +205,12 @@ PART_FOLLOWED_MIN_DISPLACEMENT_M = 0.06
 #: stop within ~2 mm or on the last leg).
 CARRY_STEP_M = CARRY_STEPS[0]  # 0.025 m, the verified PR-B carry leg
 CARRY_STOP_TOL_M = 0.002
+#: Closed-loop XY residual at which ``_carry_to`` stops walking legs.
+#: 12 mm (not 2 mm): planner goal tolerance is 20 mm and placement
+#: acceptance allows 30 mm (18 mm margin kept). Chasing 2 mm residual
+#: with a 20 mm-tolerance planner adds extra carry legs under load,
+#: and grip slip here is time-under-load driven (#162, M22).
+CARRY_GOAL_REACH_TOL_M = 0.012
 CARRY_MAX_LEGS = 12
 #: A carry leg that fails to reduce the xy residual by at least this much is
 #: the last one. Measured on the real stack (PR-C run 3): once the residual is
@@ -734,7 +764,7 @@ class PickAndPlaceSequencer(GraspSequencer):
             residual = math.hypot(obj[0] - target_xy[0],
                                   obj[1] - target_xy[1])
             delta = xy_step((obj[0], obj[1]), target_xy, CARRY_STEP_M,
-                            CARRY_STOP_TOL_M)
+                            CARRY_GOAL_REACH_TOL_M)
             if delta == (0.0, 0.0):
                 self._log('carry reached target xy after %d leg(s); object at '
                           '%s (target xy %s)'

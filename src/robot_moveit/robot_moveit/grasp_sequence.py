@@ -883,6 +883,7 @@ class GraspResult:
     def __init__(self):
         """Start with an empty audit trail and no measurements."""
         self.stages = []
+        self.stage_durations = {}
         self.relative_after_close = None
         self.relative_after_carry = None
         #: The full ``eef <- part`` 4x4 transforms those two tuples summarize;
@@ -1021,14 +1022,17 @@ class GraspSequencer:
                                     % client.srv_name)
         future = client.call_async(request)
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            self._spin(0.05)
-            if future.done():
-                result = future.result()
-                if result is None:
-                    raise SequenceError('%s returned no response'
-                                        % client.srv_name)
-                return result
+        # Check completion before sleeping and poll at 10 ms (was an
+        # unconditional 50 ms sleep before the first done() check, so every
+        # service round-trip cost >=50 ms while a pinch held its load).
+        while not future.done() and time.monotonic() < deadline:
+            self._spin(0.01)
+        if future.done():
+            result = future.result()
+            if result is None:
+                raise SequenceError('%s returned no response'
+                                    % client.srv_name)
+            return result
         raise SequenceError('%s timed out after %.0fs'
                             % (client.srv_name, timeout))
 
@@ -1601,23 +1605,10 @@ class GraspSequencer:
         response = self.move_to_world(world_point)
         self._log('grip-preserving move timing: params %.2fs move %.2fs'
                   % (t_params - t_start, time.monotonic() - t_params))
-        try:
-            pads = self.pad_midpoint_world()
-            obj = self.object_world_point()
-            geometry = self.grip_geometry()
-            self._log('grip-preserving move done (%s): pads=%s obj=%s '
-                      'obj-pads=%s jaw=%.4f axis=%s'
-                      % (response.message,
-                         tuple(round(float(v), 5) for v in pads),
-                         tuple(round(float(v), 5) for v in obj),
-                         tuple(round(float(obj[i] - pads[i]), 5)
-                               for i in range(3)),
-                         self.jaw_angle(),
-                         tuple(round(float(v), 4)
-                               for v in geometry.jaw_axis)))
-        except SequenceError as exc:
-            self._log('grip-preserving move done (%s); pads unavailable (%s)'
-                      % (response.message, exc))
+        # No sim-body queries in per-leg logging: each GetBodyState round
+        # trip parks the loaded pinch between legs and feeds time-driven
+        # slip (#162, M22). Callers measure authoritative positions outside.
+        self._log('grip-preserving move done (%s)' % response.message)
         return response
 
     def align_pads_to_object(self, base_goal, jaw_angle=None, *, object_id=None,
@@ -2014,11 +2005,13 @@ class GraspSequencer:
         run carries its own evidence instead of a hypothesis.
         """
         try:
-            pads = self.pad_midpoint_world()
+            jaw = self.jaw_angle()
+            # Share one jaw snapshot (2 body queries) for midpoint and axis
+            # instead of querying both jaws twice (was 4 queries + obj + base).
+            geometry = self.grip_geometry(jaw_angle=jaw)
+            pads = geometry.midpoint
             object_point = self.object_world_point()
             base = self.base_world_pose()
-            jaw = self.jaw_angle()
-            geometry = self.grip_geometry()
         except SequenceError as exc:
             self._log('trace %s unavailable (%s)' % (label, exc))
             return
@@ -2136,13 +2129,20 @@ class GraspSequencer:
         return value
 
     def _stage(self, result, name, action):
-        """Run one stage, recording ``(name, ok, detail)`` and its value."""
+        """Run one stage, recording ``(name, ok, detail)``, timing and value."""
+        t0 = time.monotonic()
         try:
             value = action()
         except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+            durations = getattr(result, 'stage_durations', None)
+            if isinstance(durations, dict):
+                durations[name] = time.monotonic() - t0
             result.stages.append((name, False, str(exc)))
             self._log('stage %s FAILED: %s' % (name, exc))
             raise SequenceError('stage %r failed: %s' % (name, exc))
+        durations = getattr(result, 'stage_durations', None)
+        if isinstance(durations, dict):
+            durations[name] = time.monotonic() - t0
         result.stages.append((name, True, _describe(value)))
         return value
 
@@ -2151,6 +2151,22 @@ class GraspSequencer:
         result.object_pose_after_close = self.object_pose_after_close
         result.object_pose_after_carry = self.object_pose_after_carry
         return result
+
+
+
+def stage_timing_summary(result):
+    """Return compact ``stage=wall_seconds`` audit summary in stage order."""
+    durations = getattr(result, 'stage_durations', None)
+    if not isinstance(durations, dict) or not durations:
+        return '(no stage timings recorded)'
+    seen = []
+    for name, _ok, _detail in getattr(result, 'stages', ()):
+        if name in durations and name not in seen:
+            seen.append(name)
+    for name in durations:
+        if name not in seen:
+            seen.append(name)
+    return ' '.join('%s=%.2fs' % (name, durations[name]) for name in seen)
 
 
 def _offset(base, offset):
@@ -2219,7 +2235,8 @@ class GraspSequencerNode(Node):
             self._executor.add_node(self)
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            self._executor.spin_once(timeout_sec=0.05)
+            remaining = max(1e-4, deadline - time.monotonic())
+            self._executor.spin_once(timeout_sec=min(0.01, remaining))
 
     def _on_command(self, message):
         text = (message.data or '').strip().lower()
