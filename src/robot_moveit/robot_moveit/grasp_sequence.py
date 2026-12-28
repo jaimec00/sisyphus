@@ -109,7 +109,6 @@ from rclpy.node import Node
 from robot_moveit.cartesian_goal import (
     DEFAULT_ACCELERATION_SCALING,
     DEFAULT_AXIS_MIN_DOT,
-    DEFAULT_GOAL_TOLERANCE_M,
     DEFAULT_VELOCITY_SCALING,
 )
 from robot_moveit_ros_interfaces.srv import CartesianGoal
@@ -302,13 +301,19 @@ PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
 #: vs 3/4 pass for three 23 mm legs (drift 0.0038-0.0203 m). Three 23 mm
 #: legs kept.
 LIFT_STEPS = (0.023, 0.023, 0.023)
-#: Goal position tolerance (m) during fine lift/carry/lower legs. The
-#: node's 0.02 m default on a 0.023 m lift leg lets a 'SUCCEEDED' step
-#: advance as little as 3 mm (measured CI rise of 0.010 m); a 5 mm gate
-#: is unreachable on tight 5-deg cones (CI carry_1 status=3 refusal).
-#: At 10 mm under a fixed-anchor 10 deg cone each 23 mm leg advances
-#: >= 13 mm (3 lift legs >= 39 mm) without stalling into grid fallback.
-LIFT_GOAL_TOLERANCE_M = 0.010
+#: Outer-loop vertical lift servo parameters. Keeping planner position
+#: tolerance at the node default (0.02 m) avoids micro-leg planner refusals
+#: (5/10 mm gates caused carry_1 status=3 aborts), while measuring achieved
+#: pad height after each small step corrects shortfalls without chaining
+#: blind assumptions: target pad height = origin + LIFT_TARGET_RISE_M, stop
+#: within LIFT_STOP_TOL_M (0.07 - 0.012 = 0.058 m minimum pad rise vs 0.03 m
+#: acceptance floor), bounded by LIFT_MAX_LEGS and LIFT_STALL_LEGS stalls.
+LIFT_TARGET_RISE_M = 0.07
+LIFT_LEG_STEP_M = 0.025
+LIFT_STOP_TOL_M = 0.012
+LIFT_MAX_LEGS = 8
+LIFT_STALL_LEGS = 2
+LIFT_MIN_LEG_PROGRESS_M = 0.002
 #: Five 25 mm legs (125 mm requested): four legs measured 75-91 mm of world x
 #: travel and left the acceptance's 0.10 m displacement (measured from the
 #: fixture) marginal at 0.089-0.098 m. The extra leg buys the margin. M25 tried
@@ -1112,8 +1117,6 @@ class GraspSequencer:
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY, []),
-            'goal_tolerance_m': (
-                ParameterType.PARAMETER_DOUBLE, DEFAULT_GOAL_TOLERANCE_M),
         })
         self._hold_ref_joints = None
 
@@ -1140,8 +1143,6 @@ class GraspSequencer:
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY, []),
-            'goal_tolerance_m': (
-                ParameterType.PARAMETER_DOUBLE, DEFAULT_GOAL_TOLERANCE_M),
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER, 0),
             'max_velocity_scaling_factor': (
                 ParameterType.PARAMETER_DOUBLE, DEFAULT_VELOCITY_SCALING),
@@ -1496,6 +1497,49 @@ class GraspSequencer:
                       % (tuple(round(float(v), 4) for v in world_point), exc))
             return self.move_to(tuple(world_point), **scaling)
 
+    def _lift_pads_by_height(self, result, target_rise_m, lift_origin, *,
+                             velocity_scaling, acceleration_scaling):
+        """Lift pads to ``lift_origin[2] + target_rise_m`` in measured outer loop.
+
+        Each leg commands a small bounded step from current measured pads
+        (stays inside smooth local planner basin and default goal tolerance),
+        and the outer loop measures achieved pad height after each leg so a
+        partially executed leg is compensated by the next rather than
+        forgotten. Terminates cleanly on target height within ``LIFT_STOP_TOL_M``,
+        after ``LIFT_MAX_LEGS`` legs, or after ``LIFT_STALL_LEGS`` consecutive
+        legs with less than ``LIFT_MIN_LEG_PROGRESS_M`` progress. Stage labels
+        stay ``lift_0``, ``lift_1``, ... (contiguous from 0 for feedback).
+        Returns ``[(index, vertical_progress_m), ...]`` history.
+        """
+        target_z = float(lift_origin[2]) + float(target_rise_m)
+        stalls = 0
+        history = []
+        for index in range(LIFT_MAX_LEGS):
+            cur = self.pad_midpoint_world()
+            remaining = target_z - float(cur[2])
+            if remaining <= LIFT_STOP_TOL_M:
+                self._log('lift target reached after %d leg(s): pads z=%.5f '
+                          'target z=%.5f' % (index, cur[2], target_z))
+                break
+            step_z = min(remaining, LIFT_LEG_STEP_M)
+            goal = _offset(cur, (0.0, 0.0, step_z))
+            before_z = float(cur[2])
+            self._stage(
+                result, 'lift_%d' % index,
+                lambda goal=goal: self._move_preserving_grip(
+                    goal, velocity_scaling=velocity_scaling,
+                    acceleration_scaling=acceleration_scaling))
+            after_z = float(self.pad_midpoint_world()[2])
+            progress = after_z - before_z
+            history.append((index, progress))
+            stalls = stalls + 1 if progress < LIFT_MIN_LEG_PROGRESS_M else 0
+            if stalls >= LIFT_STALL_LEGS:
+                self._log('lift stop after %d leg(s): no vertical progress '
+                          '(pads z=%.5f target z=%.5f)'
+                          % (index + 1, after_z, target_z))
+                break
+        return history
+
     def _move_preserving_grip(self, world_point, **scaling):
         """Move to ``world_point`` *without* leaving the grasp's wrist branch.
 
@@ -1540,8 +1584,6 @@ class GraspSequencer:
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY,
                 list(self._hold_ref_joints or [])),
-            'goal_tolerance_m': (
-                ParameterType.PARAMETER_DOUBLE, LIFT_GOAL_TOLERANCE_M),
         }
         if scaling.get('velocity_scaling') is not None:
             values['max_velocity_scaling_factor'] = (
@@ -1795,7 +1837,8 @@ class GraspSequencer:
             # about.
             # The lift's origin is recorded for the audit trail; the legs then
             # re-measure, so no goal is accumulated from it (see LIFT_STEPS).
-            self._stage(result, 'measure_lift_origin', self.pad_midpoint_world)
+            lift_origin = self._stage(
+                result, 'measure_lift_origin', self.pad_midpoint_world)
             #: Each leg is measured from where the pads *are*, not accumulated
             #: from one origin. Measured (issue #155, RULING M20 run): a 17 mm
             #: leg delivered 14 mm, so by the last leg the goal was 14 mm above
@@ -1814,13 +1857,10 @@ class GraspSequencer:
             # whose winner tilts the wrist 12 deg and wedges the part out. Short
             # legs keep every goal inside the local reach of the hold, so the
             # pads stay parallel for the whole lift (measured, resume-7).
-            for index, height in enumerate(LIFT_STEPS):
-                self._stage(
-                    result, 'lift_%d' % index,
-                    lambda height=height: self._move_preserving_grip(
-                        _offset(self.pad_midpoint_world(), (0.0, 0.0, height)),
-                        velocity_scaling=LIFT_VELOCITY_SCALING,
-                        acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            self._lift_pads_by_height(
+                result, LIFT_TARGET_RISE_M, lift_origin,
+                velocity_scaling=LIFT_VELOCITY_SCALING,
+                acceleration_scaling=LIFT_ACCELERATION_SCALING)
             self._stage(result, 'trace_after_lift',
                         lambda: self._trace('after_lift'))
             for index, x_step in enumerate(CARRY_STEPS):

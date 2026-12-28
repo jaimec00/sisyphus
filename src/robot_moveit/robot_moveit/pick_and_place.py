@@ -80,7 +80,7 @@ from robot_moveit.grasp_sequence import (
     GraspResult,
     GraspSequencer,
     LIFT_ACCELERATION_SCALING,
-    LIFT_STEPS,
+    LIFT_TARGET_RISE_M,
     LIFT_VELOCITY_SCALING,
     MAX_TRACK_DRIFT_DEG,
     MAX_TRACK_DRIFT_M,
@@ -637,14 +637,12 @@ class PickAndPlaceSequencer(GraspSequencer):
                 result, 'pad_bearing', self.pad_bearing,
                 lambda value: (value[0], _describe(value)))
             self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
-            self._stage(result, 'measure_lift_origin', self.pad_midpoint_world)
-            for index, height in enumerate(LIFT_STEPS):
-                self._stage(
-                    result, 'lift_%d' % index,
-                    lambda height=height: self._move_preserving_grip(
-                        _offset(self.pad_midpoint_world(), (0.0, 0.0, height)),
-                        velocity_scaling=LIFT_VELOCITY_SCALING,
-                        acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            lift_origin = self._stage(
+                result, 'measure_lift_origin', self.pad_midpoint_world)
+            self._lift_pads_by_height(
+                result, LIFT_TARGET_RISE_M, lift_origin,
+                velocity_scaling=LIFT_VELOCITY_SCALING,
+                acceleration_scaling=LIFT_ACCELERATION_SCALING)
             self._stage(result, 'trace_after_lift',
                         lambda: self._trace('after_lift'))
             self._carry_to(result, target_position[:2])

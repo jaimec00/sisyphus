@@ -795,12 +795,9 @@ def test_clear_goal_constraints_restores_every_parameter_the_sequence_sets():
     # _move_preserving_grip (orientation hold / refine seed / both scalings).
     for name in ('axis_min_dot', 'max_velocity_scaling_factor',
                  'max_acceleration_scaling_factor', 'orientation_hold_rad',
-                 'orientation_hold_ref_joints', 'goal_tolerance_m',
-                 'refine_seed'):
+                 'orientation_hold_ref_joints', 'refine_seed'):
         assert name in clear_values, name
     assert clear_values['orientation_hold_ref_joints'][1] == []
-    assert clear_values['goal_tolerance_m'][1] == pytest.approx(
-        gs.DEFAULT_GOAL_TOLERANCE_M)
     assert clear_values['axis_min_dot'][1] == gs.DEFAULT_AXIS_MIN_DOT
     assert (clear_values['max_velocity_scaling_factor'][1]
             == gs.DEFAULT_VELOCITY_SCALING)
@@ -932,19 +929,68 @@ def test_move_preserving_grip_captures_hold_reference_once_across_legs():
     assert second_ref == first_ref
     assert writes[0]['refine_seed'][1] == [0.1, -0.2, 0.3, 0.4, 0.5]
     assert writes[1]['refine_seed'][1] == [0.25, -0.15, 0.35, 0.45, 0.55]
-    assert (writes[0]['goal_tolerance_m'][1]
-            == gs.LIFT_GOAL_TOLERANCE_M)
 
 
-def test_lift_goal_tolerance_leaves_real_progress_per_lift_leg():
-    """3 fine lift legs must commandably exceed the 0.03 m rise floor.
+def _fake_lift_sequencer(initial_z=0.665, track_fraction=1.0):
+    """Build an unbound-``GraspSequencer`` lift harness with virtual pad z."""
+    from types import MethodType, SimpleNamespace
 
-    Tolerance must leave >= 12 mm progress per 23 mm leg (3 legs >= 35 mm,
-    above 0.03 m rise), and the orientation hold cone must stay strictly below
-    the 15 deg placement upright bound (and remote's ~21.8 deg tipping angle).
-    """
-    min_progress_per_leg = min(gs.LIFT_STEPS) - gs.LIFT_GOAL_TOLERANCE_M
-    assert min_progress_per_leg >= 0.012
-    assert len(gs.LIFT_STEPS) * min_progress_per_leg >= 0.035
-    assert gs.LIFT_GOAL_TOLERANCE_M <= 0.010
-    assert gs.GRIP_ORIENTATION_HOLD_RAD < math.radians(15.0)
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *args, **kwargs: None
+    state = {'z': float(initial_z)}
+
+    def _move(goal, **kwargs):
+        target_z = float(goal[2])
+        state['z'] += (target_z - state['z']) * track_fraction
+        return SimpleNamespace(message='ok')
+
+    seq.pad_midpoint_world = lambda: (0.25, -0.25, state['z'])
+    seq._move_preserving_grip = _move
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+    return seq, result_for_lift(), state
+
+
+def result_for_lift():
+    return gs.GraspResult()
+
+
+def test_outer_lift_reaches_target_despite_partial_leg_tracking():
+    # Arm achieves only 40% of every commanded step (severe shortfall):
+    # outer loop must still raise pads to target within LIFT_STOP_TOL_M.
+    seq, result, state = _fake_lift_sequencer(track_fraction=0.4)
+    origin_z = state['z']
+    seq._lift_pads_by_height(
+        result, gs.LIFT_TARGET_RISE_M, (0.25, -0.25, origin_z),
+        velocity_scaling=None, acceleration_scaling=None)
+
+    achieved_rise = state['z'] - origin_z
+    assert achieved_rise >= gs.LIFT_TARGET_RISE_M - gs.LIFT_STOP_TOL_M - 1e-9
+    assert achieved_rise > 0.05
+    names = [name for name, ok, _ in result.stages if ok]
+    assert names == ['lift_%d' % i for i in range(len(names))]
+    assert len(names) >= 4  # needed more legs than the old fixed 3-step list
+
+
+def test_outer_lift_stops_bounded_on_stall_or_max_legs():
+    # 0% progress -> stops after LIFT_STALL_LEGS legs (never loops forever).
+    seq_stall, result_stall, _ = _fake_lift_sequencer(track_fraction=0.0)
+    seq_stall._lift_pads_by_height(
+        result_stall, gs.LIFT_TARGET_RISE_M, (0.25, -0.25, 0.665),
+        velocity_scaling=None, acceleration_scaling=None)
+    stall_legs = [s for s in result_stall.stages if s[0].startswith('lift_')]
+    assert len(stall_legs) == gs.LIFT_STALL_LEGS
+
+    # Tiny 3 mm per leg progress (> 2 mm stall threshold) never finishes 70 mm
+    # target -> must stop at LIFT_MAX_LEGS budget, bounded.
+    seq_cap, result_cap, state_cap = _fake_lift_sequencer(track_fraction=1.0)
+
+    def _tiny_move(goal, **kwargs):
+        state_cap['z'] += 0.003
+        return 'ok'
+
+    seq_cap._move_preserving_grip = _tiny_move
+    seq_cap._lift_pads_by_height(
+        result_cap, gs.LIFT_TARGET_RISE_M, (0.25, -0.25, 0.665),
+        velocity_scaling=None, acceleration_scaling=None)
+    cap_legs = [s for s in result_cap.stages if s[0].startswith('lift_')]
+    assert len(cap_legs) == gs.LIFT_MAX_LEGS
