@@ -380,8 +380,12 @@ def _spawn_launch(env):
         env=env, start_new_session=True)
     group = os.getpgid(process.pid)
     output = []
-    reader = threading.Thread(
-        target=lambda: output.append(process.stdout.read()), daemon=True)
+
+    def _pump():
+        for line in iter(process.stdout.readline, ''):
+            output.append(line)
+
+    reader = threading.Thread(target=_pump, daemon=True)
     reader.start()
     return process, group, output, reader
 
@@ -415,6 +419,45 @@ def _wait_until(predicate, timeout_s, on_timeout):
     raise AssertionError('%s (last=%r)' % (on_timeout, last))
 
 
+class SingleFlight:
+    """At most one service request in flight on one client at a time.
+
+    ``poll`` never calls ``call_async`` while a previous future is unfinished
+    and never abandons a timed-out future. ``spin_until_future_complete``
+    with a timeout returns without cancelling the future, so the old
+    poll loop issued a fresh request every 2 s against a busy
+    ``controller_manager`` and piled up overlapping requests. Here a
+    finished future is consumed once and cleared; transient exceptions and
+    cancelled futures are recorded in ``last_error`` and retried fresh.
+
+    Pure Python (duck-typed client/executor/future) so unit tests need no ROS
+    runtime; shared by the other bring-up probe modules.
+    """
+
+    def __init__(self, client, request_factory):
+        self._client = client
+        self._request_factory = request_factory
+        self._future = None
+        self.last_error = None
+
+    def poll(self, executor, spin_timeout_s=0.1):
+        """Spin once; return a completed response or ``None`` if not ready."""
+        if self._future is None and self._client.service_is_ready():
+            self._future = self._client.call_async(self._request_factory())
+        executor.spin_once(timeout_sec=spin_timeout_s)
+        if self._future is None or not self._future.done():
+            return None
+        future, self._future = self._future, None
+        if future.cancelled():
+            self.last_error = 'future cancelled'
+            return None
+        try:
+            return future.result()
+        except Exception as exc:  # rclpy service transport error during startup
+            self.last_error = repr(exc)
+            return None
+
+
 def _position_controller_joint_order():
     """Return the position controller's joint order from the installed YAML."""
     import yaml
@@ -422,6 +465,109 @@ def _position_controller_joint_order():
                            'params', 'controllers.yaml')) as f:
         return (yaml.safe_load(f)
                 [POSITION_CONTROLLER]['ros__parameters']['joints'])
+
+
+class _FakeFuture:
+    def __init__(self):
+        self._done = False
+        self._cancelled = False
+        self._result = None
+        self._error = None
+
+    def done(self):
+        return self._done
+
+    def cancelled(self):
+        return self._cancelled
+
+    def cancel(self):
+        self._cancelled = True
+        self._done = True
+
+    def result(self):
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+    def finish(self, value=None, error=None):
+        self._result = value
+        self._error = error
+        self._done = True
+
+
+class _FakeClient:
+    def __init__(self, ready=False):
+        self.ready = ready
+        self.futures = []
+
+    def service_is_ready(self):
+        return self.ready
+
+    def call_async(self, request):
+        future = _FakeFuture()
+        self.futures.append(future)
+        return future
+
+
+class _FakeExecutor:
+    def __init__(self):
+        self.spins = 0
+
+    def spin_once(self, timeout_sec=0.1):
+        self.spins += 1
+
+
+def test_single_flight_sends_nothing_until_service_is_ready():
+    client = _FakeClient(ready=False)
+    calls = SingleFlight(client, dict)
+    executor = _FakeExecutor()
+
+    for _ in range(5):
+        assert calls.poll(executor) is None
+    assert client.futures == []
+
+    client.ready = True
+    assert calls.poll(executor) is None
+    assert len(client.futures) == 1
+    # Service stays ready while the first call is still in flight.
+    assert calls.poll(executor) is None
+    assert len(client.futures) == 1
+
+
+def test_single_flight_never_piles_up_requests_while_pending():
+    client = _FakeClient(ready=True)
+    calls = SingleFlight(client, dict)
+    executor = _FakeExecutor()
+
+    # Simulate slow service: 50 polls at ~0.35 s each used to leak ~25 requests.
+    for _ in range(50):
+        assert calls.poll(executor) is None
+    assert len(client.futures) == 1
+
+    response = object()
+    client.futures[0].finish(value=response)
+    assert calls.poll(executor) is response
+    # Once consumed, the next poll starts exactly one fresh request.
+    assert calls.poll(executor) is None
+    assert len(client.futures) == 2
+
+
+def test_single_flight_survives_request_error_and_retries_fresh():
+    client = _FakeClient(ready=True)
+    calls = SingleFlight(client, dict)
+    executor = _FakeExecutor()
+
+    assert calls.poll(executor) is None
+    client.futures[0].finish(error=RuntimeError('boom'))
+    assert calls.poll(executor) is None
+    assert 'RuntimeError' in calls.last_error
+
+    # Error consumed and cleared: next poll issues a clean request.
+    assert calls.poll(executor) is None
+    assert len(client.futures) == 2
+    good = object()
+    client.futures[1].finish(value=good)
+    assert calls.poll(executor) is good
 
 
 @pytest.mark.nightly
@@ -484,16 +630,13 @@ def test_joint_command_moves_sim_state():
                         'controller_manager list_controllers never became '
                         'available')
 
+            position_calls = SingleFlight(cli, ListControllers.Request)
+
             def _position_active():
-                executor.spin_once(timeout_sec=0.1)
-                if not cli.service_is_ready():
-                    return False
-                req = ListControllers.Request()
-                fut = cli.call_async(req)
-                executor.spin_until_future_complete(fut, timeout_sec=2)
-                return any(
+                response = position_calls.poll(executor)
+                return response is not None and any(
                     c.name == POSITION_CONTROLLER and c.state == 'active'
-                    for c in fut.result().controller) if fut.done() else False
+                    for c in response.controller)
 
             _wait_until(_position_active, CONTROLLER_ACTIVE_TIMEOUT_S,
                         'position controller never became active')
@@ -663,15 +806,14 @@ def test_gripper_jaws_track_a_full_range_command():
                         'controller_manager list_controllers never became '
                         'available')
 
+            position_calls = SingleFlight(cli, ListControllers.Request)
+
             def _position_active():
-                executor.spin_once(timeout_sec=0.1)
-                if not cli.service_is_ready():
-                    return False
-                fut = cli.call_async(ListControllers.Request())
-                executor.spin_until_future_complete(fut, timeout_sec=2)
-                return any(
+                response = position_calls.poll(executor)
+                return response is not None and any(
                     c.name == POSITION_CONTROLLER and c.state == 'active'
-                    for c in fut.result().controller) if fut.done() else False
+                    for c in response.controller)
+
             _wait_until(_position_active, CONTROLLER_ACTIVE_TIMEOUT_S,
                         'position controller never became active')
 

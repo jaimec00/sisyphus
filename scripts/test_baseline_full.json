@@ -1,10 +1,10 @@
 {
   "comment": "Per-package counts of the tests that actually ran and are not ament linters, for `pixi run test-nightly` (the full suite, including @pytest.mark.nightly). The floor scripts/check_test_integrity.py ratchets against on --tier full. Producing FEWER than these numbers fails that run unless it is told to allow it with ALLOW_TEST_DECREASE=1 or --allow-decrease.",
   "packages": {
-    "_workspace_tooling": 180,
+    "_workspace_tooling": 182,
     "robot_backends": 116,
     "robot_brain": 33,
-    "robot_bringup": 21,
+    "robot_bringup": 24,
     "robot_description": 103,
     "robot_mcp": 102,
     "robot_moveit": 75,
