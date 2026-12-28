@@ -795,9 +795,12 @@ def test_clear_goal_constraints_restores_every_parameter_the_sequence_sets():
     # _move_preserving_grip (orientation hold / refine seed / both scalings).
     for name in ('axis_min_dot', 'max_velocity_scaling_factor',
                  'max_acceleration_scaling_factor', 'orientation_hold_rad',
-                 'orientation_hold_ref_joints', 'refine_seed'):
+                 'orientation_hold_ref_joints', 'goal_tolerance_m',
+                 'refine_seed'):
         assert name in clear_values, name
     assert clear_values['orientation_hold_ref_joints'][1] == []
+    assert clear_values['goal_tolerance_m'][1] == pytest.approx(
+        gs.DEFAULT_GOAL_TOLERANCE_M)
     assert clear_values['axis_min_dot'][1] == gs.DEFAULT_AXIS_MIN_DOT
     assert (clear_values['max_velocity_scaling_factor'][1]
             == gs.DEFAULT_VELOCITY_SCALING)
@@ -929,3 +932,14 @@ def test_move_preserving_grip_captures_hold_reference_once_across_legs():
     assert second_ref == first_ref
     assert writes[0]['refine_seed'][1] == [0.1, -0.2, 0.3, 0.4, 0.5]
     assert writes[1]['refine_seed'][1] == [0.25, -0.15, 0.35, 0.45, 0.55]
+    assert (writes[0]['goal_tolerance_m'][1]
+            == gs.LIFT_GOAL_TOLERANCE_M)
+
+
+def test_lift_goal_tolerance_leaves_real_progress_per_lift_leg():
+    """3 fine lift legs must commandably exceed the 0.03 m rise floor."""
+    min_progress_per_leg = min(gs.LIFT_STEPS) - gs.LIFT_GOAL_TOLERANCE_M
+    # Each leg must advance >= 15 mm after tolerance slack -> 3 legs >= 45 mm.
+    assert min_progress_per_leg >= 0.015
+    assert len(gs.LIFT_STEPS) * min_progress_per_leg >= 0.045
+    assert gs.LIFT_GOAL_TOLERANCE_M <= gs.ALIGN_TOLERANCE_M

@@ -1580,6 +1580,10 @@ class CartesianGoalNode(Node):
             moveit, side, target, request.object_id, response)
 
     def _plan_and_execute(self, moveit, side, target, object_id, response):
+        # Read goal_tolerance_m live per goal, not once at __init__:
+        # grasp lift/carry tightens it per stage via parameters.
+        self._goal_tolerance_m = float(
+            self.get_parameter('goal_tolerance_m').value)
         """Plan the pose goal and execute it; fill ``response``."""
         group_name = '%s_arm' % side
         try:

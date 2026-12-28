@@ -109,6 +109,7 @@ from rclpy.node import Node
 from robot_moveit.cartesian_goal import (
     DEFAULT_ACCELERATION_SCALING,
     DEFAULT_AXIS_MIN_DOT,
+    DEFAULT_GOAL_TOLERANCE_M,
     DEFAULT_VELOCITY_SCALING,
 )
 from robot_moveit_ros_interfaces.srv import CartesianGoal
@@ -301,6 +302,11 @@ PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
 #: vs 3/4 pass for three 23 mm legs (drift 0.0038-0.0203 m). Three 23 mm
 #: legs kept.
 LIFT_STEPS = (0.023, 0.023, 0.023)
+#: Goal position tolerance (m) during fine lift/carry/lower legs. The
+#: node's 0.02 m default on a 0.023 m lift leg lets a 'SUCCEEDED' step
+#: advance as little as 3 mm (3 legs = 9 mm, matching measured CI rise
+#: of 0.010 m). At 5 mm each 23 mm leg must advance >= 18 mm.
+LIFT_GOAL_TOLERANCE_M = 0.005
 #: Five 25 mm legs (125 mm requested): four legs measured 75-91 mm of world x
 #: travel and left the acceptance's 0.10 m displacement (measured from the
 #: fixture) marginal at 0.089-0.098 m. The extra leg buys the margin. M25 tried
@@ -1104,6 +1110,8 @@ class GraspSequencer:
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+            'goal_tolerance_m': (
+                ParameterType.PARAMETER_DOUBLE, DEFAULT_GOAL_TOLERANCE_M),
         })
         self._hold_ref_joints = None
 
@@ -1130,6 +1138,8 @@ class GraspSequencer:
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+            'goal_tolerance_m': (
+                ParameterType.PARAMETER_DOUBLE, DEFAULT_GOAL_TOLERANCE_M),
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER, 0),
             'max_velocity_scaling_factor': (
                 ParameterType.PARAMETER_DOUBLE, DEFAULT_VELOCITY_SCALING),
@@ -1528,6 +1538,8 @@ class GraspSequencer:
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY,
                 list(self._hold_ref_joints or [])),
+            'goal_tolerance_m': (
+                ParameterType.PARAMETER_DOUBLE, LIFT_GOAL_TOLERANCE_M),
         }
         if scaling.get('velocity_scaling') is not None:
             values['max_velocity_scaling_factor'] = (
