@@ -37,6 +37,7 @@ setup(
             'ground_truth_odom = robot_nav.ground_truth_odom:main',
             'omni_base_controller = robot_nav.omni_base_controller:main',
             'semantic_nav = robot_nav.semantic_nav:main',
+            'wheel_odom = robot_nav.wheel_odom_node:main',
         ],
     },
 )
