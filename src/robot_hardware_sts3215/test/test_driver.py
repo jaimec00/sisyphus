@@ -60,7 +60,7 @@ class _FakeServo:
         self.mem = {}
         self.writes = []
         self.write_bytes_at(56, encode_value(0, 2, sign_bit=15))
-        self.mem[40] = b'\x00'
+        self.mem[40] = 0
 
     def write_bytes_at(self, address, data):
         """Store ``data`` bytes starting at ``address`` in register memory."""
@@ -243,7 +243,7 @@ def test_corrupt_status_checksum_never_returned_as_data():
 def test_write_ack_and_no_ack_and_readonly_guard():
     bus, fake, _clock = _make_bus((11,))
     bus.write_value(11, 'torque_enable', 1)
-    assert fake.servos[11].mem[40] == b'\x01'
+    assert fake.servos[11].read_bytes_at(40, 1) == b'\x01'
     assert fake.servos[11].writes[-1][0] == 40
 
     before_count = len(fake.written_packets)
