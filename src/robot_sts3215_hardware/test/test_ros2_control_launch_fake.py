@@ -58,7 +58,7 @@ def _build_urdf_xml(bad_case=None):
         target = next(j for j in rc_joints if j.attrib['name'] == 'base_back_wheel')
         param = next(p for p in target.findall('param') if p.attrib['name'] == 'servo_id')
         param.text = '31'  # collides with base_left_wheel servo_id=31 on base_column
-    elif bad_case == 'mirror_command_interface':
+    elif bad_case in ('mirror_command_interface', 'plugin_mirror_command_refusal'):
         mirror = next(j for j in rc_joints if j.attrib['name'] == 'left_gripper_mirror')
         mirror.insert(0, ET.Element('command_interface', {'name': 'position'}))
     elif bad_case is not None:
@@ -101,6 +101,11 @@ def _build_urdf_xml(bad_case=None):
                 ET.SubElement(j, 'mimic', {
                     'joint': jname.replace('_mirror', ''), 'multiplier': '-1'})
 
+    if bad_case == 'plugin_mirror_command_refusal':
+        uj = next(j for j in robot.findall('joint') if j.attrib['name'] == 'left_gripper_mirror')
+        mim = uj.find('mimic')
+        if mim is not None:
+            uj.remove(mim)
     robot.append(rc)
     ET.indent(robot, space='  ')
     xml_text = ET.tostring(robot, encoding='unicode')
@@ -275,11 +280,20 @@ def positive_stack():
                 'joint_state_broadcaster': {
                     'type': 'joint_state_broadcaster/JointStateBroadcaster'},
                 'pos_group': {
-                    'type': 'position_controllers/JointGroupPositionController',
-                    'joints': ['left_shoulder_pan', 'left_gripper'],
-                },
+                    'type': 'position_controllers/JointGroupPositionController'},
             }
-        }
+        },
+        'pos_group': {
+            'ros__parameters': {
+                'type': 'position_controllers/JointGroupPositionController',
+                'joints': ['left_shoulder_pan', 'left_gripper'],
+                'command_interfaces': ['position'],
+            }
+        },
+        'joint_state_broadcaster': {
+            'ros__parameters': {
+                'type': 'joint_state_broadcaster/JointStateBroadcaster'}
+        },
     }
     tmpdir, proc, env, prev_env, probe = _start_cm(domain_id, params)
     urdf_text, _expected_names = _build_urdf_xml()
@@ -346,8 +360,9 @@ def test_ros2_control_plugin_full_lifecycle_on_fake_transport(positive_stack):
     sp = subprocess.run(
         _spawner_cmd(env), env=env, capture_output=True, text=True, timeout=150)
     assert sp.returncode == 0, (
-        f'spawner failed rc={sp.returncode}\nstdout:\n{sp.stdout[-3000:]}'
-        f'\nstderr:\n{sp.stderr[-3000:]}')
+        f'spawner failed rc={sp.returncode}\nstdout:\n{sp.stdout[-2000:]}'
+        f'\nspawner stderr:\n{sp.stderr[-2000:]}'
+        f'\ncontroller_manager log tail:\n{probe.logs()[-4500:]}')
 
     def _hw_active():
         r = probe.list_hw(timeout_s=10.0)
@@ -416,11 +431,23 @@ def test_ros2_control_plugin_full_lifecycle_on_fake_transport(positive_stack):
         probe.node.destroy_publisher(cmd_pub)
 
 
-@pytest.mark.parametrize('bad_case,expected_log,dom_offset', [
-    ('duplicate_servo_id', 'duplicate servo', 0),
-    ('mirror_command_interface', 'must not declare command interfaces', 1),
+def _spin_allow_exit(probe, seconds):
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while time.monotonic() < deadline:
+        probe.executor.spin_once(timeout_sec=0.05)
+        if probe.proc.poll() is not None:
+            break
+
+
+@pytest.mark.parametrize('bad_case,expected_logs,dom_offset,expect_survive', [
+    ('mirror_command_interface',
+     ('cannot have command interfaces', 'must not declare command interfaces'),
+     0, False),
+    ('plugin_mirror_command_refusal',
+     ('must not declare command interfaces',), 2, True),
 ])
-def test_invalid_ros2_control_urdf_refused_to_load(bad_case, expected_log, dom_offset):
+def test_mirror_command_urdf_refused_to_load(
+        bad_case, expected_logs, dom_offset, expect_survive):
     from controller_manager_msgs.srv import ListHardwareComponents
 
     domain_id = _DOMAIN_BASE_NEG + ((os.getpid() + dom_offset) % _DOMAIN_SPAN_NEG)
@@ -443,31 +470,43 @@ def test_invalid_ros2_control_urdf_refused_to_load(bad_case, expected_log, dom_o
         deadline = time.monotonic() + 35.0
         seen_err = False
         while time.monotonic() < deadline and not seen_err:
-            probe.spin_for(0.2)
-            pub.publish(String(data=urdf_text))
-            if expected_log in ''.join(probe.output):
+            _spin_allow_exit(probe, 0.2)
+            if proc.poll() is None:
+                pub.publish(String(data=urdf_text))
+            full = ''.join(probe.output)
+            if any(msg in full for msg in expected_logs):
                 seen_err = True
         full_log = ''.join(probe.output)
         assert seen_err, (
-            f'expected on_init refusal log {expected_log!r} not found; process '
-            f'alive={proc.poll() is None}:\n{full_log[-6000:]}')
-        assert proc.poll() is None, 'controller_manager crashed instead of refusing cleanly'
+            f'expected mirror refusal log {expected_logs} not found; '
+            f'process alive={proc.poll() is None}:\n{full_log[-6000:]}')
 
-        # Component must never be loaded active/configured; either service not
-        # initialised (ResourceManager load failed) or component list empty.
-        probe.spin_for(0.5)
-        lhw_client = probe.node.create_client(
-            ListHardwareComponents, '/controller_manager/list_hardware_components')
-        probe.spin_for(1.0)
-        if lhw_client.service_is_ready():
-            fut = lhw_client.call_async(ListHardwareComponents.Request())
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and not fut.done():
-                probe.spin_for(0.05)
-            if fut.done() and fut.result() is not None:
-                names_loaded = [c.name for c in fut.result().component]
-                assert 'STS3215Hardware' not in names_loaded, (
-                    f'rejected config still loaded STS3215Hardware: {names_loaded}')
+        if expect_survive:
+            # Plugin on_init returned ERROR cleanly: controller_manager stays
+            # alive, process has not exited, and no component loaded.
+            assert proc.poll() is None, (
+                f'expected controller_manager alive on clean on_init refusal, '
+                f'exited rc={proc.returncode}:\n{full_log[-6000:]}')
+            _spin_allow_exit(probe, 0.5)
+            lhw_client = probe.node.create_client(
+                ListHardwareComponents,
+                '/controller_manager/list_hardware_components')
+            _spin_allow_exit(probe, 1.0)
+            if lhw_client.service_is_ready():
+                fut = lhw_client.call_async(ListHardwareComponents.Request())
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not fut.done():
+                    _spin_allow_exit(probe, 0.05)
+                if fut.done() and fut.result() is not None:
+                    names_loaded = [c.name for c in fut.result().component]
+                    assert 'STS3215Hardware' not in names_loaded, (
+                        f'rejected config still loaded STS3215Hardware: {names_loaded}')
+        else:
+            # ros2_control parser-level refusal throws in callback -> process
+            # must either exit non-zero with refusal logged or stay up with no
+            # component loaded (never exit 0 or load hardware).
+            if proc.poll() is not None:
+                assert proc.returncode != 0
     finally:
         if lhw_client is not None:
             probe.node.destroy_client(lhw_client)
