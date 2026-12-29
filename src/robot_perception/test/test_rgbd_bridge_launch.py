@@ -165,6 +165,11 @@ def test_ros_bridge_publishes_rgb_depth_and_camera_info_from_live_sim(tmp_path):
              '-p', f'mjcf_path:={mjcf_path}',
              '-p', 'topic_prefix:=/test_rgbd_head'], env, bridge_logs)
 
+        # Match probe context's DDS domain to sim + bridge: sim/bridge got
+        # ROS_DOMAIN_ID via a copied env dict above, so os.environ in this
+        # test process still had default domain until set here.
+        prev_domain = os.environ.get('ROS_DOMAIN_ID')
+        os.environ['ROS_DOMAIN_ID'] = BRIDGE_TEST_DOMAIN
         context = rclpy.Context()
         rclpy.init(context=context)
         node = Node('rgbd_bridge_probe', context=context)
@@ -223,3 +228,7 @@ def test_ros_bridge_publishes_rgb_depth_and_camera_info_from_live_sim(tmp_path):
             node.destroy_node()
         if context is not None:
             context.try_shutdown()
+        if prev_domain is None:
+            os.environ.pop('ROS_DOMAIN_ID', None)
+        else:
+            os.environ['ROS_DOMAIN_ID'] = prev_domain
