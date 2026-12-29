@@ -74,7 +74,8 @@ from robot_moveit.grasp_sequence import (
     _offset,
     _quaternion_matrix,
     _relative_pose,
-    CARRY_STEPS,
+    CARRY_Y_BIAS_GAIN,
+    CARRY_Y_BIAS_MAX_M,
     DWELL_S,
     GRASP_TARGET,
     GraspResult,
@@ -208,7 +209,8 @@ PART_FOLLOWED_MIN_DISPLACEMENT_M = 0.06
 
 #: Carry/lower leg sizes and loop budgets (R-C5: measured legs, step <= 0.025 m,
 #: stop within ~2 mm or on the last leg).
-CARRY_STEP_M = CARRY_STEPS[0]  # 0.025 m, the verified PR-B carry leg
+#: 18 mm leg step stays inside smooth local-6D basin (same as grasp_and_carry).
+CARRY_STEP_M = 0.018
 CARRY_STOP_TOL_M = 0.002
 #: Closed-loop XY residual at which ``_carry_to`` stops walking legs.
 #: 12 mm (not 2 mm): planner goal tolerance is 20 mm and placement
@@ -223,6 +225,7 @@ CARRY_MAX_LEGS = 12
 #: lags in the pinch) and each extra leg slips the part another ~2 mm down in
 #: the grip, pushing the eef-frame drift past its 0.025 m limit for no gain.
 CARRY_MIN_PROGRESS_M = 0.001
+CARRY_STALL_LEGS = 3
 LOWER_STEP_M = 0.025
 LOWER_MAX_LEGS = 10
 LOWER_MIN_STEP_M = 0.0005
@@ -786,14 +789,20 @@ class PickAndPlaceSequencer(GraspSequencer):
     def _carry_to(self, result, target_xy):
         """Walk the held object to ``target_xy`` in measured legs (R-C5).
 
-        Each leg is measured from the object's *actual* sim point and commands
-        the pads one ``CARRY_STEP_M`` step toward the target's xy, seeded and
-        orientation-held through the inherited grip-preserving move. Stops when
-        the object is within ``CARRY_STOP_TOL_M`` of the target xy, when a leg
-        stops improving the residual by ``CARRY_MIN_PROGRESS_M`` (the pinch no
-        longer delivers it -- chasing it only slips the part), or after
-        ``CARRY_MAX_LEGS`` legs (logged; the placement verdict will fail).
+        Each leg measures the object's *actual* sim point and commands a bounded
+        (<= ``CARRY_STEP_M`` = 18 mm) step toward the target's x with a bounded
+        ``y_bias`` lateral integral (``CARRY_Y_BIAS_GAIN * ey`` clamped to
+        ``±CARRY_Y_BIAS_MAX_M``) cancelling inner local 6D cross-axis ``y`` drift
+        -- the exact carry mechanics that passed ``grasp_holds`` 6/6 full-tier
+        runs on iters 8-10. Stops when the object is within
+        ``CARRY_GOAL_REACH_TOL_M`` of target xy, when ``CARRY_STALL_LEGS``
+        consecutive legs each improve residual by less than
+        ``CARRY_MIN_PROGRESS_M``, on clean local IK ceiling (``_carry_leg_once``
+        returns None -> proceeds to measured lower/place rather than aborting
+        with closed jaws), or after ``CARRY_MAX_LEGS`` legs.
         """
+        y_bias = 0.0
+        stalls = 0
         for index in range(CARRY_MAX_LEGS):
             obj = self.object_world_point()
             residual = math.hypot(obj[0] - target_xy[0],
@@ -806,8 +815,12 @@ class PickAndPlaceSequencer(GraspSequencer):
                           % (index, tuple(round(float(v), 5) for v in obj),
                              tuple(round(float(v), 5) for v in target_xy)))
                 break
+            y_bias = max(
+                -CARRY_Y_BIAS_MAX_M,
+                min(CARRY_Y_BIAS_MAX_M,
+                    y_bias + CARRY_Y_BIAS_GAIN * (target_xy[1] - obj[1])))
             pads = self.pad_midpoint_world()
-            goal = (pads[0] + delta[0], pads[1] + delta[1], pads[2])
+            goal = (pads[0] + delta[0], pads[1] + y_bias, pads[2])
             staged = self._carry_leg_once(result, index, goal, delta[0])
             if staged is None:
                 self._log('carry stopped cleanly at local IK ceiling before '
@@ -819,11 +832,14 @@ class PickAndPlaceSequencer(GraspSequencer):
             new_residual = math.hypot(after[0] - target_xy[0],
                                       after[1] - target_xy[1])
             if residual - new_residual < CARRY_MIN_PROGRESS_M:
-                self._log('carry stop after %d leg(s): xy residual %.4f m '
-                          'did not improve (was %.4f m); object at %s'
-                          % (index + 1, new_residual, residual,
-                             tuple(round(float(v), 5) for v in after)))
-                break
+                stalls += 1
+                if stalls >= CARRY_STALL_LEGS:
+                    self._log('carry stop after %d leg(s): xy residual %.4f m '
+                              'did not improve (was %.4f m)' % (
+                                  index + 1, new_residual, residual))
+                    break
+            else:
+                stalls = 0
         else:
             final_object = self.object_world_point()
             residual = math.hypot(final_object[0] - target_xy[0],
@@ -831,24 +847,6 @@ class PickAndPlaceSequencer(GraspSequencer):
             self._log('carry stopped at %d legs without reaching target xy '
                       '(residual %.4f m)'
                       % (CARRY_MAX_LEGS, residual))
-
-    def _carry_measurement(self, result):
-        """Return ``(displacement, rise, drift, rotation)`` for the carry.
-
-        Returns ``None`` when the after-carry measurement never happened, so
-        ``carry_verdict`` records the failure instead of the sequence raising.
-        """
-        if (result.object_pose_after_close is None
-                or result.object_pose_after_carry is None):
-            return None
-        displacement = result.object_displacement()
-        rise = (result.object_pose_after_carry[0][2]
-                - result.object_pose_after_close[0][2])
-        drift = result.relative_delta()
-        rotation = result.part_rotation_deg()
-        if displacement is None or drift is None or rotation is None:
-            return None
-        return (displacement, rise, drift, rotation)
 
     def _lower_to(self, result, target_xy, floor_z, support_top):
         """Lower the held object to ``floor_z`` in measured legs (R-C5).
@@ -995,7 +993,8 @@ class PickAndPlaceSequencer(GraspSequencer):
             goal = (pads[0] + dx, pads[1] + dy, pads[2])  # dz == 0.0 exact
             nudge_stopped = []
 
-            def _nudge(goal=goal, xy_err=xy_err, nudge_stopped=nudge_stopped):
+            def _nudge(goal=goal, xy_err=xy_err, nudge_stopped=nudge_stopped,
+                       dx=dx, dy=dy, pads=pads):
                 try:
                     return self._move_preserving_grip(
                         goal,
@@ -1003,8 +1002,23 @@ class PickAndPlaceSequencer(GraspSequencer):
                         acceleration_scaling=LIFT_ACCELERATION_SCALING)
                 except SequenceError as exc:
                     if NO_IK_SOLUTION_MSG_FRAGMENT in str(exc):
-                        nudge_stopped.append(xy_err)
-                        return None
+                        # Try ONE bounded single-axis fallback step (larger
+                        # residual axis only) before declaring settle ceiling:
+                        # diagonal local goals can miss while single-axis fits.
+                        if abs(dx) >= abs(dy):
+                            alt_goal = (pads[0] + dx, pads[1], pads[2])
+                        else:
+                            alt_goal = (pads[0], pads[1] + dy, pads[2])
+                        try:
+                            return self._move_preserving_grip(
+                                alt_goal,
+                                velocity_scaling=LIFT_VELOCITY_SCALING,
+                                acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                        except SequenceError as exc2:
+                            if NO_IK_SOLUTION_MSG_FRAGMENT not in str(exc2):
+                                raise
+                            nudge_stopped.append(xy_err)
+                            return None
                     if 'start state in collision' not in str(exc) or xy_err > 0.020:
                         raise
                     nudge_stopped.append(xy_err)

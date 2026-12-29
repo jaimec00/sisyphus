@@ -469,8 +469,10 @@ def test_placed_object_is_at_the_target_pose_in_the_sim(observation):
           % (tuple(round(float(v), 5) for v in final_pose[0]), position_error,
              upright, orientation, height_error))
     assert position_error <= PLACE_TOLERANCE_M, (
-        'the placed object is %.4f m from the target (limit %.3f m); pose %r'
-        % (position_error, PLACE_TOLERANCE_M, final_pose))
+        'the placed object is %.4f m from the target (limit %.3f m); pose %r; '
+        'recent feedback: %r'
+        % (position_error, PLACE_TOLERANCE_M, final_pose,
+           [(s, str(d)[:120]) for s, d in observation['feedback'][-25:]]))
     assert upright <= UPRIGHT_TOLERANCE_DEG, (
         'the placed object is %.1f deg off upright (limit %.0f deg)'
         % (upright, UPRIGHT_TOLERANCE_DEG))
@@ -1295,7 +1297,7 @@ def test_lower_xy_no_ik_ceiling_stops_cleanly():
     seq._move_preserving_grip = _raise
     result = pp.PickAndPlaceResult()
     seq._settle_lower_xy(result, (0.150, -0.25578), rest_z)
-    assert len(goals) == 1
+    assert len(goals) == 2  # 1 diagonal + 1 single-axis fallback, both NO_IK
     assert result.failures == []
     assert result.stages == [('lower_xy_0', True, 'None')]
 
@@ -1328,3 +1330,59 @@ def test_lower_xy_settle_runs_on_object_resting_below_nominal_rest_z():
     # rest_z) stays comfortably inside 0.030 m bound.
     dz = pos[2] - rest_z
     assert math.sqrt(xy_err ** 2 + dz ** 2) < 0.025
+
+
+def test_settle_lower_xy_no_ik_diagonal_retries_axis_fallback():
+    """NO_IK_SOLUTION on diagonal settle nudge retries single-axis fallback cleanly."""
+    rest_z = 0.65267
+    seq, pos, goals = _lower_xy_fake((0.158, -0.228, rest_z), track_fraction=1.0)
+    # _lower_xy_fake pads are pos_z + 0.03; override pad height consistent:
+    seq.pad_midpoint_world = lambda: (pos[0], pos[1], pos[2] + 0.015)
+    target_xy = (0.150, -0.25578)
+    call_info = {'n': 0, 'first_failed': False}
+    seen_goals = []
+
+    def _move(goal, **kw):
+        call_info['n'] += 1
+        seen_goals.append(tuple(goal))
+        if call_info['n'] == 1:
+            # First combined diagonal nudge misses; fallback must run and work.
+            raise gs.SequenceError(
+                'goal failed: status=3 no arm configuration puts the gripper within 0.02 m')
+        pz = pos[2] + 0.015
+        pos[0] = goal[0]
+        pos[1] = goal[1]
+        pos[2] = pz - 0.015
+        return 'moved'
+
+    seq._move_preserving_grip = _move
+    result = pp.PickAndPlaceResult()
+    seq._settle_lower_xy(result, target_xy, rest_z)
+
+    # Fallback was attempted right after the failed diagonal on same pads:
+    assert len(seen_goals) >= 2
+    # First call was diagonal (both dx and dy nonzero in offset from start), second is single-axis:
+    start_px, start_py = 0.158, -0.228
+    assert abs(seen_goals[0][0] - start_px) > 1e-6 and abs(seen_goals[0][1] - start_py) > 1e-6
+    assert (abs(seen_goals[1][0] - start_px) < 1e-9
+            or abs(seen_goals[1][1] - start_py) < 1e-9)
+    assert result.failures == []
+
+
+def test_settle_lower_xy_no_ik_both_fail_stops_cleanly():
+    """When both diagonal and single-axis fallback miss IK, settle stops cleanly."""
+    rest_z = 0.65267
+    seq, pos, goals = _lower_xy_fake((0.158, -0.228, rest_z))
+
+    def _always_ik_fail(goal, **kw):
+        goals.append(tuple(goal))
+        raise gs.SequenceError(
+            'goal failed: status=3 no arm configuration puts the gripper within 0.02 m')
+
+    seq._move_preserving_grip = _always_ik_fail
+    result = pp.PickAndPlaceResult()
+    seq._settle_lower_xy(result, (0.150, -0.25578), rest_z)
+    # Bounded: 1 diagonal + 1 single-axis fallback, then clean stop, zero failures.
+    assert len(goals) == 2
+    assert result.failures == []
+    assert result.stages == [('lower_xy_0', True, 'None')]
