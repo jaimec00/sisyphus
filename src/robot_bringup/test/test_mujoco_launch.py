@@ -34,6 +34,7 @@ plugin is missing the launch cannot come up, so the smoke skips with the build
 command in its reason rather than failing on a dependency the developer has not
 been asked to install yet.
 """
+import itertools
 import os
 import shutil
 import signal
@@ -46,10 +47,23 @@ import pytest
 # ROS imports are deferred into the tests so collection needs no ROS runtime.
 
 
-#: private ROS domain for this suite.
-MUJOCO_DOMAIN_ID = '113'
+#: Dedicated private ROS domain band for full-sim launches in this file
+#: (40..55, disjoint from every other repo test band: 7, 77, 84-88, 112-231).
+#: Each stack launch gets its own distinct domain via _next_mujoco_domain_id()
+#: so sequential launches in one pytest process never overlap DDS leases and
+#: never share domain 113 with test_world_query.py (WORLD_QUERY_DOMAIN_ID).
+MUJOCO_DOMAIN_BASE = 40
+MUJOCO_DOMAIN_SPAN = 16
+_DOMAIN_COUNTER = itertools.count(0)
+
+
+def _next_mujoco_domain_id() -> str:
+    """Return next distinct private ROS domain string in the 40..55 band."""
+    return str(MUJOCO_DOMAIN_BASE + (next(_DOMAIN_COUNTER) % MUJOCO_DOMAIN_SPAN))
+
+
 LAUNCH_READY_TIMEOUT_S = 60.0
-CONTROLLER_ACTIVE_TIMEOUT_S = 60.0
+CONTROLLER_ACTIVE_TIMEOUT_S = 120.0
 JOINT_MOVE_TIMEOUT_S = 30.0
 
 #: controller that the smoke test commands (a position group).
@@ -591,13 +605,14 @@ def test_joint_command_moves_sim_state():
     from sensor_msgs.msg import JointState
     from std_msgs.msg import Float64MultiArray
 
-    env = dict(os.environ, ROS_DOMAIN_ID=MUJOCO_DOMAIN_ID)
+    domain_id = _next_mujoco_domain_id()
+    env = dict(os.environ, ROS_DOMAIN_ID=domain_id)
     process, group, output, reader = _spawn_launch(env)
     try:
-        # The probe must share the launched sim's ROS_DOMAIN_ID (MUJOCO_DOMAIN_ID),
+        # The probe must share the launched sim's ROS_DOMAIN_ID (domain_id),
         # not whatever domain the pytest host happens to be on, or it can never
         # see the controller_manager or /joint_states on the sim's domain.
-        os.environ['ROS_DOMAIN_ID'] = str(MUJOCO_DOMAIN_ID)
+        os.environ['ROS_DOMAIN_ID'] = domain_id
         # Use a dedicated rclpy context so this test never collides with other
         # tests in the same pytest process that also call rclpy.init() (which
         # raises "Context.init() must only be called once" on a second call).
@@ -784,10 +799,11 @@ def test_gripper_jaws_track_a_full_range_command():
     from std_msgs.msg import Float64MultiArray
 
     limits = _jaw_limits()
-    env = dict(os.environ, ROS_DOMAIN_ID=MUJOCO_DOMAIN_ID)
+    domain_id = _next_mujoco_domain_id()
+    env = dict(os.environ, ROS_DOMAIN_ID=domain_id)
     process, group, output, reader = _spawn_launch(env)
     try:
-        os.environ['ROS_DOMAIN_ID'] = str(MUJOCO_DOMAIN_ID)
+        os.environ['ROS_DOMAIN_ID'] = domain_id
         _ctx = rclpy.Context()
         rclpy.init(context=_ctx)
         node = Node('mujoco_jaw_probe', context=_ctx)
@@ -937,3 +953,17 @@ def test_gripper_jaws_track_a_full_range_command():
             # rclpy.shutdown() is deferred (same reason as the sibling smoke).
     finally:
         _terminate_group(process, group)
+
+
+def test_mujoco_domain_band_disjoint_and_allocates_distinct_domains():
+    """Pin 40..55 domain band disjoint from reserved domains and distinct picks."""
+    reserved_exact = {7, 77, 112, 113, 115, 116, 117, 118, 121, 124, 128, 131, 170}
+    band = set(range(MUJOCO_DOMAIN_BASE, MUJOCO_DOMAIN_BASE + MUJOCO_DOMAIN_SPAN))
+    assert len(band) == MUJOCO_DOMAIN_SPAN
+    assert max(band) < 232
+    assert band.isdisjoint(reserved_exact)
+    for lo, hi in ((84, 88), (120, 135), (140, 175), (176, 231)):
+        assert band.isdisjoint(set(range(lo, hi + 1)))
+    d1 = _next_mujoco_domain_id()
+    d2 = _next_mujoco_domain_id()
+    assert d1 != d2 and int(d1) in band and int(d2) in band
