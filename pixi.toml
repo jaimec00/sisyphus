@@ -12,6 +12,8 @@ ros-jazzy-desktop = "*"
 colcon-common-extensions = "*"
 # Workspace source management
 python = "*"
+# Serial byte transport for STS3215 hardware driver (#196).
+pyserial = ">=3.5,<4"
 # The workspace-tooling suite shells out to real `git init`/`git add` (the
 # guard decides package ownership from the git index), so git must come from
 # the environment rather than leaking in from the host: on a container built
