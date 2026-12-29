@@ -44,6 +44,8 @@ import math
 
 from robot_backends import RobotBackend
 from robot_ros_backend.pick_place_skill import RosPickAndPlaceCall
+from robot_ros_backend.safety_bridge import safety_state_for_observation
+from robot_safety.events import SafetyEvent
 from robot_skills import (
     CloseGripper,
     ExtendColumn,
@@ -94,7 +96,8 @@ class RosRobotBackend(RobotBackend):
                  jaw_timeout_s: float = 15.0,
                  column_timeout_s: float = 30.0,
                  grasp_place_timeout_s: float = 180.0,
-                 grasp_place_enabled: bool = False) -> None:
+                 grasp_place_enabled: bool = False,
+                 safety_gate=None) -> None:
         """Store gateway seam and validated side/column/timeout policy."""
         supported = tuple(supported_sides)
         if not supported or any(not isinstance(s, Side) for s in supported):
@@ -116,6 +119,9 @@ class RosRobotBackend(RobotBackend):
         self._column_timeout_s = float(column_timeout_s)
         self._grasp_place_timeout_s = float(grasp_place_timeout_s)
         self._grasp_place_enabled = bool(grasp_place_enabled)
+        if safety_gate is not None and not callable(getattr(safety_gate, 'filter', None)):
+            raise TypeError('safety_gate must implement filter(skill, state)')
+        self._safety_gate = safety_gate
         self._last_observation: Observation | None = None
 
     # -- RobotBackend ABC ---------------------------------------------------
@@ -209,6 +215,13 @@ class RosRobotBackend(RobotBackend):
         if not isinstance(skill, Skill):
             raise TypeError(f'expected a Skill, got {type(skill).__name__}')
         try:
+            if self._safety_gate is not None:
+                gated_skill, refusal = self._safety_filter_outcome(skill)
+                if refusal is not None:
+                    return SkillResult.failure(
+                        skill, self._safe_observation(), FailureCode.REJECTED,
+                        refusal)
+                skill = gated_skill
             return self._execute_skill(skill)
         except Exception as exc:  # noqa: BLE001 - backend ABC is total
             return SkillResult.failure(
@@ -250,6 +263,13 @@ class RosRobotBackend(RobotBackend):
             return SkillResult.failure(
                 call, self._safe_observation(), FailureCode.UNSUPPORTED_SKILL,
                 'gateway does not provide pick_and_place bridge')
+        if self._safety_gate is not None:
+            gate_skill = (Place(call.target_pose, side=requested_side)
+                          if has_pose else NavigateTo(str(call.target_location)))
+            _g, refusal = self._safety_filter_outcome(gate_skill)
+            if refusal is not None:
+                return SkillResult.failure(
+                    call, self._safe_observation(), FailureCode.REJECTED, refusal)
         try:
             ok, reason = hook(
                 object_id=str(call.object_id), pose=call.target_pose,
@@ -295,6 +315,25 @@ class RosRobotBackend(RobotBackend):
             return SkillResult.ok(skill, obs, reason=reason or None)
         return SkillResult.failure(
             skill, obs, fail_code, reason or 'ROS command failed')
+
+    def _safety_filter_outcome(self, skill: Skill):
+        """Run shared safety gate before any gateway motion call.
+
+        Returns ``(skill_to_run, None)`` when accepted (passing the possibly
+        clamped skill through) or ``(None, reason)`` when refused — never
+        executes a refused skill and fails closed on malformed safety state.
+        """
+        obs = self._safe_observation()
+        try:
+            raw = self._gateway.read_state()
+        except Exception:  # noqa: BLE001 - telemetry outage -> empty readings
+            raw = {}
+        state = safety_state_for_observation(obs, raw)
+        verdict = self._safety_gate.filter(skill, state)
+        if isinstance(verdict, SafetyEvent):
+            return None, (
+                f'safety gate refused ({verdict.kind.value}): {verdict.detail}')
+        return verdict.skill, None
 
     def _execute_skill(self, skill: Skill) -> SkillResult:
         if isinstance(skill, NavigateTo):

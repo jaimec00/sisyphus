@@ -112,6 +112,7 @@ class RosBackendRuntime:
                              else _make_default_tf_listener(self._tf_buffer, node))
         self._lookup_fn = lookup_fn
         self._joint_positions: dict[str, float] = {}
+        self._joint_efforts: dict[str, float] = {}
         sub_factory = (subscription_factory
                        or _make_default_joint_subscription)
         self._sub = sub_factory(self._node, self._on_joint_states)
@@ -132,12 +133,26 @@ class RosBackendRuntime:
                 continue
             if math.isfinite(val):
                 self._joint_positions[str(name)] = val
+        efforts = getattr(msg, 'effort', ()) or ()
+        for name, eff in zip(names, efforts):
+            try:
+                ev = float(eff)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(ev):
+                self._joint_efforts[str(name)] = ev
 
     def joint_states_provider(self) -> dict[str, float]:
         """Pump one non-blocking spin and return a copy of measured joints."""
         if not self._closed:
             self._spin_once(self._node, timeout_sec=0.0)
         return dict(self._joint_positions)
+
+    def joint_efforts_provider(self) -> dict[str, float]:
+        """Pump one non-blocking spin and return measured joint efforts N*m."""
+        if not self._closed:
+            self._spin_once(self._node, timeout_sec=0.0)
+        return dict(self._joint_efforts)
 
     def pump_once(self, timeout_sec: float = 0.0) -> None:
         """Pump this runtime's node for ``timeout_sec`` with its spin hook.
@@ -234,7 +249,8 @@ def make_ros_backend(*, column_limits=(0.0, 1.2),
                      supported_sides=(Side.RIGHT,),
                      preferred_side: Side = Side.RIGHT,
                      runtime: RosBackendRuntime | None = None,
-                     gateway_factory=None):
+                     gateway_factory=None, enforce_safety: bool = True,
+                     safety_gate=None, command_guard=None):
     """Build ``(RosRobotBackend, RosBackendRuntime)`` on a live ROS graph.
 
     ``grasp_place_enabled=True`` bridges ``Grasp``/``Place`` to the real-contact
@@ -257,6 +273,26 @@ def make_ros_backend(*, column_limits=(0.0, 1.2),
                 tf_lookup_frame=rt.tf_lookup_frame,
                 joint_states_provider=rt.joint_states_provider,
                 spin_once_fn=rt.pump_once)
+        # Command-boundary rate/force guard on direct controller commands (#189)
+        # and shared SafetyLayer policy gate on the ROS execution path itself.
+        from robot_safety.command_limits import CommandBoundaryGuard
+        from robot_safety.limits import SafetyLimits
+        from robot_ros_backend.safety_bridge import DynamicWorldSafetyGate
+
+        limits = SafetyLimits.defaults()
+        cmd_guard = (command_guard if command_guard is not None
+                     else CommandBoundaryGuard(limits.motion))
+        cfg_fn = getattr(gw, 'configure_command_safety', None)
+        if callable(cfg_fn):
+            cfg_fn(
+                command_guard=cmd_guard,
+                effort_provider=getattr(rt, 'joint_efforts_provider', None))
+        if safety_gate is not None:
+            gate = safety_gate
+        elif enforce_safety:
+            gate = DynamicWorldSafetyGate(gw, limits=limits)
+        else:
+            gate = None
         backend = RosRobotBackend(
             gw,
             supported_sides=tuple(supported_sides),
@@ -264,7 +300,8 @@ def make_ros_backend(*, column_limits=(0.0, 1.2),
             column_limits=(float(column_limits[0]), float(column_limits[1])),
             grasp_place_timeout_s=float(grasp_place_timeout_s),
             location_timeout_s=float(location_timeout_s),
-            grasp_place_enabled=bool(grasp_place_enabled))
+            grasp_place_enabled=bool(grasp_place_enabled),
+            safety_gate=gate)
         return backend, rt
     except Exception:
         if own_runtime:
