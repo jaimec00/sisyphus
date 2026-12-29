@@ -460,22 +460,19 @@ CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 #: re-orient.
 GRIP_ORIENTATION_HOLD_RAD = math.radians(10.0)  # 10 deg from anchor
 
-#: Right-arm reference joint vector whose FK orientation has the jaw separation
-#: axis (local z) horizontal and aligned with the remote's horizontal thin axis.
-#: Derived offline from exact URDF FK (PR #243 iter 7):
-#:   jaw_axis = (0.2535, 0.9671, -0.0207) -> only 1.2 deg from horizontal and
-#:   within 1.8 deg of remote's horizontal thin axis (0.2304, 0.9731, 0);
-#:   approach local x = (-0.174, 0.025, -0.985) (10 deg off vertical);
-#:   _axis_quality = 0.967 (> 0.95 axis gate).
-#: Why needed: PREFER_ORIENTATION itself has jaw_axis z = -0.2202 (-12.7 deg
-#: roll skew -> measured CI jaw_axis = (0.205, 0.951, -0.232), 13.4 deg skew to
-#: the horizontal thin axis of a 50 mm tall remote standing on a 20 mm edge
-#: whose tipping angle is only atan(10/25) = 21.8 deg!). Parallel plates pressed
-#: 13.4 deg askew on narrow-edge faces roll the part toward its tipping angle
-#: during overtravel/lift/carry (CI jaw opens -0.081 -> -0.057 or -0.10 and part
-#: topples flat onto support / sideways out of pads). Holding this flat-jaw
-#: orientation through align/lift/carry/lower eliminates that topple torque.
-GRIP_REFERENCE_JOINTS = (0.26, 1.025, 1.727, -0.527, -0.021)
+#: Right-arm reference joint vector for local-6D orientation-hold anchor on
+#: align/lift/carry/lower/XY-settle. Derived via SLERP/exact URDF FK (PR #243 iter 13):
+#:   jaw_axis = (0.1966, 0.9640, -0.1793) -> total face skew 10.5 deg from remote's
+#:   horizontal thin axis (22% flatter than main's 13.35 deg jaw_z=-0.232 skew, so
+#:   parallel plates do not topple the 50 mm narrow-edge block at 21.8 deg angle);
+#:   axis_quality = 0.964 (> 0.95 gate); orientation is ~5 deg from PREF_Q on the
+#:   SAME PREFER_ORIENTATION wrist family -- crucial because its 10 deg hold cone
+#:   reaches BOTH grasp (0.253, -0.253) and placement target (0.150, -0.2558).
+#:   Previous iter 7-12 GRIP_REFERENCE_JOINTS (0.26, 1.025, ...) sat 22.7 deg from
+#:   PREF_Q on a retracted sl=1.03 branch whose 10 deg cone had ZERO solutions at
+#:   placement target (150, -255.8) (verified over 40-seed FK search) -> placement
+#:   XY stalled 25-28 mm off target y on every run.
+GRIP_REFERENCE_JOINTS = (0.1871, 1.2255, 2.1574, -1.009, -0.1808)
 
 #: How long the pinch settles before the arm moves (R2(b)).
 #: RULING M26 (a): 2.0 -> 0.3. The close walk ends with its own 0.12 s step
