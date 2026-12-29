@@ -1386,3 +1386,10 @@ def test_settle_lower_xy_no_ik_both_fail_stops_cleanly():
     assert len(goals) == 2
     assert result.failures == []
     assert result.stages == [('lower_xy_0', True, 'None')]
+
+
+def test_carry_measurement_method_present_on_sequencer():
+    """Regression pin: _carry_to refactors must never drop _carry_measurement."""
+    assert hasattr(pp.PickAndPlaceSequencer, '_carry_measurement')
+    assert pp.CARRY_STEP_M == pytest.approx(0.025)
+    assert pp.CARRY_MICRO_STEP_M == pytest.approx(0.018)

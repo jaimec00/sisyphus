@@ -490,3 +490,11 @@ def test_orientation_hold_float_epsilon_tiny_not_loosening_cone():
     assert _within_orientation_hold(z_rot(hold), ref_q, hold, ref_q)
     assert not _within_orientation_hold(
         z_rot(hold + 1e-6), ref_q, hold, ref_q)
+
+
+def test_multi_start_dls_iteration_budget_bounded():
+    """Multi-start inner DLS iteration budget is bounded well below single-start."""
+    from robot_moveit.cartesian_goal import (
+        DLS_ITERATIONS, DLS_MULTI_START_ITERATIONS)
+    assert 10 <= DLS_MULTI_START_ITERATIONS <= 60
+    assert DLS_MULTI_START_ITERATIONS < DLS_ITERATIONS

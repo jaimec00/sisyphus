@@ -74,8 +74,7 @@ from robot_moveit.grasp_sequence import (
     _offset,
     _quaternion_matrix,
     _relative_pose,
-    CARRY_Y_BIAS_GAIN,
-    CARRY_Y_BIAS_MAX_M,
+    CARRY_STEPS,
     DWELL_S,
     GRASP_TARGET,
     GraspResult,
@@ -209,8 +208,11 @@ PART_FOLLOWED_MIN_DISPLACEMENT_M = 0.06
 
 #: Carry/lower leg sizes and loop budgets (R-C5: measured legs, step <= 0.025 m,
 #: stop within ~2 mm or on the last leg).
-#: 18 mm leg step stays inside smooth local-6D basin (same as grasp_and_carry).
-CARRY_STEP_M = 0.018
+CARRY_STEP_M = CARRY_STEPS[0]  # 0.025 m, the verified PR-B carry leg
+#: Bounded micro-step cap used inside _carry_to's xy_step call (keeps CARRY_STEP_M
+#: and xy_step defaults unchanged for existing callers/tests while carrying in
+#: 18 mm local-basin steps on the action path).
+CARRY_MICRO_STEP_M = 0.018
 CARRY_STOP_TOL_M = 0.002
 #: Closed-loop XY residual at which ``_carry_to`` stops walking legs.
 #: 12 mm (not 2 mm): planner goal tolerance is 20 mm and placement
@@ -789,25 +791,23 @@ class PickAndPlaceSequencer(GraspSequencer):
     def _carry_to(self, result, target_xy):
         """Walk the held object to ``target_xy`` in measured legs (R-C5).
 
-        Each leg measures the object's *actual* sim point and commands a bounded
-        (<= ``CARRY_STEP_M`` = 18 mm) step toward the target's x with a bounded
-        ``y_bias`` lateral integral (``CARRY_Y_BIAS_GAIN * ey`` clamped to
-        ``±CARRY_Y_BIAS_MAX_M``) cancelling inner local 6D cross-axis ``y`` drift
-        -- the exact carry mechanics that passed ``grasp_holds`` 6/6 full-tier
-        runs on iters 8-10. Stops when the object is within
-        ``CARRY_GOAL_REACH_TOL_M`` of target xy, when ``CARRY_STALL_LEGS``
-        consecutive legs each improve residual by less than
-        ``CARRY_MIN_PROGRESS_M``, on clean local IK ceiling (``_carry_leg_once``
-        returns None -> proceeds to measured lower/place rather than aborting
-        with closed jaws), or after ``CARRY_MAX_LEGS`` legs.
+        Each leg measures the object's *actual* sim point and commands one
+        bounded step of at most ``CARRY_MICRO_STEP_M`` (18 mm) toward target xy
+        via ``xy_step`` (never overshooting target in x or y, small enough to
+        stay inside the smooth local-6D basin). Stops when within
+        ``CARRY_GOAL_REACH_TOL_M`` of target xy, after ``CARRY_STALL_LEGS``
+        consecutive legs improving residual by less than ``CARRY_MIN_PROGRESS_M``,
+        on clean local IK ceiling (``_carry_leg_once`` returns None -> continues
+        to measured lower + release instead of aborting with closed jaws), or
+        after ``CARRY_MAX_LEGS`` legs. ``CARRY_STEP_M`` and ``xy_step`` defaults
+        remain unchanged.
         """
-        y_bias = 0.0
         stalls = 0
         for index in range(CARRY_MAX_LEGS):
             obj = self.object_world_point()
             residual = math.hypot(obj[0] - target_xy[0],
                                   obj[1] - target_xy[1])
-            delta = xy_step((obj[0], obj[1]), target_xy, CARRY_STEP_M,
+            delta = xy_step((obj[0], obj[1]), target_xy, CARRY_MICRO_STEP_M,
                             CARRY_GOAL_REACH_TOL_M)
             if delta == (0.0, 0.0):
                 self._log('carry reached target xy after %d leg(s); object at '
@@ -815,12 +815,8 @@ class PickAndPlaceSequencer(GraspSequencer):
                           % (index, tuple(round(float(v), 5) for v in obj),
                              tuple(round(float(v), 5) for v in target_xy)))
                 break
-            y_bias = max(
-                -CARRY_Y_BIAS_MAX_M,
-                min(CARRY_Y_BIAS_MAX_M,
-                    y_bias + CARRY_Y_BIAS_GAIN * (target_xy[1] - obj[1])))
             pads = self.pad_midpoint_world()
-            goal = (pads[0] + delta[0], pads[1] + y_bias, pads[2])
+            goal = (pads[0] + delta[0], pads[1] + delta[1], pads[2])
             staged = self._carry_leg_once(result, index, goal, delta[0])
             if staged is None:
                 self._log('carry stopped cleanly at local IK ceiling before '
@@ -847,6 +843,24 @@ class PickAndPlaceSequencer(GraspSequencer):
             self._log('carry stopped at %d legs without reaching target xy '
                       '(residual %.4f m)'
                       % (CARRY_MAX_LEGS, residual))
+
+    def _carry_measurement(self, result):
+        """Return ``(displacement, rise, drift, rotation)`` for the carry.
+
+        Returns ``None`` when the after-carry measurement never happened, so
+        ``carry_verdict`` records the failure instead of the sequence raising.
+        """
+        if (result.object_pose_after_close is None
+                or result.object_pose_after_carry is None):
+            return None
+        displacement = result.object_displacement()
+        rise = (result.object_pose_after_carry[0][2]
+                - result.object_pose_after_close[0][2])
+        drift = result.relative_delta()
+        rotation = result.part_rotation_deg()
+        if displacement is None or drift is None or rotation is None:
+            return None
+        return (displacement, rise, drift, rotation)
 
     def _lower_to(self, result, target_xy, floor_z, support_top):
         """Lower the held object to ``floor_z`` in measured legs (R-C5).

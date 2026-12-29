@@ -274,6 +274,16 @@ DEFAULT_REFINE_SEED = None
 #: grasp. The damping starts small (a good seed is already close) and follows
 #: the usual accept-halve / reject-double schedule.
 DLS_ITERATIONS = 200
+
+#: Iteration budget for multi-start fallback local DLS solves on held-object legs.
+#: Multi-start runs 8 perturbed solves; at full 200 iterations x 12 backtracks
+#: each MoveIt is_state_colliding call per trial can cost >200 s wall time under
+#: 4-worker CI load (measured: PR #243 iter 11 carry_5 240 s service timeout after
+#: single-start residual 0.0234 m triggered multi-start). 45 iterations is >5x
+#: more budget than a converging local step needs (typical convergence <15 iters)
+#: while bounding worst-case multi-start collision checks so unreachable legs
+#: fail fast to NO_IK_SOLUTION -> clean carry ceiling stop. Single-start keeps 200.
+DLS_MULTI_START_ITERATIONS = 45
 DLS_STEP_EPS_RAD = 1e-5
 DLS_DAMPING0 = 1e-3
 DLS_DAMPING_MIN = 1e-7
@@ -1270,7 +1280,7 @@ class CartesianGoalNode(Node):
 
         def _solve_local_6d(seed, axis_floor, orientation_hold,
                             hold_reference_quaternion, weight_m_per_rad,
-                            collision_free_fn=None):
+                            collision_free_fn=None, max_iterations=None):
             """6D position + orientation-weighted local DLS (#162 iter 8).
 
             Augmented residual is ``[target_xyz - point, w*(u_ref - u_cur)]``
@@ -1352,7 +1362,9 @@ class CartesianGoalNode(Node):
             damping = DLS_DAMPING0
             stalled = 0
 
-            for _iteration in range(DLS_ITERATIONS):
+            iters = (DLS_ITERATIONS if max_iterations is None
+                     else int(max_iterations))
+            for _iteration in range(iters):
                 cur_aug, cur_pt, _cur_rot = _eval(q)
                 err = target_aug - cur_aug
                 aug_norm = float(np.linalg.norm(err))
@@ -1424,7 +1436,8 @@ class CartesianGoalNode(Node):
 
         def _solve(seed, axis_floor=None, orientation_hold=None,
                    hold_reference_quaternion=None,
-                   orientation_weight=0.0, collision_free_fn=None):
+                   orientation_weight=0.0, collision_free_fn=None,
+                   max_iterations=None):
             """Damped-least-squares descent on the offset point from ``seed``.
 
             The same algorithm `robot_backends`' IK uses on this arm (a
@@ -1458,7 +1471,8 @@ class CartesianGoalNode(Node):
                     seed, axis_floor, orientation_hold,
                     hold_reference_quaternion,
                     float(orientation_weight),
-                    collision_free_fn=collision_free_fn)
+                    collision_free_fn=collision_free_fn,
+                    max_iterations=max_iterations)
             import numpy as np
 
             floor = min_dot if axis_floor is None else float(axis_floor)
@@ -1473,7 +1487,9 @@ class CartesianGoalNode(Node):
             best = (list(q), float(np.linalg.norm(error)))
             damping = DLS_DAMPING0
             stalled = 0
-            for iteration in range(DLS_ITERATIONS):
+            iters = (DLS_ITERATIONS if max_iterations is None
+                     else int(max_iterations))
+            for iteration in range(iters):
                 step_length = float(np.linalg.norm(error))
                 if step_length <= DLS_POSITION_TOL_M:
                     break
@@ -1750,7 +1766,8 @@ class CartesianGoalNode(Node):
                             hold_reference_quaternion=hold_reference_quat,
                             orientation_weight=(
                                 DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD),
-                            collision_free_fn=collision_free)
+                            collision_free_fn=collision_free,
+                            max_iterations=DLS_MULTI_START_ITERATIONS)
                         ms_candidates.append((q_ms, d_ms))
                     chosen = select_local_branch_candidate(
                         ms_candidates, trial, self._goal_tolerance_m,
