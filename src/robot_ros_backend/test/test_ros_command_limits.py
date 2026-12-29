@@ -22,6 +22,7 @@ from robot_safety.layer import SafetyLayer
 from robot_safety.limits import SafetyLimits
 from robot_safety.state import MotionAxis
 from robot_skills import CloseGripper, Side
+from robot_world_ros_interfaces.srv import GetWorld
 from std_msgs.msg import Float64MultiArray
 
 
@@ -58,7 +59,7 @@ def _make_gateway(command_guard=None, effort_provider=None, estop_provider=None)
         return SimpleNamespace(wait_for_server=lambda timeout_sec=None: False)
 
     def client_factory(srv_type, name):
-        assert srv_type is CartesianGoal
+        assert srv_type in (CartesianGoal, GetWorld)
         return SimpleNamespace(service_is_ready=lambda: False,
                                wait_for_service=lambda timeout_sec=None: False)
 

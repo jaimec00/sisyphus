@@ -289,8 +289,11 @@ def make_ros_backend(*, column_limits=(0.0, 1.2),
                 effort_provider=getattr(rt, 'joint_efforts_provider', None))
         if safety_gate is not None:
             gate = safety_gate
-        elif enforce_safety:
+        elif enforce_safety and callable(getattr(gw, 'get_world_summary', None)):
             gate = DynamicWorldSafetyGate(gw, limits=limits)
+        elif enforce_safety:
+            from robot_safety.layer import SafetyLayer
+            gate = SafetyLayer(limits=limits)
         else:
             gate = None
         backend = RosRobotBackend(

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from robot_description.world_bodies import (
     BOX, CYLINDER, PHYSICAL_GEOMS_BY_LABEL,
 )
+from robot_safety.collision import KeepOutBoxGuard
 from robot_safety.events import SafetyEvent, SafetyEventKind
 from robot_safety.layer import SafetyLayer
 from robot_safety.limits import SafetyLimits
@@ -93,6 +94,25 @@ def _obj_namespace(obj_dict: dict) -> SimpleNamespace:
         pose=obj_dict['pose'])
 
 
+class CompositeCollisionGuard:
+    """Run several collision guards in order, returning first abort event."""
+
+    def __init__(self, guards) -> None:
+        """Store validated non-empty sequence of ``check``-compatible guards."""
+        g = tuple(guards)
+        if not g or any(not callable(getattr(x, 'check', None)) for x in g):
+            raise ValueError('guards must be a non-empty sequence with check()')
+        self._guards = g
+
+    def check(self, skill, state):
+        """Return first non-None ``SafetyEvent`` from sub-guards, else ``None``."""
+        for g in self._guards:
+            event = g.check(skill, state)
+            if event is not None:
+                return event
+        return None
+
+
 class DynamicWorldSafetyGate:
     """``SafetyLayer``-compatible gate with world-tracked furniture keep-outs."""
 
@@ -137,15 +157,24 @@ class DynamicWorldSafetyGate:
             ys = [p.position.y for p in locations_map.values()]
             m = self._map_margin_m
             map_bounds = (min(xs) - m, max(xs) + m, min(ys) - m, max(ys) + m)
+        # Only XY-bounded extra boxes may enter base-disc XY clearance checks:
+        # unbounded-XY half-spaces such as below_floor (z_max=-0.02) have
+        # distance 0 at every (x, y) and would refuse every navigate_to goal.
+        # KeepOutBoxGuard below still enforces below_floor on Cartesian targets.
+        xy_boxes = tuple(
+            b for b in self._limits.keep_out_boxes
+            if (b.x_min is not None or b.x_max is not None
+                or b.y_min is not None or b.y_max is not None))
         return WorldFurnitureGuard.from_world_objects(
             objs, self._sizes, locations=locations_map,
-            extra_boxes=tuple(self._limits.keep_out_boxes),
+            extra_boxes=xy_boxes,
             base_radius_m=self._base_radius_m,
             base_clearance_m=self._base_clearance_m,
             map_bounds=map_bounds)
 
     def filter(self, skill, state):  # noqa: A003 - mirrors SafetyLayer contract
         """Return ``ClampedCall`` or ``SafetyEvent`` with fresh world geometry."""
+        guard = None
         try:
             objs_info, _loc_names = self._gateway.get_world_summary()
         except Exception as exc:  # noqa: BLE001 - fail closed or last known
@@ -173,5 +202,9 @@ class DynamicWorldSafetyGate:
                         detail=f'dynamic world keep-out build failed: {exc}')
                 guard = self._last_good_guard
             self._last_good_guard = guard
+        guards = [guard]
+        if self._limits.keep_out_boxes:
+            guards.append(KeepOutBoxGuard.from_limits(self._limits))
         return SafetyLayer(
-            limits=self._limits, collision_guard=guard).filter(skill, state)
+            limits=self._limits,
+            collision_guard=CompositeCollisionGuard(guards)).filter(skill, state)
