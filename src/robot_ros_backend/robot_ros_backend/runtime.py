@@ -72,7 +72,7 @@ class RosBackendRuntime:
                  lookup_fn=None, monotonic=time.monotonic,
                  sleep_fn=time.sleep, world_frame: str = 'map',
                  node_name: str = 'robot_mcp_ros_backend',
-                 tf_timeout_s: float = 2.0) -> None:
+                 tf_timeout_s: float = 5.0) -> None:
         """Create or adopt a node and attach TF and joint-state subscriptions."""
         if float(tf_timeout_s) <= 0.0:
             raise ValueError('tf_timeout_s must be positive')

@@ -95,7 +95,7 @@ class _StackHarness:
         self.joints = {}
 
     def logs(self):
-        return ''.join(self.output[-400:])
+        return ''.join(self.output[-1200:])
 
     def __enter__(self):
         import rclpy
@@ -197,7 +197,8 @@ def harness():
         from robot_moveit_ros_interfaces.action import PickAndPlace
         from rclpy.action import ActionClient
         from robot_nav_interfaces.action import NavigateToLocation
-        from robot_ros_backend.runtime import make_ros_backend
+        from rclpy.node import Node
+        from robot_ros_backend.runtime import RosBackendRuntime, make_ros_backend
 
         doc0 = h.world_document()
         assert any(o.object_id == 'remote_1' for o in doc0.objects)
@@ -219,10 +220,49 @@ def harness():
         import rclpy
         if not rclpy.ok():
             rclpy.init()
-        backend, runtime = make_ros_backend(
-            column_limits=(0.0, 0.45), grasp_place_enabled=False,
-            grasp_place_timeout_s=480.0, location_timeout_s=240.0)
+
+        def _sim_node_factory():
+            # Match the sim's /clock so tf2 buffer/TF lookups run on sim time
+            # like every other node in moveit_execution.launch.py.
+            return Node(
+                'robot_mcp_ros_backend',
+                parameters=[{'use_sim_time': True}])
+
+        runtime = RosBackendRuntime(
+            node_factory=_sim_node_factory, tf_timeout_s=5.0)
         h.runtime = runtime
+        backend, _ = make_ros_backend(
+            column_limits=(0.0, 0.45), grasp_place_enabled=False,
+            grasp_place_timeout_s=480.0, location_timeout_s=240.0,
+            runtime=runtime)
+
+        # Warm and verify runtime's own node (joint_states subscription,
+        # map->...->wrist TF chain and GetWorld service) before serving MCP
+        # calls. Cold DDS discovery / latched TF chain can exceed a first-call
+        # budget under full-tier load; warm here with full error diagnostics.
+        import traceback
+        warm_deadline = time.monotonic() + 90.0
+        warm_err = None
+        warm_tb = ''
+        while time.monotonic() < warm_deadline:
+            try:
+                js = runtime.joint_states_provider()
+                need = {'column_lift', 'left_gripper', 'right_gripper'}
+                if not need <= set(js):
+                    raise RuntimeError(f'joint_states incomplete: {sorted(js)}')
+                obs_warm = backend.get_observation()
+                if not obs_warm.objects:
+                    raise RuntimeError('warm observation returned 0 objects')
+                warm_err = None
+                break
+            except Exception as exc:  # noqa: BLE001 - retry transient warm-up
+                warm_err = exc
+                warm_tb = traceback.format_exc()
+                h.spin_for(0.2)
+                rclpy.spin_once(runtime.node, timeout_sec=0.2)
+        assert warm_err is None, (
+            f'RosRobotBackend.get_observation never succeeded in warm-up: '
+            f'{warm_err!r}\n{warm_tb}\nlaunch tail:\n{h.logs()[-5000:]}')
         yield h, backend
     finally:
         h.__exit__(None, None, None)
@@ -244,7 +284,11 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
 
         server = build_server(backend, default_safety_layer(), allow_reset=False)
         async with Client(server) as client:
-            before_obs = payload(await client.call_tool('get_observation', {}))
+            obs_res = await client.call_tool('get_observation', {})
+            before_obs = payload(obs_res)
+            assert not obs_res.is_error and 'objects' in before_obs, (
+                f'get_observation over MCP failed: {before_obs}\n'
+                f'launch tail:\n{h.logs()[-4000:]}')
             ids = {o['object_id'] for o in before_obs['objects']}
             doc_before = h.world_document()
             assert {o.object_id for o in doc_before.objects} == ids, (
@@ -288,7 +332,11 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
             nav_body = payload(nav_res)
             assert nav_body['status'] == 'ok', nav_body
 
-            after_obs = payload(await client.call_tool('get_observation', {}))
+            after_res = await client.call_tool('get_observation', {})
+            after_obs = payload(after_res)
+            assert not after_res.is_error and 'robot' in after_obs, (
+                f'final get_observation over MCP failed: {after_obs}\n'
+                f'launch tail:\n{h.logs()[-4000:]}')
             ap = after_obs['robot']['pose']['position']
             dx = float(ap['x']) - bx0
             dy = float(ap['y']) - by0
