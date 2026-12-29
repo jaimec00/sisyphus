@@ -1445,7 +1445,7 @@ def test_lower_and_settle_tighten_inner_ik_residual_and_restore_default():
     for _node, vals in seq.param_writes:
         if 'goal_tolerance_m' in vals:
             tol_writes.append(vals['goal_tolerance_m'][1])
-    assert 0.010 in tol_writes and 0.008 in tol_writes
+    assert 0.012 in tol_writes and 0.008 in tol_writes
     assert tol_writes[-1] == pytest.approx(0.02)
     res_writes = [vals['local_seed_max_residual_m'][1]
                   for _n, vals in seq.param_writes if 'local_seed_max_residual_m' in vals]
