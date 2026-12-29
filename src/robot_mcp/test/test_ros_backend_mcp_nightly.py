@@ -406,43 +406,55 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
                 assert nav_body['status'] == 'ok', (
                     f'{nav_body}\n{h.logs()[-6000:]}')
 
-                # Let base ramp down and settle before comparing observations
-                # (same settle-before-measure discipline as test_pr3_navigate).
-                settle_deadline = time.monotonic() + 8.0
-                stable_since = None
-                last_xy = None
+                # Let base ramp down and settle before comparing observations,
+                # measured in SIM time on fresh transform stamps (not wall
+                # iterations that can re-read one cached async ground_truth
+                # transform while a GetBodyState response is still pending).
+                settle_deadline = time.monotonic() + 20.0
+                last_stamp = None
+                win_xy = None
+                win_stamp = None
                 while time.monotonic() < settle_deadline:
                     h.executor.spin_once(timeout_sec=0.1)
                     st_now = buf.lookup_transform('map', 'base_link', Time())
+                    stamp_s = (float(st_now.header.stamp.sec)
+                               + float(st_now.header.stamp.nanosec) * 1e-9)
+                    if last_stamp is not None and stamp_s <= last_stamp + 1e-6:
+                        if h.proc.poll() is not None:
+                            raise AssertionError(
+                                f'launch exited in settle: {h.logs()[-3000:]}')
+                        continue  # no new TF sample yet; never count as settled
+                    last_stamp = stamp_s
                     xy_now = (float(st_now.transform.translation.x),
                               float(st_now.transform.translation.y))
-                    if (last_xy is not None and math.hypot(
-                            xy_now[0] - last_xy[0], xy_now[1] - last_xy[1]) < 1e-3):
-                        if stable_since is None:
-                            stable_since = time.monotonic()
-                        elif time.monotonic() - stable_since >= 0.8:
-                            break
-                    else:
-                        stable_since = None
-                    last_xy = xy_now
-                    if h.proc.poll() is not None:
-                        raise AssertionError(
-                            f'launch exited during settle: {h.logs()[-3000:]}')
+                    if win_xy is None or math.hypot(
+                            xy_now[0] - win_xy[0], xy_now[1] - win_xy[1]) > 0.003:
+                        win_xy = xy_now
+                        win_stamp = stamp_s
+                    elif (stamp_s - float(win_stamp)) >= 1.5:
+                        break  # <3 mm motion across >=1.5 s of fresh sim stamps
 
-                odom_end = h.odom_latest
+                # Read MCP get_observation and live TF back-to-back from the
+                # SAME warm buffer before any GetWorld service wait or sleep
+                # (run 52583976633 had 5.1 cm discrepancy caused by reading TF
+                # seconds after obs after two GetWorld round-trips + 1s spin).
                 after_res = await client.call_tool('get_observation', {})
+                st_after = buf.lookup_transform('map', 'base_link', Time())
                 after_obs = payload(after_res)
                 assert not after_res.is_error and 'robot' in after_obs, (
                     f'final get_observation over MCP failed: {after_obs}\n'
                     f'launch tail:\n{h.logs()[-4000:]}')
                 ap = after_obs['robot']['pose']['position']
                 aq = after_obs['robot']['pose']['orientation']
+                captured['obs_x'] = float(ap['x'])
+                captured['obs_y'] = float(ap['y'])
+                captured['tf_x'] = float(st_after.transform.translation.x)
+                captured['tf_y'] = float(st_after.transform.translation.y)
+                odom_end = h.odom_latest
                 obs_ids = {o['object_id'] for o in after_obs['objects']}
                 doc_now = h.world_document()
                 assert obs_ids == {o.object_id for o in doc_now.objects}, (
                     'post-nav observation object IDs diverged from world store')
-                captured['obs_x'] = float(ap['x'])
-                captured['obs_y'] = float(ap['y'])
                 captured['up_z'] = 1.0 - 2.0 * (float(aq['x']) ** 2 + float(aq['y']) ** 2)
                 captured['odom_delta'] = math.hypot(
                     odom_end[0] - odom_start[0], odom_end[1] - odom_start[1])
@@ -470,20 +482,15 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
     assert captured['up_z'] > 0.98, (
         f'base not upright after nav (up_z={captured["up_z"]:.3f}, '
         f'dx={captured["dx"]:.3f} dy={captured["dy"]:.3f})')
-    # Independent live TF check right after settled observation (both stationary):
-    from rclpy.time import Time as _Time
-    from tf2_ros import Buffer as _Buffer, TransformListener as _TL
-    buf2 = _Buffer()
-    listener2 = _TL(buf2, h.node, spin_thread=False)
-    try:
-        h.spin_for(1.0)
-        st = buf2.lookup_transform('map', 'base_link', _Time())
-        assert abs(float(st.transform.translation.x) - captured['obs_x']) < 0.05, (
-            f'MCP obs x={captured["obs_x"]:.4f} vs TF x={float(st.transform.translation.x):.4f}')
-        assert abs(float(st.transform.translation.y) - captured['obs_y']) < 0.05, (
-            f'MCP obs y={captured["obs_y"]:.4f} vs TF y={float(st.transform.translation.y):.4f}')
-    finally:
-        del listener2
+    # Independent live TF check captured back-to-back with get_observation from
+    # the same warm buffer (stored in captured; no delayed re-query after
+    # service calls / sleeps so both refer to the same settled base pose).
+    assert abs(captured['tf_x'] - captured['obs_x']) < 0.05, (
+        f'MCP obs x={captured["obs_x"]:.4f} vs TF x={captured["tf_x"]:.4f} '
+        f'(dx={abs(captured["tf_x"] - captured["obs_x"]):.4f} m)')
+    assert abs(captured['tf_y'] - captured['obs_y']) < 0.05, (
+        f'MCP obs y={captured["obs_y"]:.4f} vs TF y={captured["tf_y"]:.4f} '
+        f'(dy={abs(captured["tf_y"] - captured["obs_y"]):.4f} m)')
 
 
 def _sim_object_xyz(h, object_id):

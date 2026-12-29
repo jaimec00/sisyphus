@@ -351,6 +351,11 @@ CARRY_MAX_LEGS = 12
 CARRY_MIN_PROGRESS_M = 0.001
 #: Consecutive near-zero-progress legs before declaring carry stall stop.
 CARRY_STALL_LEGS = 3
+#: Consecutive clean local-IK-ceiling (NO_IK) legs tolerated in closed-loop
+#: carry before stopping at true reach ceiling (retry uses smaller pure -x).
+CARRY_IK_CEILING_STALL_LEGS = 2
+#: Pure -x step cap (m) for a carry leg retrying after a local IK ceiling miss.
+CARRY_IK_RETRY_STEP_M = 0.010
 #: Unique cartesian_goal NO_IK_SOLUTION message fragment for local reach ceiling.
 NO_IK_SOLUTION_MSG_FRAGMENT = 'no arm configuration puts the gripper within'
 #: If the measured object height falls back to within ``0.015 m`` of its
@@ -2080,7 +2085,9 @@ class GraspSequencer:
           >= ``CARRY_TARGET_DX_M - CARRY_REACH_TOL_M`` with ~0.065 m lift rise
           giving 3D displacement comfortably above the 0.10 m floor without
           driving shoulder_lift to its 3.45 rad limit);
-        * local 6D IK reaches its ceiling (``_carry_leg_once`` returns None);
+        * local 6D IK reaches its ceiling (``_carry_leg_once`` returns None)
+          persisting after bounded ``CARRY_IK_CEILING_STALL_LEGS`` small pure
+          ``-x`` retries (``CARRY_IK_RETRY_STEP_M``);
         * ``CARRY_STALL_LEGS`` consecutive legs each make less than
           ``CARRY_MIN_PROGRESS_M`` object -x progress;
         * drop-back guard sees object z fall below after-close rest + guard;
@@ -2096,6 +2103,9 @@ class GraspSequencer:
         history = []
         y_bias = 0.0
         stalls = 0
+        ceiling_stalls = 0
+        pure_x_retry = False
+        leg_seq = 0
         obj = start_obj
         for index in range(CARRY_MAX_LEGS):
             if index:
@@ -2118,16 +2128,39 @@ class GraspSequencer:
             else:
                 # Small pullback if object overshot target x.
                 delta_x = min(CARRY_LEG_STEP_M, max(0.0, -ex_rem))
-            y_bias = max(-CARRY_Y_BIAS_MAX_M,
-                         min(CARRY_Y_BIAS_MAX_M, y_bias + CARRY_Y_BIAS_GAIN * ey))
             cur_p = self.pad_midpoint_world()
-            goal = (float(cur_p[0]) + delta_x,
-                    float(cur_p[1]) + y_bias, float(cur_p[2]))
-            staged = self._carry_leg_once(result, index, goal, delta_x)
+            if pure_x_retry and ex_rem > 0.0:
+                # Retry one local IK ceiling miss with a smaller pure -x step
+                # (no y_bias coupling) before declaring the carry ceiling: on
+                # run 52583976633 one 18 mm leg missed at d=23 mm leaving 3D
+                # displacement 0.0994 m vs 0.10 m floor. Bound never loosened.
+                delta_x = -min(CARRY_IK_RETRY_STEP_M, max(0.004, ex_rem))
+                goal = (float(cur_p[0]) + delta_x,
+                        float(cur_p[1]), float(cur_p[2]))
+            else:
+                y_bias = max(-CARRY_Y_BIAS_MAX_M,
+                             min(CARRY_Y_BIAS_MAX_M,
+                                 y_bias + CARRY_Y_BIAS_GAIN * ey))
+                goal = (float(cur_p[0]) + delta_x,
+                        float(cur_p[1]) + y_bias, float(cur_p[2]))
+            staged = self._carry_leg_once(result, leg_seq, goal, delta_x)
             if staged is None:
-                break
+                ceiling_stalls += 1
+                if ceiling_stalls >= CARRY_IK_CEILING_STALL_LEGS:
+                    self._log('carry clean local IK ceiling stop after %d '
+                              'consecutive NO_IK legs at object x=%.5f' % (
+                                  ceiling_stalls, float(obj[0])))
+                    break
+                self._log('carry leg hit local IK ceiling; retrying small '
+                          'pure -x step before giving up (miss %d)'
+                          % ceiling_stalls)
+                pure_x_retry = True
+                continue
+            ceiling_stalls = 0
+            pure_x_retry = False
             after = (float(staged[0]), float(staged[1]), float(staged[2]))
-            history.append((index, after))
+            history.append((leg_seq, after))
+            leg_seq += 1
             leg_progress_x = float(obj[0]) - after[0]  # + = moved toward -x
             if leg_progress_x < CARRY_MIN_PROGRESS_M:
                 stalls += 1

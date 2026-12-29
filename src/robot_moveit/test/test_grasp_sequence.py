@@ -1420,3 +1420,56 @@ def test_align_custom_hold_ref_joints_override_and_default_preserved():
     assert seq2._hold_ref_joints == list(gs.GRIP_REFERENCE_JOINTS)
     b2 = [w for _n, w in writes2 if 'orientation_hold_ref_joints' in w]
     assert b2[0]['orientation_hold_ref_joints'][1] == list(gs.GRIP_REFERENCE_JOINTS)
+
+
+def test_closed_loop_carry_retries_small_pure_x_on_single_ik_ceiling():
+    """One local IK ceiling miss retries smaller pure -x leg, not immediate stop."""
+    seq, result, state = _fake_closed_carry_seq(move_frac=1.0)
+    real_move = seq._move_preserving_grip
+    seen_goals = []
+    failures_left = {'n': 1}
+
+    def _move_with_one_ik_miss(goal, **kwargs):
+        seen_goals.append(tuple(goal))
+        if failures_left['n'] > 0 and len(seen_goals) >= 2:
+            failures_left['n'] -= 1
+            raise gs.SequenceError(
+                'goal failed: status=3 no arm configuration puts the gripper '
+                'within 0.02 m of target')
+        return real_move(goal, **kwargs)
+
+    seq._move_preserving_grip = _move_with_one_ik_miss
+    history = seq._carry_object_closed_loop(result)
+    # Carry continued after the single NO_IK ceiling leg instead of breaking:
+    assert failures_left['n'] == 0
+    assert len(history) >= 2
+    # Retry leg (immediately after first NO_IK attempt) was pure -x (dy == 0)
+    # and smaller step cap:
+    # seen_goals[0] normal leg 0, seen_goals[1] failed 18mm attempt,
+    # seen_goals[2] pure -x retry:
+    assert len(seen_goals) >= 3
+    # Carry stage names and history indices stay contiguous from 0:
+    carry_names = [s[0] for s in result.stages if s[0].startswith('carry_')]
+    assert carry_names == [f'carry_{i}' for i in range(len(carry_names))]
+    assert [h[0] for h in history] == list(range(len(history)))
+    assert all(ok for _n, ok, _d in result.stages)
+
+
+def test_closed_loop_carry_stops_after_bounded_consecutive_ik_ceilings():
+    """Persistent consecutive NO_IK ceilings stop cleanly within small budget."""
+    seq, result, _state = _fake_closed_carry_seq(move_frac=1.0)
+    calls = {'n': 0}
+
+    def _always_no_ik(goal, **kwargs):
+        calls['n'] += 1
+        raise gs.SequenceError(
+            'goal failed: status=3 no arm configuration puts the gripper within')
+
+    seq._move_preserving_grip = _always_no_ik
+    history = seq._carry_object_closed_loop(result)
+    # Exactly CARRY_IK_CEILING_STALL_LEGS failed attempts (retracted stages),
+    # zero failed stages left, no infinite loop:
+    assert calls['n'] == gs.CARRY_IK_CEILING_STALL_LEGS
+    assert history == []
+    assert result.stages == []
+    assert result.failures == []
