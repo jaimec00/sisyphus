@@ -399,11 +399,11 @@ def test_triangle_signed_margin_outside_negative_cw_same_as_ccw():
 
 
 def test_stability_envelope_static_columns_reaches_and_payloads():
-    """Static sweep: 27 cells of column, arm reach and payload all upright."""
+    """Static sweep: 36 cells (incl. 0.15 kg) of column, reach and payload upright."""
     rows = []
     for column in (0.3, 0.6, 1.2):
         for mode in ('both_zero', 'both_reach', 'left_reach'):
-            for payload in (0.0, 0.25, 0.5):
+            for payload in (0.0, 0.15, 0.25, 0.5):
                 rows.append(_run_stability_cell(column, mode, payload, 0.0))
     print('\n[stability-envelope] static matrix (CoM margin to 3-wheel polygon):\n'
           + _format_envelope_table(rows), flush=True)
