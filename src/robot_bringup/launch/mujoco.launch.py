@@ -318,6 +318,13 @@ def generate_launch_description():
             'mjcf_path', default_value=DEFAULT_MJCF,
             description='Runtime path for the derived MJCF the sim loads.'),
         DeclareLaunchArgument(
+            'localization', default_value='ground_truth',
+            choices=['ground_truth', 'wheel_odom'],
+            description=(
+                'Localization source forwarded to robot_nav nav.launch.py '
+                '(#195): "ground_truth" (default) or "wheel_odom" (wheel '
+                'encoder dead reckoning without ground-truth body pose).')),
+        DeclareLaunchArgument(
             'nav', default_value='true',
             description=('Start the Nav2 localization layer (map + lifecycle '
                          'nodes). Set false for a consumer that wants only the '
@@ -381,6 +388,7 @@ def generate_launch_description():
             launch_arguments={
                 'world_state_path': LaunchConfiguration('world_state_path'),
                 'use_sim_time': use_sim_time,
+                'localization': LaunchConfiguration('localization'),
             }.items()),
         simulator,
         # Controllers only come up once the sim node is running (dfki-ric
