@@ -320,7 +320,7 @@ def test_set_gripper_close_verifies_measured_threshold_and_immediate_when_alread
     env['joints']['left_gripper'] = -1.4
 
     def _close_step(sec):
-        env['joints']['left_gripper'] = min(0.0, env['joints']['left_gripper'] + 0.5 * sec)
+        env['joints']['left_gripper'] = min(0.0, env['joints']['left_gripper'] + 1.0 * sec)
         env['clock'].sleep(sec)
 
     gw._spin_once = _close_step
