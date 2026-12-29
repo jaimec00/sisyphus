@@ -1544,3 +1544,81 @@ def test_close_slipped_past_contact_and_thin_axis_overtravel_window():
     # af3a30b failed lift in both nightlies 52619002181 / 52619010606).
     assert gs.CLOSE_OVERTRAVEL_RAD >= 0.04
     assert gs.CLOSE_SLIP_ESCAPE_RAD < gs.CLOSE_OVERTRAVEL_RAD
+
+
+def test_lift_slip_detected_on_jaw_closure_and_low_rise():
+    """Post-lift slip trigger fires on jaw past contact or low object rise."""
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    result = gs.GraspResult()
+    result.object_pose_after_close = (
+        (0.253, -0.253, 0.6527), (0.0, 0.0, 0.0, 1.0))
+
+    # Run 52623683571: jaw closed to -0.0583 vs contact -0.0785 during lift.
+    seq.contact_angle = -0.0785
+    seq.jaw_angle = lambda: -0.0583
+    seq.object_world_point = lambda: [0.253, -0.253, 0.715]
+    assert seq._lift_slip_detected(result) is True
+
+    # Healthy press: jaw stays near contact and object rose ~60 mm.
+    seq.contact_angle = -0.0813
+    seq.jaw_angle = lambda: -0.0769
+    seq.object_world_point = lambda: [0.253, -0.253, 0.713]
+    assert seq._lift_slip_detected(result) is False
+
+    # Part never rose (pads closed on air / slipped back to support).
+    seq.jaw_angle = lambda: -0.080
+    seq.object_world_point = lambda: [0.253, -0.253, 0.6527]
+    assert seq._lift_slip_detected(result) is True
+
+
+def test_recover_lift_slip_lowers_opens_realigns_and_recloses():
+    """Lift-slip recovery lowers to grasp height, opens, aligns, re-closes."""
+    from types import MethodType
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+    seq._spin = lambda s: None
+    state = {'pads_z': 0.735, 'jaws': [], 'align_calls': 0,
+             'closed': []}
+    seq.pad_midpoint_world = lambda: [0.253, -0.253, state['pads_z']]
+    seq.object_world_point = lambda: [0.253, -0.253, 0.700]
+    seq.set_jaw = lambda angle, repeat_s=0.0: state['jaws'].append(angle)
+    seq.grip_geometry = lambda: 'geom'
+
+    def _move(goal, **kwargs):
+        state['pads_z'] += goal[2] - state['pads_z']
+
+    seq._move_preserving_grip = _move
+
+    def _align(base_goal, flat_jaw_anchor=True):
+        state['align_calls'] += 1
+        return (0.252, -0.253, 0.667), [(0, 0.0)]
+
+    seq.align_pads_to_object = _align
+
+    def _measure_close():
+        state['closed'].append(True)
+        seq.contact_angle = -0.079
+        seq.contact_detected = True
+        seq.object_pose_after_close = (
+            (0.253, -0.253, 0.6527), (0.0, 0.0, 0.0, 1.0))
+        seq.relative_pose_after_close = None
+        return (0.165, 179.8)
+
+    seq._measure_close = _measure_close
+    result = gs.GraspResult()
+    result.object_pose_after_close = (
+        (0.253, -0.253, 0.6527), (0.0, 0.0, 0.0, 1.0))
+    base, origin = seq._recover_lift_slip(
+        result, (0.253, -0.253, 0.667), gs.GRASP_TARGET)
+    assert base == (0.252, -0.253, 0.667)
+    assert abs(origin[2] - 0.667) < 1e-6, origin
+    assert state['jaws'] == [gs.PRE_CLOSE_RAD]
+    assert state['align_calls'] == 1
+    assert state['closed'] == [True]
+    assert result.close == (-0.079, True)
+    names = [s[0] for s in result.stages]
+    assert 'lift_retry_lower_0' in names
+    assert 'lift_retry_align' in names
+    assert all(ok for _n, ok, _d in result.stages)

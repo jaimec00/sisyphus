@@ -316,6 +316,10 @@ LIFT_STOP_TOL_M = 0.012
 LIFT_MAX_LEGS = 8
 LIFT_STALL_LEGS = 2
 LIFT_MIN_LEG_PROGRESS_M = 0.002
+#: Post-lift object rise (m) below which the grasp is treated as slipped-out
+#: (retry trigger only; acceptance rise floor stays 0.03 m). Healthy lift gives
+#: ~0.06 m; a dropped/empty pinch gives ~0.0 m.
+LIFT_SLIP_MIN_RISE_M = 0.02
 #: Five 25 mm legs (125 mm requested): four legs measured 75-91 mm of world x
 #: travel and left the acceptance's 0.10 m displacement (measured from the
 #: fixture) marginal at 0.089-0.098 m. The extra leg buys the margin. M25 tried
@@ -1666,6 +1670,97 @@ class GraspSequencer:
                 break
         return history
 
+    def _lift_slip_detected(self, result):
+        """Return True when the pinch slipped/tilted during lift (retry trigger)."""
+        jaw = None
+        try:
+            jaw = float(self.jaw_angle())
+        except SequenceError:
+            jaw = None
+        contact = getattr(self, 'contact_angle', None)
+        if jaw is not None and _close_slipped_past_contact(contact, jaw):
+            self._log('lift slip: jaw %.4f closed > %.3f rad past contact %s'
+                      % (jaw, CLOSE_SLIP_ESCAPE_RAD, contact))
+            return True
+        if result.object_pose_after_close is None:
+            return False
+        try:
+            z_now = float(self.object_world_point()[2])
+        except SequenceError:
+            return False
+        rise = z_now - float(result.object_pose_after_close[0][2])
+        if rise < LIFT_SLIP_MIN_RISE_M:
+            self._log('lift slip: object rise %.4f m < %.3f m after lift'
+                      % (rise, LIFT_SLIP_MIN_RISE_M))
+            return True
+        return False
+
+    def _recover_lift_slip(self, result, lift_origin, base_goal, *,
+                           flat_jaw_anchor=True, prefix='lift_retry_'):
+        """Lower back to grasp height, reopen, re-align and re-close (once).
+
+        Called only after :meth:`_lift_slip_detected` fires following a lift.
+        Real contact throughout (no attach): pads lower to the measured grasp
+        height (opening clear first when the part is already back on its
+        support), jaws open to ``PRE_CLOSE_RAD`` so the part settles, the
+        alignment servo re-centres on the measured object, and
+        ``close_on_object`` re-pinches. Returns ``(base_goal, lift_origin)``
+        from the retry. Every acceptance bound is unchanged.
+        """
+        rise_now = None
+        if result.object_pose_after_close is not None:
+            try:
+                rise_now = (float(self.object_world_point()[2])
+                            - float(result.object_pose_after_close[0][2]))
+            except SequenceError:
+                rise_now = None
+        low_first = not (rise_now is not None
+                         and rise_now < LIFT_SLIP_MIN_RISE_M)
+        if not low_first:
+            # Part already slipped back to its support: open clear of it
+            # before descending the pads around it.
+            self._stage(result, prefix + 'open_before_lower',
+                        lambda: self.set_jaw(PRE_CLOSE_RAD))
+            self._spin(CLOSE_STEP_SETTLE_S)
+        target_z = float(lift_origin[2])
+        for index in range(LIFT_MAX_LEGS):
+            cur = self.pad_midpoint_world()
+            remaining = target_z - float(cur[2])
+            if remaining >= -LIFT_STOP_TOL_M:
+                self._log('lift-slip recovery lower reached after %d leg(s): '
+                          'pads z=%.5f target z=%.5f'
+                          % (index, cur[2], target_z))
+                break
+            step_z = max(remaining, -LIFT_LEG_STEP_M)
+            goal = _offset(cur, (0.0, 0.0, step_z))
+            self._stage(
+                result, prefix + 'lower_%d' % index,
+                lambda goal=goal: self._move_preserving_grip(
+                    goal,
+                    velocity_scaling=LIFT_VELOCITY_SCALING,
+                    acceleration_scaling=LIFT_ACCELERATION_SCALING))
+        if low_first:
+            self._stage(result, prefix + 'open',
+                        lambda: self.set_jaw(PRE_CLOSE_RAD))
+            self._spin(CLOSE_STEP_SETTLE_S)
+        self._spin(DWELL_S)
+        base_goal, result.alignment = self._stage(
+            result, prefix + 'align',
+            lambda: self.align_pads_to_object(
+                base_goal, flat_jaw_anchor=flat_jaw_anchor))
+        result.grip_geometry = self._stage(
+            result, prefix + 'measure_grip_geometry', self.grip_geometry)
+        self._stage(result, prefix + 'dwell', lambda: self._spin(DWELL_S))
+        result.relative_after_close = self._stage(
+            result, prefix + 'measure_after_close', self._measure_close)
+        result.relative_pose_after_close = self.relative_pose_after_close
+        result.object_pose_after_close = self.object_pose_after_close
+        result.close = (self.contact_angle, self.contact_detected)
+        new_origin = self._stage(
+            result, prefix + 'measure_lift_origin',
+            self.pad_midpoint_world)
+        return base_goal, new_origin
+
     def _move_preserving_grip(self, world_point, *, hold_ref_joints=None, **scaling):
         """Move to ``world_point`` *without* leaving the grasp's wrist branch.
 
@@ -2036,6 +2131,31 @@ class GraspSequencer:
                 acceleration_scaling=LIFT_ACCELERATION_SCALING)
             self._stage(result, 'trace_after_lift',
                         lambda: self._trace('after_lift'))
+            if self._lift_slip_detected(result):
+                self._log('lift slip detected on attempt 1; recovering once')
+                base, lift_origin = self._recover_lift_slip(
+                    result, lift_origin, base, flat_jaw_anchor=True)
+                self._verdict(
+                    result, 'jaws_stalled_on_part',
+                    lambda: (self.contact_angle, self.contact_detected),
+                    lambda value: (
+                        value[1] is not None,
+                        'jaw stalled at %.4f' % value[0]
+                        if value[1] is not None else
+                        'the jaw reached the commanded angle without stalling '
+                        '-- it closed on air (retry)'))
+                result.pad_bearing = self._verdict(
+                    result, 'pad_bearing',
+                    lambda: self.pad_bearing(result.grip_geometry),
+                    lambda value: (value[0], _describe(value)))
+                self._stage(result, 'settle', lambda: self._spin(
+                    PRE_LIFT_SETTLE_S))
+                self._lift_pads_by_height(
+                    result, LIFT_TARGET_RISE_M, lift_origin,
+                    velocity_scaling=LIFT_VELOCITY_SCALING,
+                    acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                self._stage(result, 'trace_after_lift',
+                            lambda: self._trace('after_lift'))
             self._carry_object_closed_loop(result)
             # RULING M26 (b): post-carry settle 1.0 -> 0.0 (time under load).
             self._stage(result, 'settle', lambda: self._spin(0.0))
