@@ -301,6 +301,19 @@ PRE_GRASP_OFFSET = (0.0, 0.0, 0.12)
 #: vs 3/4 pass for three 23 mm legs (drift 0.0038-0.0203 m). Three 23 mm
 #: legs kept.
 LIFT_STEPS = (0.023, 0.023, 0.023)
+#: Outer-loop vertical lift servo parameters. Keeping planner position
+#: tolerance at the node default (0.02 m) avoids micro-leg planner refusals
+#: (5/10 mm gates caused carry_1 status=3 aborts), while measuring achieved
+#: pad height after each small step corrects shortfalls without chaining
+#: blind assumptions: target pad height = origin + LIFT_TARGET_RISE_M, stop
+#: within LIFT_STOP_TOL_M (0.07 - 0.012 = 0.058 m minimum pad rise vs 0.03 m
+#: acceptance floor), bounded by LIFT_MAX_LEGS and LIFT_STALL_LEGS stalls.
+LIFT_TARGET_RISE_M = 0.07
+LIFT_LEG_STEP_M = 0.025
+LIFT_STOP_TOL_M = 0.012
+LIFT_MAX_LEGS = 8
+LIFT_STALL_LEGS = 2
+LIFT_MIN_LEG_PROGRESS_M = 0.002
 #: Five 25 mm legs (125 mm requested): four legs measured 75-91 mm of world x
 #: travel and left the acceptance's 0.10 m displacement (measured from the
 #: fixture) marginal at 0.089-0.098 m. The extra leg buys the margin. M25 tried
@@ -408,7 +421,7 @@ CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 #: the grip axis), so there is less wedge for the tilt to open. The alignment
 #: servo leaves this disabled (0): it corrects position and must stay free to
 #: re-orient.
-GRIP_ORIENTATION_HOLD_RAD = 0.08726646259971647  # 5 deg
+GRIP_ORIENTATION_HOLD_RAD = math.radians(10.0)  # 10 deg from anchor
 
 #: How long the pinch settles before the arm moves (R2(b)).
 #: RULING M26 (a): 2.0 -> 0.3. The close walk ends with its own 0.12 s step
@@ -870,6 +883,7 @@ class GraspResult:
     def __init__(self):
         """Start with an empty audit trail and no measurements."""
         self.stages = []
+        self.stage_durations = {}
         self.relative_after_close = None
         self.relative_after_carry = None
         #: The full ``eef <- part`` 4x4 transforms those two tuples summarize;
@@ -962,6 +976,7 @@ class GraspSequencer:
         self._side = side
         self._object_id = object_id
         self._goal_link = '%s_gripper_base_link' % side
+        self._hold_ref_joints = None
         self._log = log or (lambda message: node.get_logger().info(message))
         self._clients = {}
 
@@ -1007,14 +1022,17 @@ class GraspSequencer:
                                     % client.srv_name)
         future = client.call_async(request)
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            self._spin(0.05)
-            if future.done():
-                result = future.result()
-                if result is None:
-                    raise SequenceError('%s returned no response'
-                                        % client.srv_name)
-                return result
+        # Check completion before sleeping and poll at 10 ms (was an
+        # unconditional 50 ms sleep before the first done() check, so every
+        # service round-trip cost >=50 ms while a pinch held its load).
+        while not future.done() and time.monotonic() < deadline:
+            self._spin(0.01)
+        if future.done():
+            result = future.result()
+            if result is None:
+                raise SequenceError('%s returned no response'
+                                    % client.srv_name)
+            return result
         raise SequenceError('%s timed out after %.0fs'
                             % (client.srv_name, timeout))
 
@@ -1030,6 +1048,8 @@ class GraspSequencer:
                 parameter.value.double_array_value = [float(v) for v in value]
             elif kind == ParameterType.PARAMETER_DOUBLE:
                 parameter.value.double_value = float(value)
+            elif kind == ParameterType.PARAMETER_BOOL:
+                parameter.value.bool_value = bool(value)
             elif kind == ParameterType.PARAMETER_INTEGER:
                 parameter.value.integer_value = int(value)
             elif kind == ParameterType.PARAMETER_STRING_ARRAY:
@@ -1101,7 +1121,11 @@ class GraspSequencer:
             # Orientation hold is off while aligning (see
             # GRIP_ORIENTATION_HOLD_RAD); the lift/carry turn it on.
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
+            'orientation_hold_ref_joints': (
+                ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+            'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, False),
         })
+        self._hold_ref_joints = None
 
     def clear_goal_constraints(self):
         """Restore ``cartesian_goal``'s default (unconstrained) search.
@@ -1124,12 +1148,16 @@ class GraspSequencer:
             'goal_offset': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
+            'orientation_hold_ref_joints': (
+                ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+            'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, False),
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER, 0),
             'max_velocity_scaling_factor': (
                 ParameterType.PARAMETER_DOUBLE, DEFAULT_VELOCITY_SCALING),
             'max_acceleration_scaling_factor': (
                 ParameterType.PARAMETER_DOUBLE, DEFAULT_ACCELERATION_SCALING),
         })
+        self._hold_ref_joints = None
 
     def exclude_from_planning_scene(self, object_id=None):
         """Ask the bridge to keep ``object_id`` out of MoveIt's scene (R3).
@@ -1218,24 +1246,27 @@ class GraspSequencer:
             % ('showed' if present else 'dropped', object_id,
                SCENE_CHANGE_TIMEOUT_S, last))
 
-    def set_jaw(self, right_angle, left_angle=None):
+    def set_jaw(self, right_angle, left_angle=None, *, repeat_s: float = 0.1):
         """Publish one ``[column_lift, left_gripper, right_gripper]`` command.
 
         ``column_lift`` is held at its current value (R8: the pinch must not move
-        the column), read from ``/joint_states``. The left jaw keeps the angle it
-        was told last, or 0 on the first call -- it belongs to the other arm and
-        this capability never moves it.
+        the column), read from ``/joint_states``. With ``repeat_s > 0`` (default
+        0.1 s) publishes 3 times separated by ``repeat_s`` seconds of spin for
+        non-latched controller startup. With ``repeat_s=0`` streams 2 back-to-back
+        samples with no inter-spin so fine close loops run smoothly (#162).
         """
         self._wait_for_column_lift()
         message = Float64MultiArray()
         message.data = [float(self._column_lift),
                         float(0.0 if left_angle is None else left_angle),
                         float(right_angle)]
-        # Publish a few times: the controller is not latched, and a single sample
-        # can be lost while the controller manager is switching.
-        for _ in range(3):
+        if float(repeat_s) > 0.0:
+            for _ in range(3):
+                self._command_pub.publish(message)
+                self._spin(float(repeat_s))
+        else:
             self._command_pub.publish(message)
-            self._spin(0.1)
+            self._command_pub.publish(message)
         self._log('jaw command [column_lift, left, right] = %s'
                   % [round(v, 4) for v in message.data])
         return tuple(message.data)
@@ -1477,6 +1508,49 @@ class GraspSequencer:
                       % (tuple(round(float(v), 4) for v in world_point), exc))
             return self.move_to(tuple(world_point), **scaling)
 
+    def _lift_pads_by_height(self, result, target_rise_m, lift_origin, *,
+                             velocity_scaling, acceleration_scaling):
+        """Lift pads to ``lift_origin[2] + target_rise_m`` in measured outer loop.
+
+        Each leg commands a small bounded step from current measured pads
+        (stays inside smooth local planner basin and default goal tolerance),
+        and the outer loop measures achieved pad height after each leg so a
+        partially executed leg is compensated by the next rather than
+        forgotten. Terminates cleanly on target height within ``LIFT_STOP_TOL_M``,
+        after ``LIFT_MAX_LEGS`` legs, or after ``LIFT_STALL_LEGS`` consecutive
+        legs with less than ``LIFT_MIN_LEG_PROGRESS_M`` progress. Stage labels
+        stay ``lift_0``, ``lift_1``, ... (contiguous from 0 for feedback).
+        Returns ``[(index, vertical_progress_m), ...]`` history.
+        """
+        target_z = float(lift_origin[2]) + float(target_rise_m)
+        stalls = 0
+        history = []
+        for index in range(LIFT_MAX_LEGS):
+            cur = self.pad_midpoint_world()
+            remaining = target_z - float(cur[2])
+            if remaining <= LIFT_STOP_TOL_M:
+                self._log('lift target reached after %d leg(s): pads z=%.5f '
+                          'target z=%.5f' % (index, cur[2], target_z))
+                break
+            step_z = min(remaining, LIFT_LEG_STEP_M)
+            goal = _offset(cur, (0.0, 0.0, step_z))
+            before_z = float(cur[2])
+            self._stage(
+                result, 'lift_%d' % index,
+                lambda goal=goal: self._move_preserving_grip(
+                    goal, velocity_scaling=velocity_scaling,
+                    acceleration_scaling=acceleration_scaling))
+            after_z = float(self.pad_midpoint_world()[2])
+            progress = after_z - before_z
+            history.append((index, progress))
+            stalls = stalls + 1 if progress < LIFT_MIN_LEG_PROGRESS_M else 0
+            if stalls >= LIFT_STALL_LEGS:
+                self._log('lift stop after %d leg(s): no vertical progress '
+                          '(pads z=%.5f target z=%.5f)'
+                          % (index + 1, after_z, target_z))
+                break
+        return history
+
     def _move_preserving_grip(self, world_point, **scaling):
         """Move to ``world_point`` *without* leaving the grasp's wrist branch.
 
@@ -1507,11 +1581,21 @@ class GraspSequencer:
         except SequenceError as exc:
             self._log('no arm joint vector to seed the grip-preserving move '
                       'with (%s); using the global grid' % exc)
+        # Capture the orientation anchor ONCE (first lift leg): later legs
+        # still descend from their current joint seed for smooth position
+        # steps, but may not rotate the tool more than GRIP_ORIENTATION_HOLD_RAD
+        # from this fixed grasp orientation (stops 5-deg-per-leg random walk).
+        if self._hold_ref_joints is None and seed:
+            self._hold_ref_joints = [float(v) for v in seed]
         values = {
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE,
                                      GRIP_ORIENTATION_HOLD_RAD),
             'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY,
                             [float(v) for v in seed]),
+            'orientation_hold_ref_joints': (
+                ParameterType.PARAMETER_DOUBLE_ARRAY,
+                list(self._hold_ref_joints or [])),
+            'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, True),
         }
         if scaling.get('velocity_scaling') is not None:
             values['max_velocity_scaling_factor'] = (
@@ -1529,23 +1613,10 @@ class GraspSequencer:
         response = self.move_to_world(world_point)
         self._log('grip-preserving move timing: params %.2fs move %.2fs'
                   % (t_params - t_start, time.monotonic() - t_params))
-        try:
-            pads = self.pad_midpoint_world()
-            obj = self.object_world_point()
-            geometry = self.grip_geometry()
-            self._log('grip-preserving move done (%s): pads=%s obj=%s '
-                      'obj-pads=%s jaw=%.4f axis=%s'
-                      % (response.message,
-                         tuple(round(float(v), 5) for v in pads),
-                         tuple(round(float(v), 5) for v in obj),
-                         tuple(round(float(obj[i] - pads[i]), 5)
-                               for i in range(3)),
-                         self.jaw_angle(),
-                         tuple(round(float(v), 4)
-                               for v in geometry.jaw_axis)))
-        except SequenceError as exc:
-            self._log('grip-preserving move done (%s); pads unavailable (%s)'
-                      % (response.message, exc))
+        # No sim-body queries in per-leg logging: each GetBodyState round
+        # trip parks the loaded pinch between legs and feeds time-driven
+        # slip (#162, M22). Callers measure authoritative positions outside.
+        self._log('grip-preserving move done (%s)' % response.message)
         return response
 
     def align_pads_to_object(self, base_goal, jaw_angle=None, *, object_id=None,
@@ -1750,7 +1821,8 @@ class GraspSequencer:
             # that rode over the top face presses nothing, and the lift then
             # leaves the part on its support.
             result.pad_bearing = self._verdict(
-                result, 'pad_bearing', self.pad_bearing,
+                result, 'pad_bearing',
+                lambda: self.pad_bearing(result.grip_geometry),
                 lambda value: (value[0], _describe(value)))
             self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
             # The lift/carry offsets are measured from where the fingers
@@ -1765,7 +1837,8 @@ class GraspSequencer:
             # about.
             # The lift's origin is recorded for the audit trail; the legs then
             # re-measure, so no goal is accumulated from it (see LIFT_STEPS).
-            self._stage(result, 'measure_lift_origin', self.pad_midpoint_world)
+            lift_origin = self._stage(
+                result, 'measure_lift_origin', self.pad_midpoint_world)
             #: Each leg is measured from where the pads *are*, not accumulated
             #: from one origin. Measured (issue #155, RULING M20 run): a 17 mm
             #: leg delivered 14 mm, so by the last leg the goal was 14 mm above
@@ -1784,13 +1857,10 @@ class GraspSequencer:
             # whose winner tilts the wrist 12 deg and wedges the part out. Short
             # legs keep every goal inside the local reach of the hold, so the
             # pads stay parallel for the whole lift (measured, resume-7).
-            for index, height in enumerate(LIFT_STEPS):
-                self._stage(
-                    result, 'lift_%d' % index,
-                    lambda height=height: self._move_preserving_grip(
-                        _offset(self.pad_midpoint_world(), (0.0, 0.0, height)),
-                        velocity_scaling=LIFT_VELOCITY_SCALING,
-                        acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            self._lift_pads_by_height(
+                result, LIFT_TARGET_RISE_M, lift_origin,
+                velocity_scaling=LIFT_VELOCITY_SCALING,
+                acceleration_scaling=LIFT_ACCELERATION_SCALING)
             self._stage(result, 'trace_after_lift',
                         lambda: self._trace('after_lift'))
             for index, x_step in enumerate(CARRY_STEPS):
@@ -1848,16 +1918,22 @@ class GraspSequencer:
         angle = (self.jaw_angle() if start_angle is None
                  else float(start_angle))
         contact = None
+        fine_mode = False
         for step, limit in ((CLOSE_COARSE_STEP_RAD, CLOSE_PRECONTACT_RAD),
                             (CLOSE_FINE_STEP_RAD, 0.0)):
             if contact is not None or angle >= limit:
                 continue
+            fine_mode = (step == CLOSE_FINE_STEP_RAD)
+            n_step = 0
             while angle < limit:
                 angle = min(limit, angle + step)
-                self.set_jaw(angle)
+                n_step += 1
+                self.set_jaw(angle, repeat_s=0.0 if fine_mode else 0.1)
                 self._spin(CLOSE_STEP_SETTLE_S)
                 actual = self.jaw_angle()
-                self._close_step(angle, actual)
+                if (not fine_mode or n_step % 3 == 0
+                        or angle - actual >= CLOSE_TRACK_ERROR_RAD):
+                    self._close_step(angle, actual)
                 if angle - actual >= CLOSE_TRACK_ERROR_RAD:
                     contact = actual
                     break
@@ -1869,7 +1945,7 @@ class GraspSequencer:
             target = min(contact + CLOSE_OVERTRAVEL_RAD, CLOSE_MAX_CLOSE_RAD)
             for fraction in CLOSE_OVERTRAVEL_RAMP:
                 press = contact + (target - contact) * fraction
-                self.set_jaw(press)
+                self.set_jaw(press, repeat_s=0.0)
                 self._spin(CLOSE_STEP_SETTLE_S)
                 self._close_step(press, self.jaw_angle())
         self._spin(DWELL_S)
@@ -1906,33 +1982,27 @@ class GraspSequencer:
         return out
 
     def _close_step(self, commanded, actual):
-        """Log one close step's pads/object/base (the close's play-by-play).
+        """Log close-step jaw lag and pad/object offset with minimal queries.
 
-        The close is where a pinch is won or lost, and the sim is the only place
-        that shows *how*: the jaw lag says how hard the pads are pressing (its
-        absence says they are on air), and the pads-vs-object offset says whether
-        the part is still between them or has been shoved out of the fingers.
-        Emitted per step -- ~35 lines -- so a failing grasp carries the order in
-        which it came apart.
+        Close walk runs ~35 fine steps under growing load: keep diagnostics to
+        3 GetBodyState reads (jaws once shared for ``pads`` + object) instead of
+        6 duplicate body reads plus base per step so the close itself takes
+        seconds less of stationary contact creep (#162).
         """
         try:
-            pads = self.pad_midpoint_world()
+            upper = self._sim_body_pose(UPPER_JAW_BODY % self._side)
+            lower = self._sim_body_pose(LOWER_JAW_BODY % self._side)
             object_point = self.object_world_point()
-            base = self.base_world_pose()
-            tips = self._pad_lowest_corners()
         except SequenceError as exc:
             self._log('close step cmd=%.4f jaw=%.4f unavailable (%s)'
                       % (commanded, actual, exc))
             return
+        pads = pad_midpoint(upper, lower, 0.0)
         offset = tuple(float(object_point[i] - pads[i]) for i in range(3))
-        self._log('close step cmd=%.4f jaw=%.4f lag=%.4f pads=%s obj-pads=%s '
-                  'base=%s yaw=%.2f tilt=%.1f deg tip_low=%s'
+        self._log('close step cmd=%.4f jaw=%.4f lag=%.4f pads=%s obj-pads=%s'
                   % (commanded, actual, commanded - actual,
                      tuple(round(float(v), 4) for v in pads),
-                     tuple(round(float(v), 4) for v in offset),
-                     tuple(round(float(v), 4) for v in base[0]),
-                     _yaw_deg(base[1]), _tilt_deg(base[1]),
-                     tuple(round(tip, 4) for _, tip in tips)))
+                     tuple(round(float(v), 4) for v in offset)))
 
     def _trace(self, label):
         """Log the sim's pads/object/base at one moment (diagnostics, R7).
@@ -1944,11 +2014,13 @@ class GraspSequencer:
         run carries its own evidence instead of a hypothesis.
         """
         try:
-            pads = self.pad_midpoint_world()
+            jaw = self.jaw_angle()
+            # Share one jaw snapshot (2 body queries) for midpoint and axis
+            # instead of querying both jaws twice (was 4 queries + obj + base).
+            geometry = self.grip_geometry(jaw_angle=jaw)
+            pads = geometry.midpoint
             object_point = self.object_world_point()
             base = self.base_world_pose()
-            jaw = self.jaw_angle()
-            geometry = self.grip_geometry()
         except SequenceError as exc:
             self._log('trace %s unavailable (%s)' % (label, exc))
             return
@@ -2066,13 +2138,20 @@ class GraspSequencer:
         return value
 
     def _stage(self, result, name, action):
-        """Run one stage, recording ``(name, ok, detail)`` and its value."""
+        """Run one stage, recording ``(name, ok, detail)``, timing and value."""
+        t0 = time.monotonic()
         try:
             value = action()
         except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+            durations = getattr(result, 'stage_durations', None)
+            if isinstance(durations, dict):
+                durations[name] = time.monotonic() - t0
             result.stages.append((name, False, str(exc)))
             self._log('stage %s FAILED: %s' % (name, exc))
             raise SequenceError('stage %r failed: %s' % (name, exc))
+        durations = getattr(result, 'stage_durations', None)
+        if isinstance(durations, dict):
+            durations[name] = time.monotonic() - t0
         result.stages.append((name, True, _describe(value)))
         return value
 
@@ -2081,6 +2160,21 @@ class GraspSequencer:
         result.object_pose_after_close = self.object_pose_after_close
         result.object_pose_after_carry = self.object_pose_after_carry
         return result
+
+
+def stage_timing_summary(result):
+    """Return compact ``stage=wall_seconds`` audit summary in stage order."""
+    durations = getattr(result, 'stage_durations', None)
+    if not isinstance(durations, dict) or not durations:
+        return '(no stage timings recorded)'
+    seen = []
+    for name, _ok, _detail in getattr(result, 'stages', ()):
+        if name in durations and name not in seen:
+            seen.append(name)
+    for name in durations:
+        if name not in seen:
+            seen.append(name)
+    return ' '.join('%s=%.2fs' % (name, durations[name]) for name in seen)
 
 
 def _offset(base, offset):
@@ -2149,7 +2243,8 @@ class GraspSequencerNode(Node):
             self._executor.add_node(self)
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            self._executor.spin_once(timeout_sec=0.05)
+            remaining = max(1e-4, deadline - time.monotonic())
+            self._executor.spin_once(timeout_sec=min(0.01, remaining))
 
     def _on_command(self, message):
         text = (message.data or '').strip().lower()

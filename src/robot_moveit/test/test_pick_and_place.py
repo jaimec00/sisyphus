@@ -398,6 +398,7 @@ def observation(stack):
            if any(token in line for token in (
                'pick base goal', 'verdict ', 'trace after_', 'carry stop',
                'carry reached', 'lower stop', 'partial release',
+               'stage wall times', 'grip-preserving move timing',
                'place settle'))]
     print('[i149-prc] sequence evidence:\n' + '\n'.join(key[-24:]))
     if not record['result'].success:
@@ -536,12 +537,16 @@ def test_carry_tracking_is_measured_from_the_sim(observation):
     reference = _relative_delta(np.eye(4), first_relative)
     max_drift_m = 0.0
     max_drift_deg = 0.0
-    for _, object_pose, gripper_pose in lifted:
+    drift_trace = []
+    for elapsed_s, object_pose, gripper_pose in lifted:
         relative = (np.linalg.inv(_pose_matrix(gripper_pose))
                     @ _pose_matrix(object_pose))
         delta_m, delta_deg = _relative_delta(first_relative, relative)
         max_drift_m = max(max_drift_m, delta_m)
         max_drift_deg = max(max_drift_deg, delta_deg)
+        drift_trace.append((round(float(elapsed_s), 2),
+                           round(float(object_pose[0][2]), 4),
+                           round(float(delta_m), 4)))
     final_position = observation['final_object'][0]
     displacement = math.dist(final_position, start_pose[0])
     print('[i149-prc] independent carry: rise %.4f m, displacement %.4f m, '
@@ -553,7 +558,8 @@ def test_carry_tracking_is_measured_from_the_sim(observation):
         'the object only rose %.4f m (need >= %.2f m)' % (rise, MIN_CARRY_RISE_M))
     assert max_drift_m <= MAX_CARRY_DRIFT_M, (
         'the object drifted %.4f m in the gripper frame while lifted (limit '
-        '%.3f m)' % (max_drift_m, MAX_CARRY_DRIFT_M))
+        '%.3f m); lifted_n=%d trace[(t_s,z_m,drift_m)]=%s'
+        % (max_drift_m, MAX_CARRY_DRIFT_M, len(lifted), drift_trace))
     assert max_drift_deg <= MAX_CARRY_DRIFT_DEG, (
         'the object rotated %.1f deg in the gripper frame while lifted (limit '
         '%.0f deg)' % (max_drift_deg, MAX_CARRY_DRIFT_DEG))
@@ -972,6 +978,43 @@ def test_pose_conversion_round_trips_through_the_action_message():
     assert normalized == ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0))
 
 
+def test_carry_to_stops_within_goal_reach_tolerance_without_tail_grinding():
+    """Closed-loop carry stops within 12 mm stop band instead of chasing 2 mm."""
+    from types import MethodType
+
+    seq = object.__new__(pp.PickAndPlaceSequencer)
+    seq._log = lambda *args, **kwargs: None
+    seq._carry_history = []
+    state = {'x': 0.0, 'y': 0.0}
+    target = (0.125, 0.0)
+
+    def _pad_mid():
+        return (state['x'], state['y'], 0.66)
+
+    def _move(goal, **kwargs):
+        cur = _pad_mid()
+        state['x'] = cur[0] + 0.8 * (goal[0] - cur[0])
+        state['y'] = cur[1] + 0.8 * (goal[1] - cur[1])
+        return 'moved'
+
+    seq.object_world_point = lambda: (state['x'], state['y'], 0.66)
+    seq.pad_midpoint_world = _pad_mid
+    seq._move_preserving_grip = _move
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+
+    result = pp.PickAndPlaceResult()
+    seq._carry_to(result, target)
+
+    residual = math.hypot(state['x'] - target[0], state['y'] - target[1])
+    carry_stages = [s[0] for s in result.stages if s[0].startswith('carry_')]
+    assert 0.0 < residual <= pp.CARRY_GOAL_REACH_TOL_M + 1e-9, (
+        'carry stopped outside its own stop band: residual %.5f m (legs %r)'
+        % (residual, carry_stages))
+    assert len(carry_stages) < pp.CARRY_MAX_LEGS
+    indices = [int(n.split('_')[1]) for n in carry_stages]
+    assert indices == list(range(len(indices)))
+
+
 def test_sync_object_pose_to_world_writes_measured_pose_via_service():
     """Sends measured pose to update_object_pose and returns it on success."""
     from types import SimpleNamespace
@@ -1021,3 +1064,70 @@ def test_sync_object_pose_to_world_refusal_raises_sequence_error():
 
     with pytest.raises(gs.SequenceError, match='store refused write'):
         seq.sync_object_pose_to_world()
+
+
+def _lower_fake_seq(obj_pos, exc_to_raise=None, calls=None):
+    import types
+    seq = object.__new__(pp.PickAndPlaceSequencer)
+    seq._lower_history = []
+    seq._log = lambda *a, **k: None
+    seq._feedback = lambda *a, **k: None
+    seq.object_world_point = lambda: tuple(obj_pos)
+    seq.pad_midpoint_world = lambda: (obj_pos[0], obj_pos[1], obj_pos[2] + 0.03)
+    support_top = 0.64273
+    seq._pad_lowest_corners = (
+        lambda: [(0.7, support_top + pp.TIP_SUPPORT_CLEARANCE_M + 0.03)] * 2)
+    made_calls = [] if calls is None else calls
+
+    def _move(goal, **kw):
+        made_calls.append(tuple(goal))
+        if exc_to_raise is not None:
+            raise exc_to_raise
+
+    seq._move_preserving_grip = _move
+    seq._stage = types.MethodType(pp.PickAndPlaceSequencer._stage, seq)
+    return seq, made_calls
+
+
+def test_lower_start_collision_already_at_target_releases_cleanly():
+    """Near-target support margin refusal stops lowering without failed stage."""
+    exc = gs.SequenceError(
+        'goal (0.135, -0.25, 0.674) failed: status=2 plan rejected: '
+        'start state in collision (error_code=-10, contacts=0)')
+    target_xy = (0.150, -0.25578)
+    # Measured like iter 10: XY err ~13 mm (<20), dz ~4 mm (<15) -> 3D <25 mm.
+    seq, calls = _lower_fake_seq((0.1625, -0.2511, 0.67175), exc)
+    result = pp.PickAndPlaceResult()
+    target_pos = (0.150, -0.25578, 0.66773)
+    pp.PickAndPlaceSequencer._lower_to(
+        seq, result, target_xy, target_pos[2] + pp.PLACE_CLEARANCE_M, 0.64273)
+
+    assert len(calls) == 1  # stopped right after first handled refusal
+    assert result.stages, 'stage must still be recorded in audit trail'
+    assert all(ok for _n, ok, _d in result.stages), result.stages
+    assert result.failures == []  # no failed stage poisons action verdict
+    assert result.stages[-1][0] == 'lower_0'
+
+
+def test_lower_start_collision_far_or_non_collision_error_fails_closed():
+    """Refusals not matching the safe window (or other errors) still fail."""
+    target_xy = (0.150, -0.25578)
+    target_pos = (0.150, -0.25578, 0.66773)
+    floor_z = target_pos[2] + pp.PLACE_CLEARANCE_M
+    sup = 0.64273
+
+    # 1) start collision but object 10 cm off target -> must re-raise & fail.
+    exc = gs.SequenceError('goal failed: status=2 start state in collision')
+    seq, calls = _lower_fake_seq((0.25, -0.25578, 0.70), exc)
+    r1 = pp.PickAndPlaceResult()
+    with pytest.raises(gs.SequenceError):
+        pp.PickAndPlaceSequencer._lower_to(seq, r1, target_xy, floor_z, sup)
+    assert len(calls) == 1 and r1.failures  # failed stage recorded
+
+    # 2) non-collision planning failure near target -> must re-raise too.
+    exc2 = gs.SequenceError('goal failed: status=3 plan failed: timeout')
+    seq2, calls2 = _lower_fake_seq((0.160, -0.252, 0.671), exc2)
+    r2 = pp.PickAndPlaceResult()
+    with pytest.raises(gs.SequenceError):
+        pp.PickAndPlaceSequencer._lower_to(seq2, r2, target_xy, floor_z, sup)
+    assert len(calls2) == 1 and r2.failures
