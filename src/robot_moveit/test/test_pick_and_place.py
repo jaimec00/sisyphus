@@ -409,6 +409,12 @@ def observation(stack):
                            'close step', 'alignment ', 'settle'))]
         print('[i149-prc] stack log (filtered tail):\n'
               + '\n'.join(interesting[-200:]))
+    record['trace_lines'] = [
+        line.split('] ', 1)[-1].strip()[:170]
+        for line in lines
+        if any(tok in line for tok in (
+            'trace after_', 'jaw close:', 'measured grip geometry',
+            'lower stop', 'pre-release object'))][-10:]
     return record
 
 
@@ -470,9 +476,10 @@ def test_placed_object_is_at_the_target_pose_in_the_sim(observation):
              upright, orientation, height_error))
     assert position_error <= PLACE_TOLERANCE_M, (
         'the placed object is %.4f m from the target (limit %.3f m); pose %r; '
-        'recent feedback: %r'
+        'recent feedback: %r; trace_log: %r'
         % (position_error, PLACE_TOLERANCE_M, final_pose,
-           [(s, str(d)[:120]) for s, d in observation['feedback'][-25:]]))
+           [(s, str(d)[:90]) for s, d in observation['feedback'][-12:]],
+           observation.get('trace_lines', [])))
     assert upright <= UPRIGHT_TOLERANCE_DEG, (
         'the placed object is %.1f deg off upright (limit %.0f deg)'
         % (upright, UPRIGHT_TOLERANCE_DEG))
@@ -1401,11 +1408,29 @@ def test_carry_measurement_method_present_on_sequencer():
     assert pp.CARRY_MICRO_STEP_M == pytest.approx(0.018)
 
 
-def test_pick_and_place_sequence_calls_align_with_flat_jaw_anchor_false(monkeypatch):
-    """Pin pick_and_place opting out of flat_jaw_anchor so lift-seed hold anchor is used."""
+def test_pick_and_place_uses_proven_grasp_holds_flat_anchor_and_yaw_ramp():
+    """Pin 14/14 grasp_holds align anchor plus bounded horizontal yaw ramp."""
     import inspect
     src = inspect.getsource(pp.PickAndPlaceSequencer.pick_and_place)
-    assert 'flat_jaw_anchor=False' in src
+    assert 'self.align_pads_to_object(GRASP_TARGET, flat_jaw_anchor=True)' in src
+    assert gs.GRIP_REFERENCE_JOINTS == (0.26, 1.025, 1.727, -0.527, -0.021)
+    assert pp.PLACE_ANCHOR_YAW_RAMP_LEGS >= 1
+    # Every ramp step changes anchor yaw by <= 4 deg (well inside 10 deg cone):
+    per_step = abs(pp.PLACE_ANCHOR_YAW_RAD) / pp.PLACE_ANCHOR_YAW_RAMP_LEGS
+    assert per_step <= math.radians(4.0)
+
+
+def test_yaw_rotated_anchor_joints_pure_closed_form():
+    """Pure q0 shift helper preserves q1..q4 and subtracts psi from q0."""
+    psi = math.radians(-17.0)
+    out = pp.yaw_rotated_anchor_joints(psi)
+    assert len(out) == 5
+    assert out[0] == pytest.approx(gs.GRIP_REFERENCE_JOINTS[0] - psi)
+    assert out[1:] == pytest.approx(gs.GRIP_REFERENCE_JOINTS[1:])
+    assert all(isinstance(v, float) for v in out)
+    custom = pp.yaw_rotated_anchor_joints(0.0, base_joints=(0.5, 1.0, 1.5, -0.4, 0.1))
+    assert custom == (0.5, 1.0, 1.5, -0.4, 0.1)
+    assert custom[0] != pytest.approx(out[0])
 
 
 def test_lower_uses_measured_prelift_rest_height_for_floor_when_available():

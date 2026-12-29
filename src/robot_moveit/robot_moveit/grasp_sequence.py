@@ -1624,7 +1624,7 @@ class GraspSequencer:
                 break
         return history
 
-    def _move_preserving_grip(self, world_point, **scaling):
+    def _move_preserving_grip(self, world_point, *, hold_ref_joints=None, **scaling):
         """Move to ``world_point`` *without* leaving the grasp's wrist branch.
 
         The lift and carry goals are only a few centimetres from the grasp,
@@ -1660,6 +1660,8 @@ class GraspSequencer:
         # from this fixed grasp orientation (stops 5-deg-per-leg random walk).
         if self._hold_ref_joints is None and seed:
             self._hold_ref_joints = [float(v) for v in seed]
+        active_ref = (list(hold_ref_joints) if hold_ref_joints is not None
+                      else self._hold_ref_joints)
         values = {
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE,
                                      GRIP_ORIENTATION_HOLD_RAD),
@@ -1667,7 +1669,7 @@ class GraspSequencer:
                             [float(v) for v in seed]),
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY,
-                list(self._hold_ref_joints or [])),
+                list(active_ref or [])),
             'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, True),
         }
         if scaling.get('velocity_scaling') is not None:
@@ -1695,7 +1697,8 @@ class GraspSequencer:
 
     def align_pads_to_object(self, base_goal, jaw_angle=None, *, object_id=None,
                              tolerance_m=None, max_iterations=None,
-                             settle_s=None, flat_jaw_anchor=True):
+                             settle_s=None, flat_jaw_anchor=True,
+                             hold_ref_joints=None):
         """Servo the pads onto the object's centre, measured from the sim (R5).
 
         A friction pinch needs the two 20 mm pads centred on a 50 mm part to a
@@ -1726,6 +1729,11 @@ class GraspSequencer:
         cycle ending with -11 mm goal-y windup and skewed jaws). Local 6D
         never falls back to the global grid on ``prefer_local=True``.
 
+        ``hold_ref_joints`` (optional keyword-only) overrides
+        ``GRIP_REFERENCE_JOINTS`` as the orientation-hold reference joint vector
+        when ``flat_jaw_anchor=True``; ``None`` (default) keeps
+        ``GRIP_REFERENCE_JOINTS`` unchanged.
+
         ``ALIGN_TOLERANCE_M`` (0.005 m), gain, iteration budget and every
         acceptance bound are unchanged. Returns ``(goal, history)`` where
         ``history`` stays ``[(index, error_norm), ...]``.
@@ -1741,7 +1749,11 @@ class GraspSequencer:
         best = None
         flat_jaw = (bool(flat_jaw_anchor)
                     and getattr(self, '_side', 'right') == 'right')
-        hold_joints = list(GRIP_REFERENCE_JOINTS) if flat_jaw else []
+        hold_joints = []
+        if flat_jaw:
+            ref_j = (GRIP_REFERENCE_JOINTS if hold_ref_joints is None
+                     else hold_ref_joints)
+            hold_joints = list(ref_j)
         if flat_jaw:
             seed0 = []
             try:
@@ -2004,7 +2016,8 @@ class GraspSequencer:
                 result.stages.append(('cleanup', False, str(exc)))
         return result
 
-    def _carry_leg_once(self, result, index, goal, delta_x):
+    def _carry_leg_once(self, result, index, goal, delta_x,
+                        hold_ref_joints=None):
         """Execute one carry leg via ``_stage`` with clean local-IK-ceiling stop.
 
         On success records ``('carry_<index>', True, (obj_x, obj_y, obj_z,
@@ -2028,7 +2041,8 @@ class GraspSequencer:
         def _action():
             self._move_preserving_grip(
                 goal, velocity_scaling=LIFT_VELOCITY_SCALING,
-                acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                acceleration_scaling=LIFT_ACCELERATION_SCALING,
+                hold_ref_joints=hold_ref_joints)
             after_pt = self.object_world_point()
             return (float(after_pt[0]), float(after_pt[1]),
                     float(after_pt[2]), float(delta_x))
