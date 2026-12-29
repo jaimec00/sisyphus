@@ -27,6 +27,14 @@ ground_truth_odom:
     # TF broadcast rate for the ground-truth odom -> base_link transform.
     publish_rate: 50.0
 
+wheel_odom:
+  ros__parameters:
+    # Deployment-only CPU-stall window (s). DeadReckoner / WheelOdomNode library
+    # default max_dt_s stays 0.5 (and unit-pinned); launched wheel_odom integrates
+    # encoder deltas over 0.5-3.0 s CPU-stall intervals instead of re-anchoring
+    # and discarding ~45 deg of yaw on dropped spans under full-tier load.
+    max_dt_s: 3.0
+
 
 ekf_filter_node:
   ros__parameters:

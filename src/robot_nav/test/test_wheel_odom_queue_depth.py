@@ -131,3 +131,26 @@ def test_wheel_odom_logs_gap_reanchor_and_recovers_cleanly_on_isolated_context()
             node.destroy_node()
     finally:
         ctx.try_shutdown()
+
+
+def test_nav_yaml_deploys_stall_gap_window_without_changing_defaults():
+    """Launched wheel_odom integrates <=3 s stalls; library default stays 0.5 s."""
+    import os
+
+    from ament_index_python.packages import get_package_share_directory
+    import yaml
+
+    from robot_nav.odom_dead_reckoning import DeadReckoner
+
+    path = os.path.join(
+        get_package_share_directory('robot_nav'), 'params', 'nav.yaml')
+    assert os.path.isfile(path)
+    with open(path, encoding='utf-8') as handle:
+        data = yaml.safe_load(handle)
+    max_dt = data['wheel_odom']['ros__parameters']['max_dt_s']
+    assert float(max_dt) == 3.0 and 0.5 < float(max_dt) <= 5.0
+    # Library default and pinned re-anchor rule unchanged:
+    r = DeadReckoner()
+    assert r._max_dt_s == 0.5
+    assert r.step((0.0, 0.0, 0.0), 1.0) == (0.0, 0.0, 0.0)
+    assert r.step((0.1, 0.1, 0.1), 1.7) == (0.0, 0.0, 0.0)

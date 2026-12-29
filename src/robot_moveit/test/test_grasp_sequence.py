@@ -1401,3 +1401,22 @@ def test_align_flat_jaw_anchor_false_opt_out_keeps_hold_ref_none():
         if 'orientation_hold_ref_joints' in w:
             # Only refine_seed writes in loop; no flat-jaw hold ref batch set.
             assert w['orientation_hold_ref_joints'][1] == []
+
+
+def test_align_custom_hold_ref_joints_override_and_default_preserved():
+    """Custom hold_ref_joints reaches hold params; default stays GRIP_REFERENCE."""
+    anchor = (0.478, 1.025, 1.727, -0.447, -0.021)
+    seq, writes = _fake_flat_jaw_align_seq(side='right')
+    goal, history = seq.align_pads_to_object(
+        gs.GRASP_TARGET, hold_ref_joints=anchor)
+    assert history and history[-1][1] <= gs.ALIGN_TOLERANCE_M
+    assert seq._hold_ref_joints == list(anchor)
+    batches = [w for _n, w in writes if 'orientation_hold_ref_joints' in w]
+    assert batches[0]['orientation_hold_ref_joints'][1] == list(anchor)
+    assert batches[0]['orientation_hold_rad'][1] == gs.GRIP_ORIENTATION_HOLD_RAD
+
+    seq2, writes2 = _fake_flat_jaw_align_seq(side='right')
+    seq2.align_pads_to_object(gs.GRASP_TARGET)
+    assert seq2._hold_ref_joints == list(gs.GRIP_REFERENCE_JOINTS)
+    b2 = [w for _n, w in writes2 if 'orientation_hold_ref_joints' in w]
+    assert b2[0]['orientation_hold_ref_joints'][1] == list(gs.GRIP_REFERENCE_JOINTS)
