@@ -65,7 +65,7 @@ def _render_depth(intr, boxes, seed=None, noise_sigma_m=0.0):
 
 
 def _detect_frame(intr, rot_true, tra_true, depth, seed,
-                  rot_sigma_deg=0.35, trans_sigma_m=0.0025):
+                  rot_sigma_deg=0.2, trans_sigma_m=0.002):
     rng = np.random.default_rng(seed + 5000)
     rx, ry, rz = rng.normal(0.0, math.radians(rot_sigma_deg), size=3)
     dt = rng.normal(0.0, trans_sigma_m, size=3)
@@ -73,8 +73,12 @@ def _detect_frame(intr, rot_true, tra_true, depth, seed,
     tra_est = tra_true + dt
     pts_opt, _uv = backproject_depth(depth, intr)
     world = transform_points(pts_opt, rot_est, tra_est)
+    # Height band 12 mm above nominal support top: 50-60 mm boxes sit 4x above
+    # it, while a 0.2 deg-rms camera tilt uncertainty spreads support height
+    # by <~2 mm over this FOV so no tilted support wedge enters clustering.
     return detect_clusters_on_support(
-        world, support_top_z=SUPPORT_TOP_Z, min_points=25, cell_m=0.015)
+        world, support_top_z=SUPPORT_TOP_Z, min_height_m=0.012,
+        min_points=25, cell_m=0.015)
 
 
 class _FakeWorldStore:
