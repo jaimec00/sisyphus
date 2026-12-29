@@ -95,7 +95,8 @@ class Ros2Gateway:
                  gripper_command_topic: str = '/arm_gripper_position_controller/commands',
                  cmd_vel_topic: str = '/cmd_vel',
                  server_wait_s: float = 10.0,
-                 jaw_open_threshold_rad: float = -0.8) -> None:
+                 jaw_open_threshold_rad: float = -0.8,
+                 spin_once_fn=None) -> None:
         """Create cached service/action clients and command publishers."""
         self._node = node
         self._joints = joint_states_provider
@@ -103,6 +104,7 @@ class Ros2Gateway:
         self._sleep = sleep_fn
         self._mono = monotonic
         self._server_wait_s = float(server_wait_s)
+        self._spin_once_fn = spin_once_fn
         if not math.isfinite(float(jaw_open_threshold_rad)):
             raise ValueError('jaw_open_threshold_rad must be finite')
         self._jaw_open_threshold_rad = float(jaw_open_threshold_rad)
@@ -133,6 +135,9 @@ class Ros2Gateway:
             self._sleep(0.0)
 
     def _spin_once(self, timeout_sec: float) -> None:
+        if self._spin_once_fn is not None:
+            self._spin_once_fn(timeout_sec)
+            return
         from rclpy import spin_once
         spin_once(self._node, timeout_sec=timeout_sec)
 
@@ -335,7 +340,8 @@ class Ros2Gateway:
         return True, 'safe hold: zero cmd_vel and measured column/jaw hold published'
 
 
-def make_ros2_gateway(node, *, tf_lookup_frame, joint_states_provider) -> Ros2Gateway:
+def make_ros2_gateway(
+        node, *, tf_lookup_frame, joint_states_provider, spin_once_fn=None) -> Ros2Gateway:
     """Build a production ``Ros2Gateway`` using real ``rclpy`` client classes.
 
     ``tf_lookup_frame(target_frame) -> (x, y, z, qx, qy, qz, qw)`` and
@@ -362,4 +368,5 @@ def make_ros2_gateway(node, *, tf_lookup_frame, joint_states_provider) -> Ros2Ga
         action_client_factory=_action_factory,
         client_factory=_client_factory,
         publisher_factory=_pub_factory,
+        spin_once_fn=spin_once_fn,
     )

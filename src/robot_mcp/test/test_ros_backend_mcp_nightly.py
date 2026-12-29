@@ -224,8 +224,6 @@ def harness():
         from robot_moveit_ros_interfaces.action import PickAndPlace
         from rclpy.action import ActionClient
         from robot_nav_interfaces.action import NavigateToLocation
-        from rclpy.node import Node
-        from rclpy.parameter import Parameter
         from robot_ros_backend.runtime import RosBackendRuntime, make_ros_backend
 
         doc0 = h.world_document()
@@ -243,21 +241,20 @@ def harness():
             lambda: all(k in h.joints for k in
                         ('column_lift', 'left_gripper', 'right_gripper')),
             'measured joint_states for column and jaws')
-        # Build RosBackendRuntime on the SAME default rclpy context after global
-        # rclpy init on our domain env (rclpy.init already done below first).
-        import rclpy
-        if not rclpy.ok():
-            rclpy.init()
+        # Adopt harness node h.node (already on h.ctx on OUR domain and already
+        # receiving /joint_states), never rclpy's default context: other tests in
+        # robot_mcp's shared pytest process may have initialized default context
+        # on a different ROS_DOMAIN_ID (measured joint_states=[] for 90 s in
+        # run 52446613050). Both runtime and Ros2Gateway pump via h.executor so
+        # every spin hits h.ctx/h.node and never global-executor default context.
 
-        def _sim_node_factory():
-            # rclpy.node.Node takes parameter_overrides (not launch's parameters);
-            # use_sim_time=True so node clock and TF follow sim /clock.
-            return Node(
-                'robot_mcp_ros_backend',
-                parameter_overrides=[Parameter('use_sim_time', value=True)])
+        def _pump_h_executor(timeout_sec: float) -> None:
+            h.executor.spin_once(timeout_sec=float(timeout_sec))
 
         runtime = RosBackendRuntime(
-            node_factory=_sim_node_factory, tf_timeout_s=5.0)
+            node=h.node,
+            spin_once_fn=lambda node, timeout_sec: _pump_h_executor(timeout_sec),
+            tf_timeout_s=5.0)
         h.runtime = runtime
         backend, _ = make_ros_backend(
             column_limits=(0.0, 0.45), grasp_place_enabled=False,
@@ -287,7 +284,6 @@ def harness():
                 warm_err = exc
                 warm_tb = traceback.format_exc()
                 h.spin_for(0.2)
-                rclpy.spin_once(runtime.node, timeout_sec=0.2)
         assert warm_err is None, (
             f'RosRobotBackend.get_observation never succeeded in warm-up: '
             f'{warm_err!r}\n{warm_tb}\nlaunch tail:\n{h.logs()[-5000:]}')

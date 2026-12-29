@@ -139,6 +139,16 @@ class RosBackendRuntime:
             self._spin_once(self._node, timeout_sec=0.0)
         return dict(self._joint_positions)
 
+    def pump_once(self, timeout_sec: float = 0.0) -> None:
+        """Pump this runtime's node for ``timeout_sec`` with its spin hook.
+
+        Used by ``Ros2Gateway`` so service/action waits spin the exact same
+        executor/context as runtime's TF and joint subscriptions (never
+        ``rclpy.spin_once``'s global default-context executor).
+        """
+        if not self._closed:
+            self._spin_once(self._node, timeout_sec=float(timeout_sec))
+
     def _lookup_once(self, target_frame: str, source_frame: str):
         st = self._tf_buffer.lookup_transform(
             target_frame, source_frame, _time_now_zero())
@@ -235,11 +245,18 @@ def make_ros_backend(*, column_limits=(0.0, 1.2),
     own_runtime = runtime is None
     rt = runtime if runtime is not None else RosBackendRuntime()
     try:
-        gw_factory = gateway_factory if gateway_factory is not None else make_ros2_gateway
-        gw = gw_factory(
-            rt.node,
-            tf_lookup_frame=rt.tf_lookup_frame,
-            joint_states_provider=rt.joint_states_provider)
+        if gateway_factory is not None:
+            # Injected factory keeps its legacy three-kwarg call signature.
+            gw = gateway_factory(
+                rt.node,
+                tf_lookup_frame=rt.tf_lookup_frame,
+                joint_states_provider=rt.joint_states_provider)
+        else:
+            gw = make_ros2_gateway(
+                rt.node,
+                tf_lookup_frame=rt.tf_lookup_frame,
+                joint_states_provider=rt.joint_states_provider,
+                spin_once_fn=rt.pump_once)
         backend = RosRobotBackend(
             gw,
             supported_sides=tuple(supported_sides),
