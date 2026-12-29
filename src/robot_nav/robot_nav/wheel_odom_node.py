@@ -37,13 +37,18 @@ BASE_FRAME = 'base_link'
 class WheelOdomNode(Node):
     """Integrate measured wheel joint positions into odometry TF and topic."""
 
-    def __init__(self) -> None:
-        """Declare parameters, create odometry publisher and joint subscription."""
-        super().__init__('wheel_odom')
+    def __init__(self, **node_kwargs) -> None:
+        """Declare parameters, create odometry publisher and joint subscription.
+
+        ``**node_kwargs`` forwards ``context`` / ``parameter_overrides`` to
+        ``rclpy.Node`` so graph-free tests can inject isolated contexts.
+        """
+        super().__init__('wheel_odom', **node_kwargs)
         self.declare_parameter('odom_frame', ODOM_FRAME)
         self.declare_parameter('base_frame', BASE_FRAME)
         self.declare_parameter('joint_state_topic', '/joint_states')
         self.declare_parameter('odom_topic', ODOM_TOPIC)
+        self.declare_parameter('publish_tf', True)
         self.declare_parameter('max_dt_s', 0.5)
         self.declare_parameter('max_wheel_dq_rad', 25.0)
 
@@ -53,6 +58,7 @@ class WheelOdomNode(Node):
         odom_topic = str(self.get_parameter('odom_topic').value)
         self._odom_frame = odom_frame
         self._base_frame = base_frame
+        self._publish_tf = bool(self.get_parameter('publish_tf').value)
 
         self._reckoner = DeadReckoner(
             max_dt_s=float(self.get_parameter('max_dt_s').value),
@@ -76,7 +82,8 @@ class WheelOdomNode(Node):
         if stamp_s == 0.0:
             stamp_s = self.get_clock().now().nanoseconds * 1e-9
 
-        prev_x, prev_y = self._reckoner.x, self._reckoner.y
+        prev_x, prev_y, prev_yaw = (
+            self._reckoner.x, self._reckoner.y, self._reckoner.yaw)
         x, y, yaw = self._reckoner.step(q, stamp_s)
         # Estimate published body velocity from pose step on actual dt
         stamp_prev = getattr(self, '_last_pub_stamp', stamp_s)
@@ -86,6 +93,9 @@ class WheelOdomNode(Node):
             c, s = math.cos(yaw), math.sin(yaw)
             vx = (c * (x - prev_x) + s * (y - prev_y)) / dt_pub
             vy = (-s * (x - prev_x) + c * (y - prev_y)) / dt_pub
+            dyaw = yaw - prev_yaw
+            dyaw = math.atan2(math.sin(dyaw), math.cos(dyaw))
+            wz = dyaw / dt_pub
         self._last_pub_stamp = stamp_s
 
         q_xyzw = odom_quaternion_xyzw(yaw)
@@ -100,7 +110,8 @@ class WheelOdomNode(Node):
         tf_msg.transform.translation.z = 0.0
         (tf_msg.transform.rotation.x, tf_msg.transform.rotation.y,
          tf_msg.transform.rotation.z, tf_msg.transform.rotation.w) = q_xyzw
-        self._tf.sendTransform(tf_msg)
+        if getattr(self, '_publish_tf', True):
+            self._tf.sendTransform(tf_msg)
 
         odom = Odometry()
         odom.header.stamp = stamp_msg
@@ -117,6 +128,11 @@ class WheelOdomNode(Node):
         odom.pose.covariance[0] = 0.01
         odom.pose.covariance[7] = 0.01
         odom.pose.covariance[35] = 0.02
+        # Non-zero twist covariances on fused axes (zero twist covariance
+        # would be overridden/warned on by robot_localization).
+        odom.twist.covariance[0] = 0.02
+        odom.twist.covariance[7] = 0.02
+        odom.twist.covariance[35] = 0.03
         self._pub.publish(odom)
 
 

@@ -37,6 +37,7 @@
   <exec_depend>nav2_costmap_2d</exec_depend>
   <exec_depend>mujoco_ros2_control</exec_depend>
   <exec_depend>nav2_lifecycle_manager</exec_depend>
+  <exec_depend>robot_localization</exec_depend>
   <exec_depend>nav2_msgs</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
