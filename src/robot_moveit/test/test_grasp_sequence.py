@@ -1480,24 +1480,53 @@ def test_closed_loop_carry_stops_after_bounded_consecutive_ik_ceilings():
     assert result.failures == []
 
 
-def test_closed_loop_carry_lift_boost_recovers_x_stall_below_disp_floor():
-    """Vertical lift boost gains 3D displacement when -x stalls near reach wall."""
+def test_closed_loop_carry_no_lateral_shear_on_natural_inward_arc():
+    """Rigid carry drifting +y with pads gets ~zero lateral goal correction."""
     seq, result, state = _fake_closed_carry_seq(move_frac=1.0)
     real_move = seq._move_preserving_grip
-    calls = {'n': 0}
+    dy_cmds = []
 
-    def _move_x_stalls_after_four(goal, **kwargs):
-        calls['n'] += 1
-        pz = state['pads'][2]
-        rising = goal[2] > pz + 1e-6
-        if calls['n'] > 4 and not rising:
-            # Simulates tiny-goal move that changes object x by 0 m:
-            return 'moved zero'
+    def _move_with_inward_arc(goal, **kwargs):
+        py = state['pads'][1]
+        dy_cmds.append(goal[1] - py)
+        # Simulate arm's natural inward arc: object moves WITH pads +4 mm y/leg:
+        state['pads'][1] += 0.004
+        state['obj'][1] += 0.004
         return real_move(goal, **kwargs)
 
-    seq._move_preserving_grip = _move_x_stalls_after_four
+    seq._move_preserving_grip = _move_with_inward_arc
     seq._carry_object_closed_loop(result)
     ref = result.object_pose_after_close[0]
     disp = math.dist(state['obj'], ref)
     assert disp >= gs.MIN_PART_DISPLACEMENT_M, disp
+    # Relative obj-pads y offset never changed -> no y_bias shear commanded.
+    assert max(abs(dy) for dy in dy_cmds) < 1e-6, dy_cmds
+
+
+def test_closed_loop_carry_stops_on_first_ik_ceiling_once_floor_met():
+    """Once 3D displacement >= 0.10 m, first NO_IK stops without wall grinding."""
+    seq, result, state = _fake_closed_carry_seq(move_frac=1.0)
+    calls = {'n': 0, 'no_ik': 0}
+
+    def _move_to_wall_then_no_ik(goal, **kwargs):
+        calls['n'] += 1
+        if calls['n'] > 4:
+            calls['no_ik'] += 1
+            raise gs.SequenceError(
+                'goal failed: status=3 no arm configuration puts the gripper '
+                'within 0.02 m of target')
+        # 4 legs of 18 mm -x -> dx = 72 mm, dz from after-close = 70 mm ->
+        # 3D displacement sqrt(0.072^2 + 0.07^2) = 0.10045 m (>=0.10, <0.101 aim).
+        real = state['pads'][:]
+        state['pads'][0] = real[0] - 0.018
+        state['obj'][0] -= 0.018
+        return 'moved'
+
+    seq._move_preserving_grip = _move_to_wall_then_no_ik
+    seq._carry_object_closed_loop(result)
+    ref = result.object_pose_after_close[0]
+    disp = math.dist(state['obj'], ref)
+    assert disp >= gs.MIN_PART_DISPLACEMENT_M, disp
+    assert disp < gs.CARRY_DISP_AIM_M  # stopped on ceiling rule, not aim rule
+    assert calls['no_ik'] == 1, calls  # NO grinding retries once floor met
     assert result.failures == []

@@ -343,12 +343,16 @@ CARRY_REACH_TOL_M = 0.012
 #: 25 mm steps drove carry onto the 10 deg orientation cone wall (inner residual
 #: 13-15 mm per leg) and shoulder_lift upper limit (3.44 rad) around pads x~0.14.
 CARRY_LEG_STEP_M = 0.018
-#: Bounded lateral (y) integral gain and clamp to cancel inner local 6D cross-axis
-#: drift (measured ~+4 mm +y drift per -x leg in CI runs 52473443507/52473463076).
-CARRY_Y_BIAS_GAIN = 0.6
-CARRY_Y_BIAS_MAX_M = 0.03
+#: Bounded lateral (y) feedback gain and clamp on RELATIVE pad-to-object slip
+#: (never against the arm's natural inward world-y arc, which needs no lateral
+#: push and shears the remote between jaws if fought).
+CARRY_Y_BIAS_GAIN = 0.5
+CARRY_Y_BIAS_MAX_M = 0.012
 CARRY_MAX_LEGS = 12
 CARRY_MIN_PROGRESS_M = 0.001
+#: Per-leg -x object progress (m) below which carry stops once the 0.10 m 3D
+#: displacement floor is already met (prevents wall-pocket over-push shear).
+CARRY_SATURATION_PROGRESS_M = 0.008
 #: Consecutive near-zero-progress legs before declaring carry stall stop.
 CARRY_STALL_LEGS = 3
 #: Consecutive clean local-IK-ceiling (NO_IK) legs tolerated in closed-loop
@@ -356,11 +360,12 @@ CARRY_STALL_LEGS = 3
 CARRY_IK_CEILING_STALL_LEGS = 2
 #: Pure -x step cap (m) for a carry leg retrying after a local IK ceiling miss.
 CARRY_IK_RETRY_STEP_M = 0.016
-#: Internal carry 3D-displacement aim (m) — margin ABOVE MIN_PART_DISPLACEMENT_M
-#: (0.10 m floor is never lowered; aim adds margin so servo droop never lands
-#: a carry at 0.0988-0.0994 m). Vertical lift boost leg dz on -x stall legs.
-CARRY_DISP_AIM_M = 0.108
-CARRY_STALL_LIFT_STEP_M = 0.018
+#: Internal carry 3D-displacement aim (m) — 1 mm above MIN_PART_DISPLACEMENT_M
+#: (0.10 m floor NEVER lowered; GetBodyState precision <0.1 mm so +1 mm is >10x
+#: noise, while stopping BEFORE wall-pocket grinding slips the part — run
+#: 52607508359 pushed past 0.1018 m toward 0.108 m aim and sheared eef drift
+#: from ~7 mm to 30.9 mm vs 25 mm limit).
+CARRY_DISP_AIM_M = 0.101
 #: Unique cartesian_goal NO_IK_SOLUTION message fragment for local reach ceiling.
 NO_IK_SOLUTION_MSG_FRAGMENT = 'no arm configuration puts the gripper within'
 #: If the measured object height falls back to within ``0.015 m`` of its
@@ -2080,21 +2085,26 @@ class GraspSequencer:
         """Carry the held object -x by ``CARRY_TARGET_DX_M`` in measured legs.
 
         Each leg commands pads a bounded step (<= ``CARRY_LEG_STEP_M`` = 18 mm)
-        toward the measured after-lift object's target x (``x0 -
-        CARRY_TARGET_DX_M``), with a bounded lateral ``y_bias`` integral
-        (``CARRY_Y_BIAS_GAIN * ey`` clamped to ``±CARRY_Y_BIAS_MAX_M``) cancelling
-        the inner local solver's measured cross-axis +y drift per -x step.
+        toward the measured object's target x (``x0 - CARRY_TARGET_DX_M``), with
+        a small lateral ``y_bias`` feedback on RELATIVE pad-to-object slip only
+        (``slip_y = (obj_y - pad_y) - slip_ref_y``, gain ``CARRY_Y_BIAS_GAIN``,
+        clamp ``±CARRY_Y_BIAS_MAX_M``). World-y arc of the arm as it moves -x
+        moves object and pads together (``slip_y ≈ 0``) and is never fought —
+        fighting it shears the part in the jaws (run 52607508359 drift 30.9 mm).
 
         Stops cleanly (never aborting the sequence on local reach ceiling) when:
-        * object is within ``CARRY_REACH_TOL_M`` of target xy (net object travel
-          >= ``CARRY_TARGET_DX_M - CARRY_REACH_TOL_M`` with ~0.065 m lift rise
-          giving 3D displacement comfortably above the 0.10 m floor without
-          driving shoulder_lift to its 3.45 rad limit);
-        * local 6D IK reaches its ceiling (``_carry_leg_once`` returns None)
-          persisting after bounded ``CARRY_IK_CEILING_STALL_LEGS`` small pure
-          ``-x`` retries (``CARRY_IK_RETRY_STEP_M``);
-        * ``CARRY_STALL_LEGS`` consecutive legs each make less than
-          ``CARRY_MIN_PROGRESS_M`` object -x progress;
+        * measured 3D displacement from after-close reaches ``CARRY_DISP_AIM_M``
+          (1 mm above the unchanged 0.10 m acceptance floor — never over-push
+          a satisfied carry into the -x wall pocket);
+        * 3D displacement is already >= 0.10 m floor AND either local IK hits
+          its ceiling (``_carry_leg_once`` returns None) or a leg's -x progress
+          falls below ``CARRY_SATURATION_PROGRESS_M`` (saturation, no grinding);
+        * below the 0.10 m floor, local 6D IK ceiling persists after bounded
+          ``CARRY_IK_CEILING_STALL_LEGS`` small pure ``-x`` retries
+          (``CARRY_IK_RETRY_STEP_M``);
+        * target xy neighbourhood reached with ``cur_disp >= 0.10 m``;
+        * ``CARRY_STALL_LEGS`` consecutive legs with -x progress below
+          ``CARRY_MIN_PROGRESS_M``;
         * drop-back guard sees object z fall below after-close rest + guard;
         * ``CARRY_MAX_LEGS`` legs executed.
 
@@ -2107,11 +2117,13 @@ class GraspSequencer:
                   if result.object_pose_after_close is not None else None)
         ref_pt = (tuple(float(v) for v in result.object_pose_after_close[0])
                   if result.object_pose_after_close is not None else start_obj)
+        pad0_y = float(self.pad_midpoint_world()[1])
+        slip_ref_y = float(start_obj[1]) - pad0_y
         history = []
         y_bias = 0.0
         stalls = 0
         ceiling_stalls = 0
-        mode = 'normal'
+        pure_x_retry = False
         leg_seq = 0
         obj = start_obj
         for index in range(CARRY_MAX_LEGS):
@@ -2119,8 +2131,9 @@ class GraspSequencer:
                 obj = tuple(float(v) for v in self.object_world_point())
             cur_disp = math.dist(obj, ref_pt)
             if cur_disp >= CARRY_DISP_AIM_M:
-                self._log('carry displacement aim reached: %.4f m (aim %.3f m, '
-                          'acceptance floor unchanged)' % (cur_disp, CARRY_DISP_AIM_M))
+                self._log(
+                    'carry displacement aim reached: %.4f m (aim %.3f m, '
+                    'floor unchanged)' % (cur_disp, CARRY_DISP_AIM_M))
                 break
             if rest_z is not None and obj[2] < rest_z + CARRY_DROP_STOP_RISE_M:
                 self._log(
@@ -2138,27 +2151,31 @@ class GraspSequencer:
                 break
             cur_p = self.pad_midpoint_world()
             delta_x = 0.0
-            if mode == 'pure_x' and ex_rem > 0.0:
+            if pure_x_retry and ex_rem > 0.0:
                 # Retry one local IK ceiling miss with a smaller pure -x step
-                # (no y_bias coupling) before declaring the carry ceiling.
+                # (no lateral coupling) before declaring the carry ceiling.
                 delta_x = -min(CARRY_IK_RETRY_STEP_M, max(0.004, ex_rem))
                 goal = (float(cur_p[0]) + delta_x,
                         float(cur_p[1]), float(cur_p[2]))
-            elif mode == 'lift_boost' and cur_disp < CARRY_DISP_AIM_M:
-                # -x pocket stall: bounded small vertical lift step gains real
-                # 3D displacement/rise without grinding into the -x wall.
-                goal = (float(cur_p[0]), float(cur_p[1]),
-                        float(cur_p[2]) + CARRY_STALL_LIFT_STEP_M)
             else:
-                delta_x = (-min(CARRY_LEG_STEP_M, max(0.004, ex_rem)) if ex_rem > 0.0
+                delta_x = (-min(CARRY_LEG_STEP_M, max(0.004, ex_rem))
+                           if ex_rem > 0.0
                            else min(CARRY_LEG_STEP_M, max(0.0, -ex_rem)))
+                slip_y = (float(obj[1]) - float(cur_p[1])) - slip_ref_y
                 y_bias = max(-CARRY_Y_BIAS_MAX_M,
                              min(CARRY_Y_BIAS_MAX_M,
-                                 y_bias + CARRY_Y_BIAS_GAIN * ey))
+                                 y_bias + CARRY_Y_BIAS_GAIN * slip_y))
                 goal = (float(cur_p[0]) + delta_x,
                         float(cur_p[1]) + y_bias, float(cur_p[2]))
             staged = self._carry_leg_once(result, leg_seq, goal, delta_x)
             if staged is None:
+                if cur_disp >= MIN_PART_DISPLACEMENT_M:
+                    self._log(
+                        'carry clean local IK ceiling at object x=%.5f with '
+                        'displacement %.4f m already >= %.2f m floor; '
+                        'stopping without wall grind'
+                        % (float(obj[0]), cur_disp, MIN_PART_DISPLACEMENT_M))
+                    break
                 ceiling_stalls += 1
                 if ceiling_stalls >= CARRY_IK_CEILING_STALL_LEGS:
                     self._log('carry clean local IK ceiling stop after %d '
@@ -2168,24 +2185,32 @@ class GraspSequencer:
                 self._log('carry leg hit local IK ceiling; retrying small '
                           'pure -x step before giving up (miss %d)'
                           % ceiling_stalls)
-                mode = 'pure_x'
+                pure_x_retry = True
                 continue
             ceiling_stalls = 0
+            pure_x_retry = False
             after = (float(staged[0]), float(staged[1]), float(staged[2]))
             history.append((leg_seq, after))
             leg_seq += 1
-            disp_gain = math.dist(after, ref_pt) - cur_disp
-            if disp_gain < CARRY_MIN_PROGRESS_M and cur_disp < CARRY_DISP_AIM_M:
+            leg_progress_x = float(obj[0]) - after[0]
+            after_disp = math.dist(after, ref_pt)
+            if (after_disp >= MIN_PART_DISPLACEMENT_M
+                    and leg_progress_x < CARRY_SATURATION_PROGRESS_M):
+                self._log(
+                    'carry -x saturation stop at disp %.4f m (>= %.2f floor), '
+                    'last leg dx %.4f m' % (
+                        after_disp, MIN_PART_DISPLACEMENT_M, leg_progress_x))
+                break
+            if leg_progress_x < CARRY_MIN_PROGRESS_M:
                 stalls += 1
                 if stalls >= CARRY_STALL_LEGS:
-                    self._log('carry stall stop after %d leg(s): object disp '
-                              'gain below %.4f m (disp %.4f m)'
-                              % (leg_seq, CARRY_MIN_PROGRESS_M, cur_disp))
+                    self._log('carry stall stop after %d leg(s): object x '
+                              'progress %.4f m below %.4f m threshold'
+                              % (leg_seq, leg_progress_x,
+                                 CARRY_MIN_PROGRESS_M))
                     break
-                mode = 'lift_boost'
             else:
                 stalls = 0
-                mode = 'normal'
         return history
 
     def close_on_object(self, start_angle=None):
