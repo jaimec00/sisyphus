@@ -304,14 +304,14 @@ DLS_MIN_STEP_IMPROVEMENT_M = 1e-6
 #: that actually reach their target. Opt-in, default off elsewhere.
 DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M = DEFAULT_GOAL_TOLERANCE_M
 
-#: Orientation task weight (m per radian) in the 6D local DLS residual vector
-#: when ``prefer_local_seed_goal`` is on. 0.16 m/rad is the pad-offset lever arm
-#: (~0.15 m): each radian of tilt away from the grasp orientation counts as
-#: ~16 cm of tip error, so DLS steers orientation BACK toward the hold anchor
-#: on every step instead of drifting blindly to the 10 deg cone wall and
-#: freezing (pure URDF FK math study: 0 grid fallbacks, lift+carry net EEF
-#: displacement 0.116-0.120 m vs 0.070 m for 3D DLS).
-DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD = 0.16
+#: lever-arm weight (m per rad) for grip-preserving local 6D DLS. Raised
+#: 0.16 -> 0.22 (PR #243 iter 6): exact URDF-FK simulation from the grasp pose
+#: showed 0.16 lets lift/carry drift all the way onto the 10 deg hold cone wall
+#: (orientation excursion ~10 deg, where part torque levers the pinch open),
+#: whereas 0.22 tracks the grasp orientation to ~2 deg excursion across the
+#: full +70 mm lift and -0.11..-0.12 m carry with zero local misses inside the
+#: unchanged 0.02 m per-leg residual cap and 10 deg cone.
+DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD = 0.22
 
 #: Non-improving line-search patience for the 6D orientation-weighted local
 #: solver (two-cone trade-off needs a few extra backtracks near cone boundary).
@@ -1335,9 +1335,17 @@ class CartesianGoalNode(Node):
                     return False
 
             cur_aug, _p0, _r0 = _eval(q)
-            best_pos_d = _distance(point, target_xyz)
-            if _is_cf(q):
-                best = (list(q), float(best_pos_d))
+            # Gate the initial best on the SAME axis floor, orientation-hold cone
+            # and collision check as accepted steps. Before this, perturbed
+            # multi-start seeds (offset +-0.18..0.2 rad from measured seed) that
+            # already lay inside the position residual cap initialised `best`
+            # un-gated and could be returned unchanged with 14-20 deg of wrist
+            # error -- outside GRIP_ORIENTATION_HOLD_RAD (10 deg).
+            if (_axis_quality(_r0, approach_axis, grasp_axis) >= floor
+                    and _within_orientation_hold(
+                        _r0, seed_quaternion, hold, hold_reference_quaternion)
+                    and _is_cf(q)):
+                best = (list(q), float(_distance(point, target_xyz)))
             else:
                 best = (None, float('inf'))
             best_aug_err = float(np.linalg.norm(target_aug - cur_aug))
@@ -1408,8 +1416,9 @@ class CartesianGoalNode(Node):
                     stalled = 0
                     best_aug_err = min(best_aug_err, cur_aug_norm)
             if best[0] is None:
-                # No collision-free point found; inf residual is refused by
-                # accept_seeded_candidate (math.isfinite gate) -> grid fallback.
+                # No cone/axis/collision-valid point found; inf residual is
+                # refused by accept_seeded_candidate (math.isfinite gate) so
+                # prefer_local callers go to bounded multi-start, never grid.
                 return list(q), float('inf')
             return best
 

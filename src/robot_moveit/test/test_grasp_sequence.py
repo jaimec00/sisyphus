@@ -179,7 +179,7 @@ def observation(stack):
     """
     sequencer = gs.GraspSequencer(stack._node, stack.spin_for, log=print)
     record = {'sequencer': sequencer, 'fixture': fixture_document(),
-              'world_path': stack._world_path}
+              'world_path': stack._world_path, 'stack': stack}
     ids_before = sequencer.wait_for_scene_object(gs.OBJECT_ID)
     assert ids_before is not None, (
         'the planning scene never received %r from the fixture; the world '
@@ -258,6 +258,19 @@ def test_sim_body_state_service_is_available(observation):
         % gs.SIM_GET_BODY_STATE)
 
 
+def _grasp_log_evidence(observation):
+    """Return filtered stack log tail for failure messages only (lazy)."""
+    stack = observation.get('stack')
+    if stack is None:
+        return '(stack logs unavailable)'
+    tokens = ('grip-preserving', 'seeded joint goal', 'local multi-start',
+              'local branch', 'jaw close', 'alignment ', 'trace ', 'verdict ',
+              'carry ', 'Collision', 'collision', 'Invalid', 'aborted')
+    lines = [line for line in stack.logs.splitlines()
+             if any(token in line for token in tokens)]
+    return '[i155-grasp] filtered stack log tail:\n' + '\n'.join(lines[-90:])
+
+
 @pytest.mark.nightly
 def test_grasp_holds_through_lift_and_carry(observation):
     """Acceptance 1 + 2: the pinch holds and the object travels with the gripper.
@@ -280,7 +293,8 @@ def test_grasp_holds_through_lift_and_carry(observation):
     """
     result = observation['result']
     assert result.success, (
-        'the grasp sequence did not complete:\n%s' % _stage_report(result))
+        'the grasp sequence did not complete:\n%s\n%s'
+        % (_stage_report(result), _grasp_log_evidence(observation)))
 
     # The jaws must have *stalled on the object*: a close that never stalls
     # means the pads shut on air, and every later "the object tracked the
@@ -1156,3 +1170,90 @@ def test_move_to_world_nominal_retry_switch_exact():
                 seq.move_to_world(
                     (0.2, -0.2, 0.7), allow_nominal_fallback=allow)
             assert len(calls) == 1 and calls[0] == (0.25, -0.2, 0.7)
+
+
+def test_carry_xy_step_pure_bounds():
+    """carry_xy_step stops within tolerance, caps step and never overshoots."""
+    assert gs.carry_xy_step((0.20, -0.25), (0.204, -0.252),
+                            tolerance=0.008) == (0.0, 0.0)
+    dx, dy = gs.carry_xy_step((0.25, -0.25), (0.10, -0.25))
+    assert dx == pytest.approx(-gs.CARRY_STEPS[0])
+    assert dy == pytest.approx(0.0)
+    # Close target smaller than step cap -> lands exactly on target, no overshoot.
+    dx2, dy2 = gs.carry_xy_step((0.25, -0.25), (0.24, -0.25))
+    assert (0.25 + dx2) == pytest.approx(0.24)
+    assert dy2 == pytest.approx(0.0)
+
+
+def _fake_closed_carry_seq(move_frac=1.0, drop_at_leg=None, stall=False,
+                           start=(0.253, -0.253, 0.722)):
+    from types import MethodType
+
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+    state = {'pads': list(start), 'obj': list(start),
+             'legs': 0, 'jaw': -0.080}
+    obj0 = list(start)
+
+    seq.pad_midpoint_world = lambda: list(state['pads'])
+    seq.object_world_point = lambda: list(state['obj'])
+    seq.jaw_angle = lambda: float(state['jaw'])
+
+    def _move(goal, **kwargs):
+        state['legs'] += 1
+        px, py, pz = state['pads']
+        if not stall:
+            nx = px + move_frac * (goal[0] - px)
+            ny = py + move_frac * (goal[1] - py)
+            nz = pz + move_frac * (goal[2] - pz)
+            ox = state['obj'][0] + (nx - px)
+            oy = state['obj'][1] + (ny - py)
+            oz = state['obj'][2] + (nz - pz)
+            state['pads'] = [nx, ny, nz]
+            state['obj'] = [ox, oy, oz]
+        if drop_at_leg is not None and state['legs'] == drop_at_leg:
+            state['obj'][2] = obj0[2] - 0.070  # back on support
+            state['jaw'] = -0.030
+
+    seq._move_preserving_grip = _move
+    result = gs.GraspResult()
+    result.object_pose_after_close = (
+        (0.253, -0.253, start[2] - 0.070), (0.0, 0.0, 0.0, 1.0))
+    return seq, result, state
+
+
+def test_closed_loop_carry_converges_above_displacement_floor():
+    seq, result, state = _fake_closed_carry_seq(move_frac=0.65)
+    history = seq._carry_object_closed_loop(result)
+    carry_stages = [s for s in result.stages if s[0].startswith('carry_')]
+    assert carry_stages and all(ok for _n, ok, _d in carry_stages)
+    net_dx = 0.253 - state['obj'][0]
+    # >= 0.10 m displacement floor with margin, and never overshoots target.
+    assert net_dx >= 0.10
+    assert net_dx <= gs.CARRY_TARGET_DX_M + 0.01
+    assert len(history) == len(carry_stages) < gs.CARRY_MAX_LEGS
+
+
+def test_closed_loop_carry_stops_immediately_on_stall():
+    seq, result, state = _fake_closed_carry_seq(stall=True)
+    seq._carry_object_closed_loop(result)
+    carry_stages = [s for s in result.stages if s[0].startswith('carry_')]
+    assert len(carry_stages) == 1
+
+
+def test_closed_loop_carry_drop_guard_stops_empty_jaw_walk():
+    seq, result, state = _fake_closed_carry_seq(move_frac=0.9, drop_at_leg=2)
+    seq._carry_object_closed_loop(result)
+    carry_stages = [s for s in result.stages if s[0].startswith('carry_')]
+    # Executed leg 0 and leg 1 (drop on leg 2 counting from 1); next iteration
+    # sees dropped object height and breaks BEFORE running another arm leg.
+    assert len(carry_stages) == 2
+    assert state['legs'] == 2
+    # Honest audit: sequence itself still leaves verdict judgement to
+    # _record_grasp_checks, which must fail this dropped carry.
+    result.object_pose_after_carry = (
+        tuple(state['obj']), (0.0, 0.0, 0.0, 1.0))
+    seq._record_grasp_checks(result)
+    verdicts = [s for s in result.stages if s[0] == 'part_followed']
+    assert verdicts and verdicts[-1][1] is False

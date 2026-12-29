@@ -321,6 +321,30 @@ LIFT_MIN_LEG_PROGRESS_M = 0.002
 #: the sag was not reduced, so five 25 mm legs stay.
 CARRY_STEPS = (0.025, 0.025, 0.025, 0.025, 0.025)
 
+#: Closed-loop object-anchored carry parameters for ``grasp_and_carry``
+#: (PR #243 iter 6). ``CARRY_STEPS`` stays defined above because
+#: ``pick_and_place`` imports ``CARRY_STEPS[0]`` as ``CARRY_STEP_M``; the
+#: ``grasp_and_carry`` sequence itself now walks in measured object-space legs
+#: (same pattern as ``pick_and_place._carry_to``, which passed 2/2 full-tier
+#: runs on the same commit while blind ``CARRY_STEPS`` failed both).
+#:
+#: Target object -x travel is 0.115 m with an 8 mm arrival tolerance: when the
+#: object reaches the target neighbourhood it has moved at least
+#: ``0.115 - 0.008 = 0.107 m`` (acceptance floor is 0.10 m), and it stops AT the
+#: target instead of blindly commanding pads to ``0.254 - 0.125 = 0.129 m``
+#: (past the support's ``0.13267 m`` -x cliff, where an overhanging dropped part
+#: fell 0.77 m to the floor in run 52463086266).
+CARRY_TARGET_DX_M = 0.115
+CARRY_REACH_TOL_M = 0.008
+CARRY_MAX_LEGS = 12
+CARRY_MIN_PROGRESS_M = 0.001
+#: If the measured object height falls back to within ``0.015 m`` of its
+#: after-close rest height (the 0.07 m lift clearly lost the part), stop
+#: walking immediately rather than driving empty jaws through a dropped part
+#: and shoving it off the pad edge. Verdicts are NEVER bypassed or loosened:
+#: ``part_followed`` and acceptance still judge full R6 bounds on the result.
+CARRY_DROP_STOP_RISE_M = 0.015
+
 #: Jaw angles. Fully open is the joint's lower limit. The jaws are hinged
 #: plates: at any opening the two pad faces splay by the jaw angle, so the part's
 #: thickness decides whether the pads meet it on a FACE or on an edge. The
@@ -1883,13 +1907,7 @@ class GraspSequencer:
                 acceleration_scaling=LIFT_ACCELERATION_SCALING)
             self._stage(result, 'trace_after_lift',
                         lambda: self._trace('after_lift'))
-            for index, x_step in enumerate(CARRY_STEPS):
-                self._stage(
-                    result, 'carry_%d' % index,
-                    lambda x_step=x_step: self._move_preserving_grip(
-                        _offset(self.pad_midpoint_world(), (-x_step, 0.0, 0.0)),
-                        velocity_scaling=LIFT_VELOCITY_SCALING,
-                        acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            self._carry_object_closed_loop(result)
             # RULING M26 (b): post-carry settle 1.0 -> 0.0 (time under load).
             self._stage(result, 'settle', lambda: self._spin(0.0))
             result.relative_after_carry = self._stage(
@@ -1910,6 +1928,82 @@ class GraspSequencer:
             except SequenceError as exc:
                 result.stages.append(('cleanup', False, str(exc)))
         return result
+
+    def _carry_object_closed_loop(self, result):
+        """Carry the held object to ``x_start - CARRY_TARGET_DX_M`` in measured legs.
+
+        Mirrors ``pick_and_place._carry_to`` (proven 2/2 on full tier) instead
+        of the old five blind ``CARRY_STEPS`` legs from current pads:
+
+        * each leg steps at most ``CARRY_STEPS[0]`` toward a fixed target xy
+          anchored on the measured after-lift *object* point (so partial leg
+          tracking is compensated by the next leg's residual, never
+          accumulated into a runaway pad offset);
+        * stops when the object is within ``CARRY_REACH_TOL_M`` of target xy
+          (guaranteeing >= ``CARRY_TARGET_DX_M - CARRY_REACH_TOL_M`` travel,
+          above the 0.10 m acceptance floor without overshooting past the pad
+          edge), when a leg improves residual by less than
+          ``CARRY_MIN_PROGRESS_M`` (pinch no longer delivers -> chasing it only
+          strips the part out), when measured object height falls back near
+          after-close rest height (part already dropped -> never shove it off
+          the pad overhang with empty jaws), or after ``CARRY_MAX_LEGS`` legs.
+
+        Every ``carry_%d`` stage records the achieved object ``(x, y, z, jaw)``
+        4-tuple in ``detail`` so failure audit tables show the exact leg a slip
+        happened on. No acceptance bounds or verdicts are changed.
+
+        Returns ``[(index, (x, y, z)), ...]`` of measured post-leg object poses.
+        """
+        start_obj = self.object_world_point()
+        target_xy = (float(start_obj[0]) - CARRY_TARGET_DX_M,
+                     float(start_obj[1]))
+        rest_z = (float(result.object_pose_after_close[0][2])
+                  if result.object_pose_after_close is not None else None)
+        history = []
+        obj = tuple(float(v) for v in start_obj)
+        for index in range(CARRY_MAX_LEGS):
+            if index:
+                obj = tuple(float(v) for v in self.object_world_point())
+            if rest_z is not None and obj[2] < rest_z + CARRY_DROP_STOP_RISE_M:
+                self._log(
+                    'carry drop guard stop after %d leg(s): object z=%.4f < '
+                    'rest+guard %.4f (part already back on support); object=%s'
+                    % (index, obj[2], rest_z + CARRY_DROP_STOP_RISE_M,
+                       tuple(round(v, 4) for v in obj)))
+                break
+            residual = math.hypot(obj[0] - target_xy[0],
+                                  obj[1] - target_xy[1])
+            delta = carry_xy_step((obj[0], obj[1]), target_xy)
+            if delta == (0.0, 0.0):
+                self._log('carry reached target xy after %d leg(s): object at '
+                          '%s (target xy %s)'
+                          % (index, tuple(round(v, 5) for v in obj),
+                             tuple(round(v, 5) for v in target_xy)))
+                break
+            pads = self.pad_midpoint_world()
+            goal = (float(pads[0]) + delta[0], float(pads[1]) + delta[1],
+                    float(pads[2]))
+
+            def _leg(g=goal):
+                self._move_preserving_grip(
+                    g, velocity_scaling=LIFT_VELOCITY_SCALING,
+                    acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                after_pt = self.object_world_point()
+                return (float(after_pt[0]), float(after_pt[1]),
+                        float(after_pt[2]), float(self.jaw_angle()))
+
+            staged = self._stage(result, 'carry_%d' % index, _leg)
+            after = (float(staged[0]), float(staged[1]), float(staged[2]))
+            history.append((index, after))
+            new_residual = math.hypot(after[0] - target_xy[0],
+                                      after[1] - target_xy[1])
+            if residual - new_residual < CARRY_MIN_PROGRESS_M:
+                self._log('carry stall stop after %d leg(s): xy residual '
+                          '%.4f m did not improve (was %.4f m); object at %s'
+                          % (index + 1, new_residual, residual,
+                             tuple(round(v, 5) for v in after)))
+                break
+        return history
 
     def close_on_object(self, start_angle=None):
         """Close the jaws until they stall on the object, then press past it.
@@ -2208,6 +2302,25 @@ def stage_timing_summary(result):
 def _offset(base, offset):
     """Return ``base`` (a 3-tuple) shifted by ``offset``."""
     return tuple(base[i] + offset[i] for i in range(3))
+
+
+def carry_xy_step(current_xy, target_xy, max_step=CARRY_STEPS[0],
+                  tolerance=CARRY_REACH_TOL_M):
+    """Return ``(dx, dy)`` for one measured carry leg toward ``target_xy``. Pure.
+
+    Returns ``(0.0, 0.0)`` when already within ``tolerance`` of the target xy;
+    otherwise one straight-line step of at most ``max_step`` toward it (never
+    overshooting the target). Same math as ``pick_and_place.xy_step``, defined
+    locally so ``grasp_sequence`` does not import ``pick_and_place`` (which
+    imports this module).
+    """
+    dx = float(target_xy[0]) - float(current_xy[0])
+    dy = float(target_xy[1]) - float(current_xy[1])
+    norm = math.hypot(dx, dy)
+    if norm <= float(tolerance):
+        return (0.0, 0.0)
+    scale = min(1.0, float(max_step) / norm)
+    return (dx * scale, dy * scale)
 
 
 def _describe(value):
