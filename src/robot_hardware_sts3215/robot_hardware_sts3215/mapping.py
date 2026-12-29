@@ -265,7 +265,7 @@ class ColumnScrewModel:
 
     @property
     def steps_per_metre(self) -> float:
-        """Encoder steps per metre of column travel."""
+        """Return encoder steps per metre of column travel."""
         return float(self.steps_per_rev) / float(self.lead_m_per_rev)
 
     def delta_m_to_steps(self, delta_m: float) -> int:

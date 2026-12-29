@@ -89,14 +89,14 @@ class Sts3215Bus:
         if alarms and self._on_alarm is not None:
             self._on_alarm(packet.servo_id, packet.error_byte, alarms)
 
-    def _transact(self, packet: bytes, expected_ids, timeout_s: float | None):
+    def _transact(self, packet: bytes, expected_ids, timeout_s: float | None = None):
         """Write one packet and collect status replies from ``expected_ids``.
 
         Returns ``{servo_id: StatusPacket}`` for servos that answered before
         the shared deadline. Stream parser handles partial UART reads,
         leading noise bytes, wrong-ID valid packets and corrupted frames.
         """
-        expected = set(int(s) for s in expected_ids)
+        expected = {int(s) for s in expected_ids}
         budget = self.timeout_s if timeout_s is None else float(timeout_s)
         start = float(self._monotonic())
         deadline = start + budget

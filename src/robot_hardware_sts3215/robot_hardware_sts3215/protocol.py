@@ -388,6 +388,12 @@ class StatusStreamParser:
                 break
             if idx > 0:
                 del self._buf[:idx]
+            if self._buf[:3] == b'\xff\xff\xff':
+                # UART idle-high line is 0xFF: runs of 3+ 0xFF before a real
+                # header would otherwise make byte[3] (the servo ID) look like
+                # a packet length and stall until future packets get eaten.
+                del self._buf[0]
+                continue
             if len(self._buf) < 4:
                 break
             length = self._buf[3]

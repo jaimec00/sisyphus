@@ -173,7 +173,9 @@ class CommandWatchdog:
             self._trip('monotonic clock moved backwards')
             return WatchdogDecision(False, True, self.reason)
         elapsed = now - self._last_command_t
-        if elapsed >= self.timeout_s:
+        # 1 ns tolerance absorbs binary float subtraction at exact deadlines
+        # (e.g. 10.2 - 10.0 == 0.1999999999999993 in IEEE-754).
+        if elapsed >= self.timeout_s - 1e-9:
             self._trip(f'command timeout ({elapsed:.3f}s >= {self.timeout_s:.3f}s)')
             return WatchdogDecision(False, True, self.reason)
         return WatchdogDecision(True, False, '')

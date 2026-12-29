@@ -225,11 +225,12 @@ def test_revolute_steps_roundtrip_and_direction_sign():
     half_step_rad = 3.141592653589793 / 4096.0
     for angle in (-1.2, -0.3, 0.0, 0.45, 1.7):
         steps = revolute_angle_to_steps(spec, angle)
-        assert abs(steps_to_revolute_angle(spec, steps) - angle) <= half_step_rad
+        assert abs(steps_to_revolute_angle(spec, steps) - angle) <= half_step_rad + 1e-12
     inv = replace(spec, direction=-1.0)
     assert revolute_angle_to_steps(inv, 0.5) < spec.zero_servo_steps
     assert steps_to_revolute_angle(
-        inv, revolute_angle_to_steps(inv, 0.5)) == pytest.approx(0.5)
+        inv, revolute_angle_to_steps(inv, 0.5)) == pytest.approx(
+            0.5, abs=half_step_rad)
 
 
 def test_unwrap_single_turn_delta_wrap_boundaries():

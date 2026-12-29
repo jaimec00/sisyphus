@@ -28,6 +28,7 @@ from robot_hardware_sts3215.protocol import (
     encode_value,
     get_register,
     INST_FACTORY_RESET,
+    INST_REBOOT,
     INST_RESET_TURN_COUNT,
     OperatingMode,
     PacketChecksumError,
@@ -43,7 +44,9 @@ from robot_hardware_sts3215.protocol import (
 
 def test_golden_ping_packets_match_reference_bytes():
     assert list(build_ping(1)) == [0xFF, 0xFF, 0x01, 0x02, 0x01, 0xFB]
-    assert list(build_ping(2)) == [0xFF, 0xFF, 0x02, 0x02, 0x08, 0xF3]
+    assert list(build_ping(2)) == [0xFF, 0xFF, 0x02, 0x02, 0x01, 0xFA]
+    # v1.rs golden row [0xFF, 0xFF, 0x02, 0x02, 0x08, 0xF3] is REBOOT (0x08) on ID 2.
+    assert list(build_packet(2, INST_REBOOT)) == [0xFF, 0xFF, 0x02, 0x02, 0x08, 0xF3]
 
 
 def test_golden_reset_turn_count_uses_0x0a_not_factory_reset():
@@ -77,7 +80,7 @@ def test_golden_sync_write_packet_matches_reference_bytes():
 
 def test_sync_write_preserves_item_order_and_rejects_bad_items():
     pkt_a = build_sync_write(10, 1, [(5, b'\x01'), (3, b'\x02')])
-    assert pkt_a[6] == 5 and pkt_a[8] == 3
+    assert pkt_a[7] == 5 and pkt_a[9] == 3
     with pytest.raises(ValueError):
         build_sync_write(10, 1, [(5, b'\x01'), (5, b'\x02')])
     with pytest.raises(ValueError):
