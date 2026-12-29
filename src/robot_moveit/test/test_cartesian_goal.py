@@ -388,8 +388,42 @@ def test_accept_seeded_candidate_default_requires_goal_tolerance():
 
 
 def test_accept_seeded_candidate_prefer_local_bounded_stall_only():
-    """Opt-in keeps smooth bounded local stalls but never huge misses or NaN."""
+    """Opt-in keeps smooth local steps only within tight goal residual."""
     from robot_moveit.cartesian_goal import accept_seeded_candidate
-    assert accept_seeded_candidate(0.03, 0.02, True) is True
+    assert accept_seeded_candidate(0.015, 0.02, True) is True
+    assert accept_seeded_candidate(0.019, 0.02, True) is True
+    # 3 cm and 6 cm short stalls must NOT be reported ok via local path:
+    assert accept_seeded_candidate(0.03, 0.02, True) is False
+    assert accept_seeded_candidate(0.055, 0.02, True) is False
     assert accept_seeded_candidate(0.09, 0.02, True) is False
     assert accept_seeded_candidate(float('nan'), 0.02, True) is False
+    assert accept_seeded_candidate(float('inf'), 0.02, True) is False
+    # Explicit caller override still honoured:
+    assert accept_seeded_candidate(
+        0.03, 0.02, True, max_local_residual_m=0.06) is True
+
+
+def test_quaternion_to_axis_angle_and_local_defaults_are_pure_and_tight():
+    """Pin shortest-hemisphere log map and tight 0.02 m local residual cap."""
+    import math as _m
+    from robot_moveit.cartesian_goal import (
+        DEFAULT_GOAL_TOLERANCE_M,
+        DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD,
+        DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M,
+        quaternion_to_axis_angle,
+    )
+    assert DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M == DEFAULT_GOAL_TOLERANCE_M
+    assert DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M == pytest.approx(0.02)
+    assert DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD > 0.0
+    assert quaternion_to_axis_angle((0.0, 0.0, 0.0, 1.0)) == (0.0, 0.0, 0.0)
+    q90 = (0.0, 0.0, _m.sin(_m.pi / 4), _m.cos(_m.pi / 4))
+    got = quaternion_to_axis_angle(q90)
+    assert got[0] == pytest.approx(0.0, abs=1e-12)
+    assert got[1] == pytest.approx(0.0, abs=1e-12)
+    assert got[2] == pytest.approx(_m.pi / 2, abs=1e-12)
+    # Same rotation with negative-w quaternion -> identical shortest log vector.
+    q_neg = tuple(-v for v in q90)
+    got_neg = quaternion_to_axis_angle(q_neg)
+    assert got_neg == pytest.approx(got, abs=1e-12)
+    # Zero quaternion safe -> zero vector.
+    assert quaternion_to_axis_angle((0.0, 0.0, 0.0, 0.0)) == (0.0, 0.0, 0.0)

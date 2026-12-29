@@ -294,10 +294,28 @@ DLS_STALL_PATIENCE = 12
 DLS_MIN_STEP_IMPROVEMENT_M = 1e-6
 
 #: Max position residual (m) at which prefer_local_seed_goal keeps the
-#: smooth seeded DLS joint candidate instead of falling back to the slow
-#: global FK grid (whose wrist-family jumps and 10 s planning stalls shake
-#: held objects loose on micro-legs; #162). Opt-in, default off.
-DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M = 0.06
+#: smooth seeded local DLS joint candidate instead of the global FK grid.
+#: Set equal to DEFAULT_GOAL_TOLERANCE_M (2 cm, #162 iteration 8): pure 3D
+#: position DLS stalls on the orientation-hold cone wall at 25-60 mm residuals,
+#: and a 6 cm cap reported those stalled steps 'ok' (measured iter 7: lift
+#: stalled after 3 legs at 4.1 cm part rise, carry delivered only 0.073 m net
+#: displacement < 0.10 m, placement landed 4.33 cm off target). Tightening the
+#: cap alongside 6D orientation-weighted DLS keeps local motion ONLY for legs
+#: that actually reach their target. Opt-in, default off elsewhere.
+DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M = DEFAULT_GOAL_TOLERANCE_M
+
+#: Orientation task weight (m per radian) in the 6D local DLS residual vector
+#: when ``prefer_local_seed_goal`` is on. 0.16 m/rad is the pad-offset lever arm
+#: (~0.15 m): each radian of tilt away from the grasp orientation counts as
+#: ~16 cm of tip error, so DLS steers orientation BACK toward the hold anchor
+#: on every step instead of drifting blindly to the 10 deg cone wall and
+#: freezing (pure URDF FK math study: 0 grid fallbacks, lift+carry net EEF
+#: displacement 0.116-0.120 m vs 0.070 m for 3D DLS).
+DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD = 0.16
+
+#: Non-improving line-search patience for the 6D orientation-weighted local
+#: solver (two-cone trade-off needs a few extra backtracks near cone boundary).
+DLS_LOCAL_6D_STALL_PATIENCE = 24
 
 #: Axis quality (worst requested axis cosine) a *seed* may have before it is
 #: refused. 0.85 is ~32 deg. A seed is the robot's real configuration -- read
@@ -376,6 +394,28 @@ def is_out_of_reach(target_xyz, shoulder_xyz, reach_radius):
     return distance > reach_radius
 
 
+def quaternion_to_axis_angle(q_xyzw) -> tuple[float, float, float]:
+    """Return rotation vector (axis * angle in rad) of an ``(x, y, z, w)`` quat.
+
+    Pure stdlib math. Canonicalizes to shortest hemisphere (``w >= 0``, angle
+    in ``[0, pi]``) so small local rotations never wrap by ``2*pi``; normalizes
+    non-unit input and returns ``(0, 0, 0)`` for zero-norm input.
+    """
+    x, y, z, w = (float(v) for v in q_xyzw)
+    norm = math.sqrt(x * x + y * y + z * z + w * w)
+    if norm < 1e-12:
+        return (0.0, 0.0, 0.0)
+    x, y, z, w = x / norm, y / norm, z / norm, w / norm
+    if w < 0.0:
+        x, y, z, w = -x, -y, -z, -w
+    sin_half = math.sqrt(x * x + y * y + z * z)
+    if sin_half < 1e-12:
+        return (0.0, 0.0, 0.0)
+    angle = 2.0 * math.atan2(sin_half, w)
+    k = angle / sin_half
+    return (x * k, y * k, z * k)
+
+
 def accept_seeded_candidate(
         best_distance: float, tolerance_m: float, prefer_local_seed_goal: bool,
         max_local_residual_m: float = DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M) -> bool:
@@ -383,9 +423,10 @@ def accept_seeded_candidate(
 
     Default (``prefer_local_seed_goal=False``) preserves exact node behavior:
     accept only within ``tolerance_m``, else fall back to global FK grid. With
-    ``prefer_local_seed_goal=True`` (grasp micro-legs), a bounded local stall
-    (``<= max_local_residual_m`` and finite) is kept as a smooth joint-space
-    step from the measured seed rather than jumping to a far FK-grid cell.
+    ``prefer_local_seed_goal=True`` (grasp micro-legs), the 6D orientation-held
+    local candidate is kept when within ``max_local_residual_m`` (default
+    ``DEFAULT_GOAL_TOLERANCE_M`` = 2 cm, finite) — never for multi-centimetre
+    short stalls that fail to translate the held part.
     """
     d = float(best_distance)
     if math.isfinite(d) and d <= float(tolerance_m):
@@ -1163,8 +1204,117 @@ class CartesianGoalNode(Node):
             return (_distance(point, target_xyz), rotation,
                     _axes_match(rotation, approach_axis, grasp_axis, min_dot))
 
+        def _solve_local_6d(seed, axis_floor, orientation_hold,
+                            hold_reference_quaternion, weight_m_per_rad):
+            """6D position + orientation-weighted local DLS (#162 iter 8).
+
+            Augmented residual is ``[target_xyz - point, w*(u_ref - u_cur)]``
+            with ``u`` the axis-angle vector of the link quaternion and ``w``
+            the lever-arm weight. Backtracking accepts a step when the
+            *augmented* residual norm decreases while axis floor and hard
+            orientation-hold cone still hold; ``best`` tracks the smallest
+            true Euclidean POSITION residual among accepted states, so
+            returned ``distance`` stays metres of position error only.
+            """
+            import numpy as np
+
+            floor = min_dot if axis_floor is None else float(axis_floor)
+            hold = (math.pi if orientation_hold is None
+                    else float(orientation_hold))
+            w = float(weight_m_per_rad)
+            count = len(names)
+            q = [min(max(float(value), low), high)
+                 for value, (low, high) in zip(seed, bounds)]
+            point, rot0 = _offset_point(q)
+            seed_quaternion = _matrix_to_quaternion(rot0)
+            ref_quat = (hold_reference_quaternion
+                        if hold_reference_quaternion is not None
+                        else seed_quaternion)
+            rlq = quaternion_to_axis_angle(ref_quat)
+            target_aug = np.asarray(
+                [float(target_xyz[0]), float(target_xyz[1]), float(target_xyz[2]),
+                 w * rlq[0], w * rlq[1], w * rlq[2]], dtype=float)
+            aug_dim = 6
+
+            def _aug(positions):
+                pt, rot = _offset_point(positions)
+                lq = quaternion_to_axis_angle(_matrix_to_quaternion(rot))
+                return np.asarray(
+                    [pt[0], pt[1], pt[2],
+                     w * lq[0], w * lq[1], w * lq[2]], dtype=float)
+
+            cur_aug = _aug(q)
+            best_pos_d = _distance(point, target_xyz)
+            best = (list(q), float(best_pos_d))
+            best_aug_err = float(np.linalg.norm(target_aug - cur_aug))
+            damping = DLS_DAMPING0
+            stalled = 0
+
+            for _iteration in range(DLS_ITERATIONS):
+                cur_aug = _aug(q)
+                err = target_aug - cur_aug
+                aug_norm = float(np.linalg.norm(err))
+                if aug_norm <= DLS_POSITION_TOL_M:
+                    break
+                jacobian = np.zeros((aug_dim, count))
+                for column in range(count):
+                    low, high = bounds[column]
+                    delta = DLS_STEP_EPS_RAD
+                    trial = list(q)
+                    trial[column] += delta
+                    if trial[column] > high:
+                        trial[column] = q[column] - delta
+                        if trial[column] < low:
+                            continue
+                    actual_d = trial[column] - q[column]
+                    if actual_d == 0.0:
+                        continue
+                    moved = _aug(trial)
+                    jacobian[:, column] = (moved - cur_aug) / actual_d
+                gram = (jacobian @ jacobian.T
+                        + (damping * damping) * np.eye(aug_dim))
+                step = jacobian.T @ np.linalg.solve(gram, err)
+                accepted = False
+                for attempt in range(DLS_BACKTRACK_STEPS):
+                    scale = 0.5 ** attempt
+                    candidate = [min(max(q[i] + scale * float(step[i]), low),
+                                     high)
+                                 for i, (low, high) in enumerate(bounds)]
+                    moved, rotation = _offset_point(candidate)
+                    cand_aug = _aug(candidate)
+                    cand_aug_norm = float(
+                        np.linalg.norm(target_aug - cand_aug))
+                    if (cand_aug_norm < aug_norm
+                            and _axis_quality(
+                                rotation, approach_axis, grasp_axis) >= floor
+                            and _within_orientation_hold(
+                                rotation, seed_quaternion, hold,
+                                hold_reference_quaternion)):
+                        accepted = True
+                        break
+                if accepted:
+                    q = candidate
+                    damping = max(damping / 2.0, DLS_DAMPING_MIN)
+                    pos_d = _distance(moved, target_xyz)
+                    if pos_d < best[1]:
+                        best = (list(q), float(pos_d))
+                else:
+                    damping = min(damping * 2.0, DLS_DAMPING_MAX)
+                cur_aug_now = _aug(q)
+                cur_aug_norm = float(
+                    np.linalg.norm(target_aug - cur_aug_now))
+                if best_aug_err - cur_aug_norm < DLS_MIN_STEP_IMPROVEMENT_M:
+                    stalled += 1
+                    if stalled >= DLS_LOCAL_6D_STALL_PATIENCE:
+                        break
+                else:
+                    stalled = 0
+                    best_aug_err = min(best_aug_err, cur_aug_norm)
+            return best
+
         def _solve(seed, axis_floor=None, orientation_hold=None,
-                   hold_reference_quaternion=None):
+                   hold_reference_quaternion=None,
+                   orientation_weight=0.0):
             """Damped-least-squares descent on the offset point from ``seed``.
 
             The same algorithm `robot_backends`' IK uses on this arm (a
@@ -1193,6 +1343,11 @@ class CartesianGoalNode(Node):
             (``hold_reference_quaternion`` when given, else the seed's own
             orientation). Returns ``(positions, distance)``.
             """
+            if orientation_weight and float(orientation_weight) > 0.0:
+                return _solve_local_6d(
+                    seed, axis_floor, orientation_hold,
+                    hold_reference_quaternion,
+                    float(orientation_weight))
             import numpy as np
 
             floor = min_dot if axis_floor is None else float(axis_floor)
@@ -1397,11 +1552,17 @@ class CartesianGoalNode(Node):
                     if ref_joints is not None and len(ref_joints) == len(names):
                         hold_reference_quat = _matrix_to_quaternion(
                             _offset_point(ref_joints)[1])
+                prefer_local = bool(
+                    _parameter_or_none(self, 'prefer_local_seed_goal')
+                    or False)
                 refined, best_distance = _solve(
                     trial,
                     axis_floor=(0.0 if hold_value is not None else quality),
                     orientation_hold=hold_value,
-                    hold_reference_quaternion=hold_reference_quat)
+                    hold_reference_quaternion=hold_reference_quat,
+                    orientation_weight=(
+                        DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD
+                        if prefer_local else 0.0))
                 self.get_logger().info(
                     '%s seeded joint goal -> residual %.4f m (axis %.3f) %s'
                     % (side, best_distance, _axis_quality(
@@ -1414,9 +1575,6 @@ class CartesianGoalNode(Node):
                 # goal 60 mm away executed as a 0.3 mm move, with every stage
                 # "ok". The tolerance is the contract, so a short descent falls
                 # through to the global grid, which enforces it.
-                prefer_local = bool(
-                    _parameter_or_none(self, 'prefer_local_seed_goal')
-                    or False)
                 if accept_seeded_candidate(
                         best_distance, self._goal_tolerance_m, prefer_local):
                     if best_distance > self._goal_tolerance_m:
