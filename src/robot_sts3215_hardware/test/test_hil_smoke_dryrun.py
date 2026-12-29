@@ -111,7 +111,7 @@ def test_hil_codec_matches_reference_protocol_module(hil):
     for size, sign_bit, lo, hi in (
             (2, None, 0, 65535),
             (2, 10, -1023, 1023),
-            (2, 11, -1023, 1023),
+            (2, 11, -2047, 2047),
             (2, 15, -32767, 32767)):
         vals = [lo, hi, (lo + hi) // 2] + [rng.randint(lo, hi) for _ in range(80)]
         for val in vals:
