@@ -20,9 +20,10 @@
 column:
   # Column fully stowed. The base frame's z origin, i.e. no extension.
   min_height: 0.0
-  # Reconciled model travel on the BOM 600 mm rail kit (~0.50 m usable stroke,
-  # soft limit strictly inside endstops). Mount datum reaches 0.645 m above
-  # axle height at max, reaching a 0.90 m counter top with SO-101 reach (#185).
+  # Reconciled model travel on the BOM 600 mm rail kit (#185). Equals URDF
+  # hard_max (policy == capability pin); driver soft limits 0.005..0.445 m sit
+  # inside limit switches and mechanical bumpers (hardware-bom.md). Shoulder
+  # sits 0.50 m above mount datum (URDF reach ~1.195 m above floor at max).
   max_height: 0.45
 
 # Speed caps per body axis. Keys are the MotionAxis member values; all three

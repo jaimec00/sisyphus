@@ -19,7 +19,7 @@ before ordering. Nothing on this list has been purchased.
 |---|---|---:|---:|---:|---|
 | 1 | **SO-ARM101 (SO-101) arm kit** — 6-DOF follower arm: 6× 12 V STS3215 servos, servo driver board, 3D-printed structural parts, cables | 2 | $295 | $590 | Seeed "SO-ARM101 Pro Unassembled Bundle" (seeedstudio.com/SO-ARM101-Pro-Unassembled-Bundle.html). Kits are sold as a leader+follower pair — one bundle gives one 12 V follower arm (what the model is) plus one 7.4 V leader arm (keep for teleop or spare). The "Pro Kit" ($299) is the pre-assembled variant; the "Pro Servo Motor Kit" ($189) drops the printed parts (if you print them yourself). |
 | 2 | **LeKiwi Kit (12 V)** — 3-omniwheel holonomic base: 3× STS3215 30 kg servos, 3× 100 mm omni wheels, 12 V 4500 mAh battery, 12→5 V DC-DC, 3D-printed base parts, cables | 1 | $175 | $175 | Seeed (seeedstudio.com/Lekiwi-Kit-p-6501.html) — in stock. Does **not** include a Raspberry Pi or camera. |
-| 3 | **Column: linear-rail kit** — 2× HGR20 600 mm rails, 1× RM1605 600 mm ball screw (BF12/BK12, DSG16H nut housing, coupling), 4× HGH20CA blocks | 1 | $80.98 | $80.98 | Amazon B08Q38744X. This kit is **600 mm**. The model column travel is **0.00–1.20 m**. Those are not the same number. |
+| 3 | **Column: linear-rail kit** — 2× HGR20 600 mm rails, 1× RM1605 600 mm ball screw (BF12/BK12, DSG16H nut housing, coupling), 4× HGH20CA blocks | 1 | $80.98 | $80.98 | Amazon B08Q38744X. This kit is **600 mm**; model column travel is reconciled to **0.00–0.45 m** (#185), matching `0.45 travel + 0.08 carriage + 0.07 overtravel = 0.60 m` mast length. Nominal ~0.50 m usable stroke after blocks/nut housing is **unverified — measure on bench before order**. |
 | 4 | **STS3215 12 V 30 kg servo** — column drive (1) + spare (1) | 2 | ~$25 | ~$50 | Same servo as the arms/base (single bus). Seeed STS3215-30KG-Serial-Servo or RobotShop (~$32). |
 | 5 | **Orbbec Gemini 335** — head RGB-D camera | 1 | $264 | $264 | B&H 100100476 (RobotShop $304). Can be deferred until the perception path is built — the sim runs on ground-truth poses. |
 | 6 | **Column carriage, arm mounts, fingertip pads** — 3D-printed bracketry (or a print service) + fasteners/wire | 1 | ~$50 | ~$50 | Print at home or a service; the fingertip is a swappable link — the stock flat pads are in the model, a shaped pad is a later swap. |
@@ -142,7 +142,8 @@ physical TTL serial buses** (logical robot model unchanged):
   mode (`Mode` register address `33` value `0`), base wheels in velocity mode
   (`value 1`), and the ball-screw column in **Feetech `STEP` mode (`value 3`)**
   because single-turn position mode spans one screw lead only (5 mm at nominal
-  RM1605 pitch -> 120 revolutions for 600 mm, 240 for 1.2 m — see #185). The
+  RM1605 pitch -> 120 revolutions for 600 mm screw length, **90 revolutions for the
+  reconciled 0.45 m model travel** — see #185 and multi-turn math below). The
   STS3215 mode values `0=position, 1=velocity, 2=pwm, 3=step` and register map
   are verified against Feetech's control table (`rustypot` STS3215 definition):
   `Goal_Position` address `42` (2 B sign-magnitude bit 15), `Goal_Speed` address
@@ -164,6 +165,125 @@ physical TTL serial buses** (logical robot model unchanged):
   `(serial_port, servo_id, mode, direction_sign, homing_offset)` in one config
   table rather than assuming global bus-wide numeric IDs.
 
+### Column drive math, endstop stack-up and homing plan (#185)
+
+**Ball-screw lead and step conversion** (`ColumnScrewModel` in
+`robot_hardware_sts3215.mapping`, unit-tested in #213):
+
+- Nominal lead `lead_m_per_rev = 0.005 m/rev` (`RM1605` = 16 mm nominal diameter,
+  **5 mm pitch**), encoder `4096 steps/rev`:
+  - `steps_per_metre = 4096 / 0.005 = 819,200 steps/m` (`819.2 steps/mm`;
+    `1 step ≈ 1.22 µm`).
+  - Displacement `delta_m` -> signed screw steps `round(direction * delta_m *
+    steps_per_metre)`; joint metres from screw steps is the exact inverse.
+  - Revolutions for stroke `s` = `s / lead_m_per_rev`:
+    - `0.45 m` full reconciled travel = **`90` revolutions** = `368,640` encoder steps.
+    - `0.30 m` default `start_column_height` = `60` revolutions = `245,760` steps.
+    - Full `600 mm` screw length = `120` revolutions (never traversed — software
+      travel ends at `0.45 m`).
+  - **UNVERIFIED — bench-verify before purchase:** `RM1605` is also sold with
+    10 mm or 20 mm leads. Confirm Amazon B08Q38744X ships **5 mm lead** and
+    measure carriage travel for exactly one screw revolution on the bench
+    before flashing `lead_m_per_rev` or `direction` (`+1`/`-1`).
+
+**Operating mode & multi-turn position tracking (verified register map):**
+
+- Column runs in Feetech **`STEP` mode (`operating_mode` addr `33` = `3`)**
+  because position mode (`0`) commands a single-turn angle only, while a
+  `0.45 m` stroke spans `90` screw revolutions. In `STEP` mode, `goal_position`
+  (addr `42`, sign-mag bit 15) commands **relative step deltas**; `plan_bus_writes`
+  splits every relative move into chunks of at most `MAX_STEP_CHUNK_M = 0.02 m`
+  (`20 mm`, `16,384` steps per chunk) so a single command can never request an
+  unbounded slew.
+- `present_position` (addr `56`, **2 bytes**, sign-magnitude bit 15 per
+  `rustypot` STS3215 table) is a **single-turn** reading modulo `4096`.
+  Multi-turn height is tracked in software by `MultiTurnTracker` using
+  `unwrap_single_turn_delta` (shortest circular difference on `0..4095`).
+  - **Sampling-rate constraint:** shortest-delta unwrap is unambiguous only if
+    the screw turns **less than half a revolution per read period**. At 45 rpm
+    (`0.75 rev/s`) half a turn takes `~0.67 s`; the `ros2_control` state loop at
+    `50–100 Hz` has >60× margin (**verify effective serial poll rate per bus on
+    bench**, including 4-servo Bus C sync-read cycle time).
+  - On homing switch-edge latch (and only there), issue Feetech **turn-count
+    reset `0x0A`** (`INST_RESET_TURN_COUNT` — zeroes internal turn count without
+    touching EEPROM ID or position limits; **never send `0x06` parameter
+    restore**), then call `MultiTurnTracker.reanchor(raw_position)` so
+    accumulated steps do not jump by a whole turn on the next sample.
+
+**Mechanical stack-up along column coordinate `q` (metres, upward +z):**
+
+Strict order, from bottom to top (`hard_min = 0.00`, `hard_max = 0.45` equal URDF
+`column.min/max_height` in `limits.yaml` because the `policy == capability`
+gate in `test_description.py` pins them equal):
+
+```text
+bottom bumper contact (~-0.015) < hard_min (0.000) < bottom switch trip (~0.002)
+  < soft_min (0.005) < ... normal work range (start 0.30) ...
+  < soft_max (0.445) < top switch trip (~0.448) < hard_max (0.450)
+  < top bumper contact (~+0.465)
+```
+
+- `soft_min = 0.005`, `soft_max = 0.445` in `mapping.py` are **5 mm inside**
+  `hard_min`/`hard_max` so normal post-homing motion never touches a limit
+  switch; clamping uses `clamp_target` against `soft_min`/`soft_max` on the
+  hardware path while `SafetyLayer` and URDF enforce `0.00`/`0.45` policy/capability.
+- **Bottom and top limit switches** (BOM row **E2**, first of the 3 switches;
+  the 3rd E2 switch is a redundant home/index fiducial only if single-switch
+  repeatability proves insufficient — bench check) are mounted so their trip
+  edges sit **between `soft_min`/`soft_max` and `hard_min`/`hard_max`** — which is
+  exactly where `ColumnHomingMachine` expects the min switch ("between `soft_min`
+  and the mechanical endstop").
+- **Mechanical endstop bumpers** (E2 rail-end hard-stop bumpers / screw collar
+  stops) are placed **outside** `hard_min`/`hard_max` with **>=15 mm clearance**
+  to software travel limits (and outside the switch trip points by >=10 mm), so
+  switch trip always precedes metal-on-metal contact and a bumper is never part
+  of normal positioning.
+- **Electrical & debounce plan:** wire all three E2 switches **normally-closed
+  (NC, series failsafe loop or individually pulled-up GPIO inputs)** so a broken
+  wire or disconnected connector reads as "switch tripped / stop" rather than
+  "clear to drive". Software debounce `>= 5 ms` on switch state transitions,
+  independent of software limits; **physical E-stop (`E1`)** cuts 12 V servo bus
+  power externally to all software. **UNVERIFIED:** exact switch model, contact
+  bounce time, bracket placement offsets and measured bumper-to-switch spacing
+  must be measured on the bench (`NC` polarity, repeatability over 20 cycles,
+  and actual clearance numbers recorded back here) before powered motion.
+
+**Homing sequence and required timeout overrides (`ColumnHomingMachine`):**
+
+1. **Preconditions:** watchdog armed (`CommandWatchdog`), bus comms healthy, no
+   hard fault active. If min switch reads tripped **before** `start()`, machine
+   enters backoff first (or faults as stuck-switch if backoff fails to clear it —
+   never drives further down into an already-tripped switch).
+2. **`seek_fast`:** drive toward min switch (`switch_dir = -1.0`, default) at
+   `fast_speed_mps` until min switch asserts.
+3. **`backoff`:** reverse direction for `backoff_m = 0.01 m` off the switch until
+   switch clears (verifies switch releases and establishes backoff reference).
+4. **`seek_slow`:** re-approach slowly at `slow_speed_mps` (`< fast_speed_mps`);
+   on switch rising edge latch position, command `0.0 m/s` immediately, issue
+   `0x0A` turn-count reset + `MultiTurnTracker.reanchor(...)`, record the switch
+   edge offset as the homing reference and enter **`homed`**. Only after
+   `is_homed` is `True` are normal soft limits enabled for motion.
+5. **Fault handling (any phase):** `phase_timeout_s` exceeded, `total_timeout_s`
+   exceeded, backwards clock, non-finite measured position, or switch stuck
+   asserted through backoff -> enter `fault` and command **`0.0 m/s` velocity
+   immediately** (never continue driving into an endstop on a missing/stuck
+   switch). Recovery requires clearing fault and restarting homing from a safe
+   position.
+- **CRITICAL bench override — code defaults are too fast/short for a direct
+  45 rpm STS3215 on a 5 mm lead (flagged explicitly for bench verification):**
+  `ColumnHomingMachine` defaults are `fast_speed_mps=0.05`, `slow_speed_mps=0.01`,
+  `phase_timeout_s=15.0`, `total_timeout_s=45.0`, `max_seek_travel_m=1.0`. At the
+  verified max linear speed `~0.00375 m/s` (45 rpm on 5 mm lead), homing from the
+  top (`q ≈ 0.445 m`) to the min switch (`~0.002 m`) travels `~0.443 m`, taking
+  **`~120 s` even at full 45 rpm** — longer than the `45 s` default total timeout,
+  which would fault every cold-start homing from high travel. Therefore, **if the
+  actuator choice keeps a 45 rpm STS3215 on a 5 mm lead**, hardware configuration
+  MUST pass explicit constructor overrides such as:
+  `fast_speed_mps=0.0035`, `slow_speed_mps=0.0015` (strictly `< fast_speed_mps`),
+  `backoff_m=0.01`, `phase_timeout_s=180.0`, `total_timeout_s=300.0`,
+  `max_seek_travel_m=0.60`. Recompute these from measured no-load/under-load
+  screw rpm on the bench if a different actuator or gear ratio is selected.
+
 ## What is not on this list
 
 - **Compute** — no onboard computer is listed for a first bring-up. An onboard
@@ -184,7 +304,8 @@ physical TTL serial buses** (logical robot model unchanged):
 - **Base** — LeKiwi 3-omniwheel holonomic, `base_radius = 0.125 m`,
   `wheel_radius = 0.05 m` (the URDF's numbers, from LeRobot's `lekiwi.py`).
 - **Column** — single STS3215 on a linear rail, one prismatic joint
-  `column_lift`. Model travel is 0.00–1.20 m. The candidate rail kit is 600 mm.
+  `column_lift`. Model travel is **0.00–0.45 m**, reconciled to the 600 mm rail
+  kit (#185).
 - **Camera** — one head-mounted RGB-D on `column_top`, REP-103 optical frame
   (the frame exists in the URDF).
 
@@ -196,13 +317,17 @@ physical TTL serial buses** (logical robot model unchanged):
   URDF/MJCF.
 - The rail kit's block count (4× HGH20CA) is what a linear-rail column uses;
   the printed carriage must match HGH20CA mounting.
-- **600 mm rail vs 1.20 m model travel** — a 600 mm rail cannot provide 1.20 m
-  of travel. Reconcile those numbers before any purchase.
+- **600 mm rail vs model travel — RESOLVED for stroke (#185):** model travel is
+  now **0.00–0.45 m** everywhere (URDF, `limits.yaml`, BOM, `spec.md`, tests).
+  Still **measure actual carriage travel between blocks/nut housing on the
+  physical kit before purchase** to confirm usable stroke >= ~0.465 m needed
+  to reach `hard_max` + top bumper clearance without binding.
 - Prices/stock move — re-check the links above before ordering.
-- **Before ordering, close:** column actuator + stroke decision (#185 — the
+- **Before ordering, close:** column **actuator / speed** decision (#185 — the
   verified 45 rpm STS3215 on a 5 mm lead gives only ~3.75 mm/s linear speed vs
-  0.15 m/s policy cap, plus 600 mm kit rail vs 1.20 m model travel and ~0.50 m
-  usable stroke); LiDAR vs RGB-D-only localization choice (#195); confirm 12 V
+  0.15 m/s policy cap and makes full-stroke homing ~2 minutes at slow seek;
+  stroke itself is now reconciled at 0.45 m and ~0.50 m usable rail stroke is
+  flagged for bench measurement); LiDAR vs RGB-D-only localization choice (#195); confirm 12 V
   STS3215 (ST-3215-C018 class) SKU on every arm/base kit link and regulated 12 V
   PSU spec; exact `E1`–`E6` retail quotes; SO-101 base mount plate / HGR20 4-block
   carriage mounting holes.
