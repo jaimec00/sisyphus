@@ -283,8 +283,8 @@ LOWER_XY_SETTLE_MIN_GAIN_M = 0.001
 #:      horizontal while the held part turns ~16 deg in yaw (``45`` deg limit).
 #:      Placement ``xy`` error in offline exact-solver MC was ~1.4 mm mean
 #:      (<3 mm max over 20 perturbed trials, ~15 mm 3D after support settle).
-PLACE_ANCHOR_YAW_RAD = math.radians(-17.0)
-PLACE_ANCHOR_YAW_RAMP_LEGS = 5
+PLACE_ANCHOR_YAW_RAD = math.radians(-15.0)
+PLACE_ANCHOR_YAW_RAMP_LEGS = 4
 
 #: The upright ``remote`` stands on its 0.18 x 0.02 m edge, so its centre is
 #: half its 0.05 m face height (local +y) above the support it rests on
@@ -836,7 +836,7 @@ class PickAndPlaceSequencer(GraspSequencer):
         Keeps the 14/14 ``grasp_holds`` horizontal-jaw grasp/lift untouched;
         during carry the orientation-hold anchor yaw about world ``z`` ramps
         linearly from ``0`` to ``PLACE_ANCHOR_YAW_RAD`` over
-        ``PLACE_ANCHOR_YAW_RAMP_LEGS`` legs (``<= 3.4`` deg per step, inside the
+        ``PLACE_ANCHOR_YAW_RAMP_LEGS`` legs (``<= 3.75`` deg per step, inside the
         unchanged ``GRIP_ORIENTATION_HOLD_RAD`` = 10 deg cone on every leg).
         Uses ``y_bias`` integral (``CARRY_Y_BIAS_GAIN`` clamped to
         ``CARRY_Y_BIAS_MAX_M``) to cancel inner solver cross-axis drift and a
@@ -1044,12 +1044,16 @@ class PickAndPlaceSequencer(GraspSequencer):
                         % (index, xy_err, z_err))
                     return None
                 if ceiling_hit:
-                    # Local IK refused this goal shape: do NOT release in hover;
-                    # retry next leg as small pure-vertical descent within budget.
-                    pure_vertical = True
-                    self._log('lower leg %d hit local IK ceiling; next leg '
-                              'retries pure vertical step' % index)
-                    continue
+                    # Local IK ceiling on lower (planning-scene collision filter
+                    # or cone limit): stop lowering cleanly at once and proceed
+                    # to measured gentle release instead of running 10 failed
+                    # multi-start legs (~200 s of NO_IK retries with zero arm
+                    # motion, measured on run 52559136627 where release then
+                    # happened from hover after a 195 s budget loop and also
+                    # risks /cartesian_goal 240 s timeouts on some legs).
+                    self._log('lower clean local IK ceiling stop at leg %d; '
+                              'proceeding to measured release' % index)
+                    break
                 after = (float(staged[0]), float(staged[1]), float(staged[2]))
                 self._lower_history.append(
                     (index, tuple(float(value) for value in after), goal))
