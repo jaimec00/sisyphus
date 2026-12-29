@@ -1813,7 +1813,8 @@ class GraspSequencer:
             # that rode over the top face presses nothing, and the lift then
             # leaves the part on its support.
             result.pad_bearing = self._verdict(
-                result, 'pad_bearing', self.pad_bearing,
+                result, 'pad_bearing',
+                lambda: self.pad_bearing(result.grip_geometry),
                 lambda value: (value[0], _describe(value)))
             self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
             # The lift/carry offsets are measured from where the fingers
@@ -1967,33 +1968,27 @@ class GraspSequencer:
         return out
 
     def _close_step(self, commanded, actual):
-        """Log one close step's pads/object/base (the close's play-by-play).
+        """Log close-step jaw lag and pad/object offset with minimal queries.
 
-        The close is where a pinch is won or lost, and the sim is the only place
-        that shows *how*: the jaw lag says how hard the pads are pressing (its
-        absence says they are on air), and the pads-vs-object offset says whether
-        the part is still between them or has been shoved out of the fingers.
-        Emitted per step -- ~35 lines -- so a failing grasp carries the order in
-        which it came apart.
+        Close walk runs ~35 fine steps under growing load: keep diagnostics to
+        3 GetBodyState reads (jaws once shared for ``pads`` + object) instead of
+        6 duplicate body reads plus base per step so the close itself takes
+        seconds less of stationary contact creep (#162).
         """
         try:
-            pads = self.pad_midpoint_world()
+            upper = self._sim_body_pose(UPPER_JAW_BODY % self._side)
+            lower = self._sim_body_pose(LOWER_JAW_BODY % self._side)
             object_point = self.object_world_point()
-            base = self.base_world_pose()
-            tips = self._pad_lowest_corners()
         except SequenceError as exc:
             self._log('close step cmd=%.4f jaw=%.4f unavailable (%s)'
                       % (commanded, actual, exc))
             return
+        pads = pad_midpoint(upper, lower, 0.0)
         offset = tuple(float(object_point[i] - pads[i]) for i in range(3))
-        self._log('close step cmd=%.4f jaw=%.4f lag=%.4f pads=%s obj-pads=%s '
-                  'base=%s yaw=%.2f tilt=%.1f deg tip_low=%s'
+        self._log('close step cmd=%.4f jaw=%.4f lag=%.4f pads=%s obj-pads=%s'
                   % (commanded, actual, commanded - actual,
                      tuple(round(float(v), 4) for v in pads),
-                     tuple(round(float(v), 4) for v in offset),
-                     tuple(round(float(v), 4) for v in base[0]),
-                     _yaw_deg(base[1]), _tilt_deg(base[1]),
-                     tuple(round(tip, 4) for _, tip in tips)))
+                     tuple(round(float(v), 4) for v in offset)))
 
     def _trace(self, label):
         """Log the sim's pads/object/base at one moment (diagnostics, R7).

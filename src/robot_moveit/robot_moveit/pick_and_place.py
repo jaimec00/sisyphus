@@ -668,7 +668,8 @@ class PickAndPlaceSequencer(GraspSequencer):
                     'the jaw reached the commanded angle without stalling -- '
                     'it closed on air'))
             result.pad_bearing = self._verdict(
-                result, 'pad_bearing', self.pad_bearing,
+                result, 'pad_bearing',
+                lambda: self.pad_bearing(result.grip_geometry),
                 lambda value: (value[0], _describe(value)))
             self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
             lift_origin = self._stage(

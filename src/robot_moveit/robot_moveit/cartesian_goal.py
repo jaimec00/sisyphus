@@ -285,6 +285,13 @@ DLS_POSITION_TOL_M = 1e-4
 #: shrinks the rotation too, so a smaller step is often acceptable where the
 #: full one is not (see ``_solve``). 12 halvings = 1/4096 of the step.
 DLS_BACKTRACK_STEPS = 12
+#: Patience in consecutive non-improving iterations before DLS stops early
+#: and returns its best candidate. Once a descent sits on an orientation/
+#: axis cone wall, remaining iterations reject all 12 backtracks or gain
+#: <1 um while calling RobotState.update() hundreds of times -- seconds
+#: of stationary loaded hang per micro-leg (#162).
+DLS_STALL_PATIENCE = 12
+DLS_MIN_STEP_IMPROVEMENT_M = 1e-6
 
 #: Axis quality (worst requested axis cosine) a *seed* may have before it is
 #: refused. 0.85 is ~32 deg. A seed is the robot's real configuration -- read
@@ -1174,6 +1181,7 @@ class CartesianGoalNode(Node):
             error = np.asarray(target_xyz, dtype=float) - np.asarray(point, dtype=float)
             best = (list(q), float(np.linalg.norm(error)))
             damping = DLS_DAMPING0
+            stalled = 0
             for iteration in range(DLS_ITERATIONS):
                 step_length = float(np.linalg.norm(error))
                 if step_length <= DLS_POSITION_TOL_M:
@@ -1222,6 +1230,7 @@ class CartesianGoalNode(Node):
                                 hold_reference_quaternion)):
                         accepted = True
                         break
+                best_before = best[1]
                 if accepted:
                     q, point, error = candidate, moved, candidate_error
                     damping = max(damping / 2.0, DLS_DAMPING_MIN)
@@ -1229,6 +1238,12 @@ class CartesianGoalNode(Node):
                         best = (list(q), float(np.linalg.norm(error)))
                 else:
                     damping = min(damping * 2.0, DLS_DAMPING_MAX)
+                if best_before - best[1] < DLS_MIN_STEP_IMPROVEMENT_M:
+                    stalled += 1
+                    if stalled >= DLS_STALL_PATIENCE:
+                        break
+                else:
+                    stalled = 0
             return best
 
         def _score(distance, rotation):
