@@ -1624,7 +1624,7 @@ class GraspSequencer:
                 break
         return history
 
-    def _move_preserving_grip(self, world_point, **scaling):
+    def _move_preserving_grip(self, world_point, *, hold_ref_joints=None, **scaling):
         """Move to ``world_point`` *without* leaving the grasp's wrist branch.
 
         The lift and carry goals are only a few centimetres from the grasp,
@@ -1660,6 +1660,8 @@ class GraspSequencer:
         # from this fixed grasp orientation (stops 5-deg-per-leg random walk).
         if self._hold_ref_joints is None and seed:
             self._hold_ref_joints = [float(v) for v in seed]
+        active_ref = (list(hold_ref_joints) if hold_ref_joints is not None
+                      else self._hold_ref_joints)
         values = {
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE,
                                      GRIP_ORIENTATION_HOLD_RAD),
@@ -1667,7 +1669,7 @@ class GraspSequencer:
                             [float(v) for v in seed]),
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY,
-                list(self._hold_ref_joints or [])),
+                list(active_ref or [])),
             'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, True),
         }
         if scaling.get('velocity_scaling') is not None:
@@ -2014,7 +2016,8 @@ class GraspSequencer:
                 result.stages.append(('cleanup', False, str(exc)))
         return result
 
-    def _carry_leg_once(self, result, index, goal, delta_x):
+    def _carry_leg_once(self, result, index, goal, delta_x,
+                        hold_ref_joints=None):
         """Execute one carry leg via ``_stage`` with clean local-IK-ceiling stop.
 
         On success records ``('carry_<index>', True, (obj_x, obj_y, obj_z,
@@ -2038,7 +2041,8 @@ class GraspSequencer:
         def _action():
             self._move_preserving_grip(
                 goal, velocity_scaling=LIFT_VELOCITY_SCALING,
-                acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                acceleration_scaling=LIFT_ACCELERATION_SCALING,
+                hold_ref_joints=hold_ref_joints)
             after_pt = self.object_world_point()
             return (float(after_pt[0]), float(after_pt[1]),
                     float(after_pt[2]), float(delta_x))

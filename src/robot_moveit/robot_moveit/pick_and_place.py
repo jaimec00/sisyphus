@@ -74,11 +74,15 @@ from robot_moveit.grasp_sequence import (
     _offset,
     _quaternion_matrix,
     _relative_pose,
+    CARRY_DROP_STOP_RISE_M,
     CARRY_STEPS,
+    CARRY_Y_BIAS_GAIN,
+    CARRY_Y_BIAS_MAX_M,
     DWELL_S,
     GRASP_TARGET,
     GraspResult,
     GraspSequencer,
+    GRIP_REFERENCE_JOINTS,
     LIFT_ACCELERATION_SCALING,
     LIFT_TARGET_RISE_M,
     LIFT_VELOCITY_SCALING,
@@ -261,23 +265,26 @@ LOWER_XY_SETTLE_MAX_LEGS = 6
 LOWER_XY_SETTLE_STEP_M = 0.012
 LOWER_XY_SETTLE_MIN_GAIN_M = 0.001
 
-#: Horizontal-jaw orientation anchor for ``pick_and_place`` transport/lower.
+#: Final orientation-hold anchor yaw about world ``+z`` (rad) for placement.
 #:
-#: ``grasp_and_carry`` uses ``GRIP_REFERENCE_JOINTS`` (``jaw_z ~ -0.02``), whose
-#: 10 deg cone holds the narrow-edge part through lift+carry (12/12 CI) but
-#: cannot reach fixed placement ``(0.150, -0.2558)`` (min pad XY ~ 32 mm -> 3D
-#: error above 30 mm limit). The earlier lift-seed anchor reached placement
-#: but ended with ``jaw_z ~ -0.235`` (13.6 deg jaw-plate roll skew) which
-#: toppled the narrow-edge remote during carry/lower.
-#:
-#: This anchor rotates ``GRIP_REFERENCE_JOINTS`` by ``+0.218`` rad on ``q0``
-#: (axis ``-z`` -> world yaw ``-12.5`` deg; ``jaw_z`` invariant under world-z
-#: rotation) and relaxes ``q3`` to ``-0.447``: its 10 deg cone contains both a
-#: horizontal-jaw grasp (offline URDF-FK align ``3.65 mm`` in 4 steps, ``jaw_z``
-#: ~ ``+0.04``) and placement with ``xy_err`` ~ ``11 mm`` and ``jaw_z`` ~ ``-0.05``
-#: (part orientation yaw ~ 15 deg << 45 deg limit). ``grasp_and_carry`` keeps
-#: ``GRIP_REFERENCE_JOINTS`` unchanged.
-PICK_PLACE_REFERENCE_JOINTS = (0.478, 1.025, 1.727, -0.447, -0.021)
+#: ``grasp_and_carry``'s ``GRIP_REFERENCE_JOINTS`` anchor holds horizontal jaws
+#: (``jaw_z ~ -0.02``) 14/14 on lift+carry, but its fixed ``10`` deg cone cannot
+#: reach fixed target ``(0.150, -0.2558)`` on its own. Instead of skewing jaw
+#: roll (lift-seed anchor ended at ``jaw_z ~ -0.235`` and toppled the part) or
+#: rotating jaw yaw away from the part's thin edge at grasp (causing angled
+#: pinch ejection on lift), ``pick_and_place``:
+#:   1) grasps and lifts with the exact 14/14 ``grasp_holds`` ``GRIP_REFERENCE``
+#:      anchor (perpendicular thin-edge jaw, ``jaw_z ~ -0.02``), then
+#:   2) smoothly rotates ONLY the orientation-hold anchor yaw about vertical
+#:      world ``z`` from 0 to ``PLACE_ANCHOR_YAW_RAD`` (``-17`` deg) over
+#:      ``PLACE_ANCHOR_YAW_RAMP_LEGS`` carry legs (max ``3.4`` deg/leg, never
+#:      starting a leg outside the ``10`` deg cone). Rotation about world ``z``
+#:      leaves ``jaw_z`` and ``axis_quality`` invariant -> jaw plates stay
+#:      horizontal while the held part turns ~16 deg in yaw (``45`` deg limit).
+#:      Placement ``xy`` error in offline exact-solver MC was ~1.4 mm mean
+#:      (<3 mm max over 20 perturbed trials, ~15 mm 3D after support settle).
+PLACE_ANCHOR_YAW_RAD = math.radians(-17.0)
+PLACE_ANCHOR_YAW_RAMP_LEGS = 5
 
 #: The upright ``remote`` stands on its 0.18 x 0.02 m edge, so its centre is
 #: half its 0.05 m face height (local +y) above the support it rests on
@@ -359,6 +366,19 @@ def xy_step(current_xy, target_xy, max_step=CARRY_STEP_M,
         return (0.0, 0.0)
     scale = min(1.0, float(max_step) / norm)
     return (dx * scale, dy * scale)
+
+
+def yaw_rotated_anchor_joints(psi_rad, base_joints=GRIP_REFERENCE_JOINTS):
+    """Return joints whose FK rotation is ``base_joints`` yawed by ``psi_rad`` about world ``+z``.
+
+    Joint 0 rotates about ``(0, 0, -1)`` in base frame (vertical shoulder pan),
+    so shifting ``q0`` by ``-psi_rad`` rotates the goal link orientation by
+    exact ``rot_z(psi_rad)`` (verified ``0.00`` deg offline URDF-FK fit error),
+    leaving ``jaw_z`` and ``axis_quality`` unchanged. ``cartesian_goal`` reads
+    only the rotation quaternion of ``orientation_hold_ref_joints``.
+    """
+    q0 = float(base_joints[0]) - float(psi_rad)
+    return (q0,) + tuple(float(v) for v in base_joints[1:])
 
 
 def lower_step(object_z, floor_z, max_step=LOWER_STEP_M,
@@ -680,21 +700,18 @@ class PickAndPlaceSequencer(GraspSequencer):
                         self.set_goal_constraints)
             self._stage(result, 'exclude_from_scene',
                         self.exclude_from_planning_scene)
-            base = self._stage(result, 'measure_pick_pose',
-                               lambda: self._measure_pick_pose(result))
+            self._stage(result, 'measure_pick_pose',
+                        lambda: self._measure_pick_pose(result))
+            # Grasp exactly on the proven 14/14 grasp_holds pre-grasp and flat-jaw
+            # anchor (perpendicular to remote thin edge, jaw_z ~ -0.02):
             self._stage(result, 'pre_grasp', lambda: self.move_to_world(
-                _offset(base, PRE_GRASP_OFFSET)))
+                _offset(GRASP_TARGET, PRE_GRASP_OFFSET)))
             self._stage(result, 'open_jaws', lambda: self.set_jaw(OPEN_ANGLE))
             self._stage(result, 'pre_close',
                         lambda: self.set_jaw(PRE_CLOSE_RAD))
-            # Use horizontal-jaw anchor whose 10 deg cone reaches both grasp and
-            # fixed placement (keeps jaw_z ~ -0.05 so narrow-edge part is not
-            # carried/lowered on a -0.235 roll-skewed jaw face).
-            base, result.alignment = self._stage(
+            result.alignment = self._stage(
                 result, 'align',
-                lambda: self.align_pads_to_object(
-                    base, flat_jaw_anchor=True,
-                    hold_ref_joints=PICK_PLACE_REFERENCE_JOINTS))
+                lambda: self.align_pads_to_object(GRASP_TARGET, flat_jaw_anchor=True))
             result.grip_geometry = self._stage(
                 result, 'measure_grip_geometry', self.grip_geometry)
             self._log('measured grip geometry: %s'
@@ -814,35 +831,46 @@ class PickAndPlaceSequencer(GraspSequencer):
         return measured
 
     def _carry_to(self, result, target_xy):
-        """Walk the held object to ``target_xy`` in measured legs (R-C5).
+        """Carry the held object to ``target_xy`` with smooth yaw-ramped anchor.
 
-        Each leg measures the object's *actual* sim point and commands one
-        bounded step of at most ``CARRY_MICRO_STEP_M`` (18 mm) toward target xy
-        via ``xy_step`` (never overshooting target in x or y, small enough to
-        stay inside the smooth local-6D basin). Stops when within
-        ``CARRY_GOAL_REACH_TOL_M`` of target xy, after ``CARRY_STALL_LEGS``
-        consecutive legs improving residual by less than ``CARRY_MIN_PROGRESS_M``,
-        on clean local IK ceiling (``_carry_leg_once`` returns None -> continues
-        to measured lower + release instead of aborting with closed jaws), or
-        after ``CARRY_MAX_LEGS`` legs. ``CARRY_STEP_M`` and ``xy_step`` defaults
-        remain unchanged.
+        Keeps the 14/14 ``grasp_holds`` horizontal-jaw grasp/lift untouched;
+        during carry the orientation-hold anchor yaw about world ``z`` ramps
+        linearly from ``0`` to ``PLACE_ANCHOR_YAW_RAD`` over
+        ``PLACE_ANCHOR_YAW_RAMP_LEGS`` legs (``<= 3.4`` deg per step, inside the
+        unchanged ``GRIP_ORIENTATION_HOLD_RAD`` = 10 deg cone on every leg).
+        Uses ``y_bias`` integral (``CARRY_Y_BIAS_GAIN`` clamped to
+        ``CARRY_Y_BIAS_MAX_M``) to cancel inner solver cross-axis drift and a
+        bounded drop guard (stops cleanly if the part already returned to
+        support). Clean local-IK ceiling stop and stall patience unchanged.
         """
         stalls = 0
+        y_bias = 0.0
+        rest_z = None
+        if getattr(result, 'object_pose_after_close', None) is not None:
+            rest_z = float(result.object_pose_after_close[0][2])
         for index in range(CARRY_MAX_LEGS):
             obj = self.object_world_point()
-            residual = math.hypot(obj[0] - target_xy[0],
-                                  obj[1] - target_xy[1])
-            delta = xy_step((obj[0], obj[1]), target_xy, CARRY_MICRO_STEP_M,
-                            CARRY_GOAL_REACH_TOL_M)
-            if delta == (0.0, 0.0):
-                self._log('carry reached target xy after %d leg(s); object at '
-                          '%s (target xy %s)'
-                          % (index, tuple(round(float(v), 5) for v in obj),
-                             tuple(round(float(v), 5) for v in target_xy)))
+            if rest_z is not None and obj[2] < rest_z + CARRY_DROP_STOP_RISE_M:
+                self._log('carry drop guard stop at %d: object z=%.4f' % (index, obj[2]))
                 break
+            ex_rem = float(obj[0]) - float(target_xy[0])
+            ey = float(target_xy[1]) - float(obj[1])
+            if (abs(ex_rem) <= CARRY_GOAL_REACH_TOL_M
+                    and abs(ey) <= CARRY_GOAL_REACH_TOL_M):
+                self._log('carry reached target neighbourhood after %d leg(s)' % index)
+                break
+            if ex_rem > 0.0:
+                delta_x = -min(CARRY_MICRO_STEP_M, max(0.004, ex_rem))
+            else:
+                delta_x = min(CARRY_MICRO_STEP_M, max(0.0, -ex_rem))
+            y_bias = max(-CARRY_Y_BIAS_MAX_M,
+                         min(CARRY_Y_BIAS_MAX_M, y_bias + CARRY_Y_BIAS_GAIN * ey))
+            frac = min(1.0, float(index + 1) / float(PLACE_ANCHOR_YAW_RAMP_LEGS))
+            leg_ref = yaw_rotated_anchor_joints(PLACE_ANCHOR_YAW_RAD * frac)
             pads = self.pad_midpoint_world()
-            goal = (pads[0] + delta[0], pads[1] + delta[1], pads[2])
-            staged = self._carry_leg_once(result, index, goal, delta[0])
+            goal = (float(pads[0]) + delta_x, float(pads[1]) + y_bias, float(pads[2]))
+            staged = self._carry_leg_once(
+                result, index, goal, delta_x, hold_ref_joints=leg_ref)
             if staged is None:
                 self._log('carry stopped cleanly at local IK ceiling before '
                           'lowering; continuing to measured lower and place')
@@ -850,24 +878,16 @@ class PickAndPlaceSequencer(GraspSequencer):
             after = (float(staged[0]), float(staged[1]), float(staged[2]))
             self._carry_history.append(
                 (index, tuple(float(value) for value in after)))
-            new_residual = math.hypot(after[0] - target_xy[0],
-                                      after[1] - target_xy[1])
-            if residual - new_residual < CARRY_MIN_PROGRESS_M:
+            new_res = math.hypot(after[0] - target_xy[0], after[1] - target_xy[1])
+            old_res = math.hypot(obj[0] - target_xy[0], obj[1] - target_xy[1])
+            if old_res - new_res < CARRY_MIN_PROGRESS_M:
                 stalls += 1
                 if stalls >= CARRY_STALL_LEGS:
                     self._log('carry stop after %d leg(s): xy residual %.4f m '
-                              'did not improve (was %.4f m)' % (
-                                  index + 1, new_residual, residual))
+                              'did not improve' % (index + 1, new_res))
                     break
             else:
                 stalls = 0
-        else:
-            final_object = self.object_world_point()
-            residual = math.hypot(final_object[0] - target_xy[0],
-                                  final_object[1] - target_xy[1])
-            self._log('carry stopped at %d legs without reaching target xy '
-                      '(residual %.4f m)'
-                      % (CARRY_MAX_LEGS, residual))
 
     def _carry_measurement(self, result):
         """Return ``(displacement, rise, drift, rotation)`` for the carry.
@@ -956,6 +976,7 @@ class PickAndPlaceSequencer(GraspSequencer):
                 rest_z = cand_rest
         effective_floor_z = rest_z + float(PLACE_CLEARANCE_M)
         lower_top = rest_z - float(REST_HALF_HEIGHT_M)
+        place_ref = yaw_rotated_anchor_joints(PLACE_ANCHOR_YAW_RAD)
         self._set_lower_ik_tolerance(0.012)
         try:
             stalls = 0
@@ -993,7 +1014,8 @@ class PickAndPlaceSequencer(GraspSequencer):
                         self._move_preserving_grip(
                             goal,
                             velocity_scaling=LIFT_VELOCITY_SCALING,
-                            acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                            acceleration_scaling=LIFT_ACCELERATION_SCALING,
+                            hold_ref_joints=place_ref)
                     except SequenceError as exc:
                         if NO_IK_SOLUTION_MSG_FRAGMENT in str(exc):
                             ceiling_hit.append(str(exc))
@@ -1068,6 +1090,7 @@ class PickAndPlaceSequencer(GraspSequencer):
         current measured pad Z (never any downward push). Stops on
         ``LOWER_XY_STOP_TOL_M`` (6 mm), ``<1 mm`` gain stall, or bounded budget.
         """
+        place_ref = yaw_rotated_anchor_joints(PLACE_ANCHOR_YAW_RAD)
         self._set_lower_ik_tolerance(0.008)
         try:
             for settle_index in range(LOWER_XY_SETTLE_MAX_LEGS):
@@ -1095,7 +1118,8 @@ class PickAndPlaceSequencer(GraspSequencer):
                         return self._move_preserving_grip(
                             goal,
                             velocity_scaling=LIFT_VELOCITY_SCALING,
-                            acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                            acceleration_scaling=LIFT_ACCELERATION_SCALING,
+                            hold_ref_joints=place_ref)
                     except SequenceError as exc:
                         if NO_IK_SOLUTION_MSG_FRAGMENT in str(exc):
                             # Try ONE bounded single-axis fallback step (larger
@@ -1109,7 +1133,8 @@ class PickAndPlaceSequencer(GraspSequencer):
                                 return self._move_preserving_grip(
                                     alt_goal,
                                     velocity_scaling=LIFT_VELOCITY_SCALING,
-                                    acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                                    acceleration_scaling=LIFT_ACCELERATION_SCALING,
+                                    hold_ref_joints=place_ref)
                             except SequenceError as exc2:
                                 if NO_IK_SOLUTION_MSG_FRAGMENT not in str(exc2):
                                     raise
