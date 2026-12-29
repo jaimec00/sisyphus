@@ -1475,3 +1475,18 @@ def test_lower_and_settle_tighten_inner_ik_residual_and_restore_default():
     res_writes = [vals['local_seed_max_residual_m'][1]
                   for _n, vals in seq.param_writes if 'local_seed_max_residual_m' in vals]
     assert res_writes[-1] == pytest.approx(0.02)
+
+
+def test_lower_no_ik_ceiling_stops_vertical_loop_on_first_leg():
+    """Vertical lower loop stops on first NO_IK ceiling without budget burn."""
+    exc = gs.SequenceError(
+        'goal failed: status=3 no arm configuration puts the gripper within 0.02 m')
+    seq, _calls = _lower_fake_seq((0.167, -0.262, 0.7135), exc)
+    result = pp.PickAndPlaceResult()
+    target_pos = (0.150, -0.25578, 0.66773)
+    pp.PickAndPlaceSequencer._lower_to(
+        seq, result, (0.150, -0.25578), target_pos[2] + pp.PLACE_CLEARANCE_M, 0.64273)
+    vert_stages = [st for st in result.stages if not st[0].startswith('lower_xy_')]
+    assert len(vert_stages) == 1 and vert_stages[0][0] == 'lower_0'
+    assert all(ok for _n, ok, _d in result.stages)
+    assert result.failures == []
