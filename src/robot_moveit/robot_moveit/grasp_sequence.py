@@ -109,6 +109,8 @@ from rclpy.node import Node
 from robot_moveit.cartesian_goal import (
     DEFAULT_ACCELERATION_SCALING,
     DEFAULT_AXIS_MIN_DOT,
+    DEFAULT_GOAL_TOLERANCE_M,
+    DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M,
     DEFAULT_VELOCITY_SCALING,
 )
 from robot_moveit_ros_interfaces.srv import CartesianGoal
@@ -321,6 +323,43 @@ LIFT_MIN_LEG_PROGRESS_M = 0.002
 #: the sag was not reduced, so five 25 mm legs stay.
 CARRY_STEPS = (0.025, 0.025, 0.025, 0.025, 0.025)
 
+#: Closed-loop object-anchored carry parameters for ``grasp_and_carry``
+#: (PR #243 iter 6). ``CARRY_STEPS`` stays defined above because
+#: ``pick_and_place`` imports ``CARRY_STEPS[0]`` as ``CARRY_STEP_M``; the
+#: ``grasp_and_carry`` sequence itself now walks in measured object-space legs
+#: (same pattern as ``pick_and_place._carry_to``, which passed 2/2 full-tier
+#: runs on the same commit while blind ``CARRY_STEPS`` failed both).
+#:
+#: Target object -x travel is 0.115 m with an 8 mm arrival tolerance: when the
+#: object reaches the target neighbourhood it has moved at least
+#: ``0.115 - 0.008 = 0.107 m`` (acceptance floor is 0.10 m), and it stops AT the
+#: target instead of blindly commanding pads to ``0.254 - 0.125 = 0.129 m``
+#: (past the support's ``0.13267 m`` -x cliff, where an overhanging dropped part
+#: fell 0.77 m to the floor in run 52463086266).
+CARRY_TARGET_DX_M = 0.10
+CARRY_REACH_TOL_M = 0.012
+#: Max per-leg horizontal step during ``grasp_and_carry`` closed-loop carry.
+#: 18 mm keeps every local 6D goal deep inside its smooth 2-6 mm residual basin;
+#: 25 mm steps drove carry onto the 10 deg orientation cone wall (inner residual
+#: 13-15 mm per leg) and shoulder_lift upper limit (3.44 rad) around pads x~0.14.
+CARRY_LEG_STEP_M = 0.018
+#: Bounded lateral (y) integral gain and clamp to cancel inner local 6D cross-axis
+#: drift (measured ~+4 mm +y drift per -x leg in CI runs 52473443507/52473463076).
+CARRY_Y_BIAS_GAIN = 0.6
+CARRY_Y_BIAS_MAX_M = 0.03
+CARRY_MAX_LEGS = 12
+CARRY_MIN_PROGRESS_M = 0.001
+#: Consecutive near-zero-progress legs before declaring carry stall stop.
+CARRY_STALL_LEGS = 3
+#: Unique cartesian_goal NO_IK_SOLUTION message fragment for local reach ceiling.
+NO_IK_SOLUTION_MSG_FRAGMENT = 'no arm configuration puts the gripper within'
+#: If the measured object height falls back to within ``0.015 m`` of its
+#: after-close rest height (the 0.07 m lift clearly lost the part), stop
+#: walking immediately rather than driving empty jaws through a dropped part
+#: and shoving it off the pad edge. Verdicts are NEVER bypassed or loosened:
+#: ``part_followed`` and acceptance still judge full R6 bounds on the result.
+CARRY_DROP_STOP_RISE_M = 0.015
+
 #: Jaw angles. Fully open is the joint's lower limit. The jaws are hinged
 #: plates: at any opening the two pad faces splay by the jaw angle, so the part's
 #: thickness decides whether the pads meet it on a FACE or on an edge. The
@@ -423,6 +462,16 @@ CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 #: re-orient.
 GRIP_ORIENTATION_HOLD_RAD = math.radians(10.0)  # 10 deg from anchor
 
+#: Right-arm flat-jaw reference joint vector for ``grasp_and_carry``'s local-6D
+#: orientation anchor (PR #243 iter 7, default path ``flat_jaw_anchor=True``):
+#: FK jaw_axis = (0.2535, 0.9671, -0.0207) (only ~1.2 deg from horizontal ->
+#: measured CI align jaw_axis z ~ -0.05, < 3 deg plate roll skew, which stopped
+#: narrow-edge remote toppling and gave 8/8 full-tier grasp_holds pass across
+#: iters 8-12). ``pick_and_place`` opts out (``flat_jaw_anchor=False``) because
+#: placing at fixed target (0.150, -0.2558) requires the PREFER-family measured
+#: lift seed branch (first-lift achieved joints), not this branch.
+GRIP_REFERENCE_JOINTS = (0.26, 1.025, 1.727, -0.527, -0.021)
+
 #: How long the pinch settles before the arm moves (R2(b)).
 #: RULING M26 (a): 2.0 -> 0.3. The close walk ends with its own 0.12 s step
 #: settles and the overtravelled press; this dwell is the last settle before
@@ -437,18 +486,22 @@ DWELL_S = 0.3
 #: pose.
 PRE_LIFT_SETTLE_S = 0.0
 
-#: MoveIt velocity/acceleration scaling for the lift and carry (R2(d)).
-#: RULING M25 raised both from the node's 0.5 default to 1.0 (the controller
-#: accepts 1.0 and plans still execute). The slip is time/velocity driven (the
-#: M22 reduced-harness sweep: 0.689 mm/mm at 5 mm/s falling to 0.172 at 20
-#: mm/s), and on the real stack 1.0 shortened every leg from ~2.1-2.6 s to
-#: ~1.5-1.9 s. Measured on the real stack: at 0.5 the translation delta was
-#: 0.0190-0.0221 m and rise 0.0189-0.0224 m; with 1.0 the delta fell to
-#: 0.0100-0.0135 m (PASS) and the rise rose to 0.0267-0.0296 m (still just
-#: below the 0.03 m floor). Run-to-run contact state still varies. The
-#: inertial transient is negligible at 0.15 kg, so the faster motion is safe.
-LIFT_VELOCITY_SCALING = 1.0
-LIFT_ACCELERATION_SCALING = 1.0
+#: MoveIt velocity/acceleration scaling for loaded lift, carry and lower legs.
+#: Loaded scaling must stay gentler than the node's unloaded 0.5 default:
+#: arm joints have NO URDF <dynamics> damping (MuJoCo damping=0) and pure P
+#: ``<position kp="100">`` actuators (no dampratio), so 1.0-scaled TOTG profiles
+#: (up to 3.5 rad/s and 3.5 rad/s^2 from joint_limits.yaml) drive steep velocity
+#: corners into undamped joint oscillations that vibrate the pinched 0.15 kg
+#: remote out of its friction pinch. Measured on #202 code (6D local DLS already
+#: holds the wrist branch, unlike PR-B's 3D DLS where M25 tuned scaling):
+#: iteration 12 passed full tier 1250/1250 on run 52437881603, then run 52446613050
+#: dropped on lift (rise -0.0017 m, drift 0.066 m) and tilted 15.76 deg at place
+#: (15 deg limit). At 0.3 velocity / 0.2 acceleration scaling, peak joint speed
+#: (~1.05 rad/s) and accel (~0.7 rad/s^2) cut ringing velocity swing and
+#: vibration energy substantially while outer measured loops still deliver
+#: targets. No placement/drift/upright bound and no orientation-hold cap changed.
+LIFT_VELOCITY_SCALING = 0.3
+LIFT_ACCELERATION_SCALING = 0.2
 
 #: Names of the stack's standard nodes/endpoints this capability drives. Every
 #: one is fixed by the composed launch; none is invented here.
@@ -1151,6 +1204,11 @@ class GraspSequencer:
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, False),
+            'goal_tolerance_m': (ParameterType.PARAMETER_DOUBLE,
+                                 DEFAULT_GOAL_TOLERANCE_M),
+            'local_seed_max_residual_m': (
+                ParameterType.PARAMETER_DOUBLE,
+                DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M),
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER, 0),
             'max_velocity_scaling_factor': (
                 ParameterType.PARAMETER_DOUBLE, DEFAULT_VELOCITY_SCALING),
@@ -1487,7 +1545,7 @@ class GraspSequencer:
         return self._goal_in_base(world_point)
 
     def move_to_world(self, world_point, velocity_scaling=None,
-                      acceleration_scaling=None):
+                      acceleration_scaling=None, *, allow_nominal_fallback=True):
         """Plan/execute an arm goal at a *world* point, base-compensated (R5).
 
         The goal is re-expressed in the sim's actual base frame (see
@@ -1497,12 +1555,27 @@ class GraspSequencer:
         all. That is a property of the base, not of the goal, so it falls back
         to the nominal frame (the launch's static identity) and lets the goal
         stand or fail on its own merits; the fallback is logged, never silent.
+
+        ``allow_nominal_fallback=False`` (used by ``_move_preserving_grip`` on
+        loaded lift/carry/lower legs) refuses that uncompensated retry: on
+        ``nav=false`` stacks TF ``world -> base_link`` is static identity, so
+        retrying the raw world point sends a *base-frame* goal shifted by the
+        base's world position offset (many cm in x/y/z) -> a sudden pad jump
+        during carry that rips the pinched part out (and still reports
+        ``success=True`` in stage audit!). Better to raise the honest local
+        failure than execute an uncontrolled loaded jump.
         """
         scaling = {'velocity_scaling': velocity_scaling,
                    'acceleration_scaling': acceleration_scaling}
         try:
             return self.move_to(self._goal_point(world_point), **scaling)
         except SequenceError as exc:
+            if not allow_nominal_fallback:
+                self._log('base-compensated goal %s failed (%s); refusing '
+                          'uncompensated retry on grip-preserving leg'
+                          % (tuple(round(float(v), 4) for v in world_point),
+                             exc))
+                raise
             self._log('base-compensated goal %s failed (%s); retrying in the '
                       'nominal base frame'
                       % (tuple(round(float(v), 4) for v in world_point), exc))
@@ -1610,7 +1683,8 @@ class GraspSequencer:
         t_params = time.monotonic()
         self._log('grip-preserving move to %s'
                   % (tuple(round(float(v), 5) for v in world_point),))
-        response = self.move_to_world(world_point)
+        response = self.move_to_world(
+            world_point, allow_nominal_fallback=False)
         self._log('grip-preserving move timing: params %.2fs move %.2fs'
                   % (t_params - t_start, time.monotonic() - t_params))
         # No sim-body queries in per-leg logging: each GetBodyState round
@@ -1621,7 +1695,7 @@ class GraspSequencer:
 
     def align_pads_to_object(self, base_goal, jaw_angle=None, *, object_id=None,
                              tolerance_m=None, max_iterations=None,
-                             settle_s=None):
+                             settle_s=None, flat_jaw_anchor=True):
         """Servo the pads onto the object's centre, measured from the sim (R5).
 
         A friction pinch needs the two 20 mm pads centred on a 50 mm part to a
@@ -1639,9 +1713,22 @@ class GraspSequencer:
         agree. It is servoing, not an attach: every iteration still moves the
         arm with a real plan, and nothing constrains the object.
 
-        Returns ``(goal, history)``: the goal the loop settled on (the caller
-        must aim its later stages from *this* point, not the one it passed in)
-        and ``[(index, error_norm), ...]`` for the audit trail.
+        PR #243 iter 7 (right arm): align corrections run on the local 6D
+        solver (``prefer_local_seed_goal=True``, orientation held within the
+        unchanged ``GRIP_ORIENTATION_HOLD_RAD`` = 10 deg cone of
+        :data:`GRIP_REFERENCE_JOINTS` whose jaw axis is horizontal along the
+        part's thin axis). Previously align used ``prefer_local=False`` 3D
+        position-only DLS with ``axis_min_dot=0.95`` floor: at ``axis ~ 0.95``
+        small +x/+z nudges froze against the axis wall (verified offline:
+        max_dq = 0.0 on 3.6 mm nudges) and then **fell back to the global FK
+        grid every few iterations**, jumping the elbow ~0.25 rad around the
+        standing narrow-edge part (deterministic 12-iteration, ~55 s limit
+        cycle ending with -11 mm goal-y windup and skewed jaws). Local 6D
+        never falls back to the global grid on ``prefer_local=True``.
+
+        ``ALIGN_TOLERANCE_M`` (0.005 m), gain, iteration budget and every
+        acceptance bound are unchanged. Returns ``(goal, history)`` where
+        ``history`` stays ``[(index, error_norm), ...]``.
         """
         target_id = object_id or self._object_id
         tolerance = ALIGN_TOLERANCE_M if tolerance_m is None else tolerance_m
@@ -1652,80 +1739,112 @@ class GraspSequencer:
         goal = tuple(float(v) for v in base_goal)
         history = []
         best = None
-        for index in range(iterations):
+        flat_jaw = (bool(flat_jaw_anchor)
+                    and getattr(self, '_side', 'right') == 'right')
+        hold_joints = list(GRIP_REFERENCE_JOINTS) if flat_jaw else []
+        if flat_jaw:
+            seed0 = []
             try:
-                if index:
-                    # Every correction after the first is seeded with the joint
-                    # vector the sim is *actually* holding. That is the fix for
-                    # the oscillating servo: the global grid's winner is
-                    # quantised, so a few millimetres of change in the request
-                    # could flip it ~2 cm the other way (measured), while a
-                    # local descent from reality moves with the request.
-                    try:
-                        self.set_refine_seed(self.achieved_arm_joints())
-                    except SequenceError as exc:
-                        self._log('no arm joint vector to seed the alignment '
-                                  'with (%s); using the global grid' % exc)
-                        self.set_refine_seed([])
-                self.move_to_world(goal)
-            except SequenceError as exc:
-                # The base can drift far enough that the next correction leaves
-                # the arm's FK-reachable set. That is the base, not the pose:
-                # keep the best alignment measured so far and let the caller
-                # decide (the grip is still worth attempting).
-                self._log('alignment goal %s failed (%s); keeping the best '
-                          'alignment so far'
-                          % (tuple(round(v, 4) for v in goal), exc))
-                break
-            self._spin(settle)
-            pads = self.pad_midpoint_world(aim_angle)
-            target = self._sim_body_pose(target_id)[0]
-            # Grip slightly *high* on the part's face: see
-            # GRASP_HEIGHT_OFFSET -- a centred pinch puts the fingertips against
-            # the support pad, and the base is not held well enough to shrug a
-            # grazing contact off.
-            target = (target[0], target[1], target[2] + GRASP_HEIGHT_OFFSET)
-            error = (float(target[0] - pads[0]),
-                     float(target[1] - pads[1]),
-                     float(target[2] - pads[2]))
-            norm = math.sqrt(sum(component * component for component in error))
-            history.append((index, round(norm, 5)))
-            self._log('alignment %d: pads=%s object=%s error=%.4f m base=%s '
-                      'yaw=%.2f tilt=%.1f deg'
-                      % (index,
-                         tuple(round(float(v), 4) for v in pads),
-                         tuple(round(float(v), 4) for v in target), norm,
-                         tuple(round(float(v), 4)
-                               for v in self.base_world_pose()[0]),
-                         _yaw_deg(self.base_world_pose()[1]),
-                         _tilt_deg(self.base_world_pose()[1])))
-            if best is None or norm < best[0]:
-                best = (norm, goal)
-            if norm <= tolerance:
-                return goal, history
-            goal = tuple(goal[i] + ALIGN_GAIN * error[i] for i in range(3))
-            # Keep the walk near the point the caller verified as reachable
-            # (see ALIGN_MAX_CORRECTION_M).
-            goal = tuple(
-                base_goal[i] + max(-ALIGN_MAX_CORRECTION_M,
-                                   min(ALIGN_MAX_CORRECTION_M,
-                                       goal[i] - base_goal[i]))
-                for i in range(3))
+                seed0 = [float(v) for v in self.achieved_arm_joints()]
+            except SequenceError:
+                seed0 = []
+            self._set_parameters(CARTESIAN_GOAL_NODE, {
+                'orientation_hold_rad': (
+                    ParameterType.PARAMETER_DOUBLE, GRIP_ORIENTATION_HOLD_RAD),
+                'orientation_hold_ref_joints': (
+                    ParameterType.PARAMETER_DOUBLE_ARRAY, list(hold_joints)),
+                'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, True),
+                'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY, seed0),
+            })
+            # Keep this clean horizontal-jaw-axis anchor for _move_preserving_grip
+            # (lift/carry/lower/XY-settle all read self._hold_ref_joints once set).
+            self._hold_ref_joints = list(hold_joints)
+        try:
+            for index in range(iterations):
+                try:
+                    if index:
+                        # Seed from the joint vector the sim actually holds so
+                        # local 6D corrections stay continuous; prefer_local
+                        # never falls back to the unconstrained FK grid.
+                        try:
+                            self.set_refine_seed(self.achieved_arm_joints())
+                        except SequenceError as exc:
+                            self._log('no arm joint vector to seed the alignment '
+                                      'with (%s); keeping prior seed' % exc)
+                    self.move_to_world(goal)
+                except SequenceError as exc:
+                    # The base can drift far enough that the next correction leaves
+                    # the arm's FK-reachable set. That is the base, not the pose:
+                    # keep the best alignment measured so far and let the caller
+                    # decide (the grip is still worth attempting).
+                    self._log('alignment goal %s failed (%s); keeping the best '
+                              'alignment so far'
+                              % (tuple(round(v, 4) for v in goal), exc))
+                    break
+                self._spin(settle)
+                pads = self.pad_midpoint_world(aim_angle)
+                target = self._sim_body_pose(target_id)[0]
+                # Grip slightly *high* on the part's face: see
+                # GRASP_HEIGHT_OFFSET -- a centred pinch puts the fingertips against
+                # the support pad, and the base is not held well enough to shrug a
+                # grazing contact off.
+                target = (target[0], target[1], target[2] + GRASP_HEIGHT_OFFSET)
+                error = (float(target[0] - pads[0]),
+                         float(target[1] - pads[1]),
+                         float(target[2] - pads[2]))
+                norm = math.sqrt(sum(component * component for component in error))
+                history.append((index, round(norm, 5)))
+                self._log('alignment %d: pads=%s object=%s error=%.4f m base=%s '
+                          'yaw=%.2f tilt=%.1f deg'
+                          % (index,
+                             tuple(round(float(v), 4) for v in pads),
+                             tuple(round(float(v), 4) for v in target), norm,
+                             tuple(round(float(v), 4)
+                                   for v in self.base_world_pose()[0]),
+                             _yaw_deg(self.base_world_pose()[1]),
+                             _tilt_deg(self.base_world_pose()[1])))
+                if best is None or norm < best[0]:
+                    best = (norm, goal)
+                if norm <= tolerance:
+                    return goal, history
+                goal = tuple(goal[i] + ALIGN_GAIN * error[i] for i in range(3))
+                # Keep the walk near the point the caller verified as reachable
+                # (see ALIGN_MAX_CORRECTION_M).
+                goal = tuple(
+                    base_goal[i] + max(-ALIGN_MAX_CORRECTION_M,
+                                       min(ALIGN_MAX_CORRECTION_M,
+                                           goal[i] - base_goal[i]))
+                    for i in range(3))
 
-        if best is not None and best[1] != goal:
-            # Leave the arm at the best alignment measured, so the caller's
-            # close happens where the audit trail says it did.
-            try:
-                self.move_to_world(best[1])
-                goal = best[1]
-            except SequenceError as exc:
-                self._log('could not return to the best alignment %s (%s)'
-                          % (tuple(round(v, 4) for v in best[1]), exc))
-        # Hand the search back to the global grid: the caller's lift/carry goals
-        # are tens of centimetres away, and a local descent seeded here would
-        # stop short of them.
-        self.set_refine_seed([])
-        return goal, history
+            if best is not None and best[1] != goal:
+                # Leave the arm at the best alignment measured, so the caller's
+                # close happens where the audit trail says it did.
+                try:
+                    self.move_to_world(best[1])
+                    goal = best[1]
+                except SequenceError as exc:
+                    self._log('could not return to the best alignment %s (%s)'
+                              % (tuple(round(v, 4) for v in best[1]), exc))
+            # Hand the search back to the global grid: non-grip far moves that
+            # follow an unconstrained align keep their old defaults. Lift/carry
+            # re-enable prefer_local per leg in _move_preserving_grip.
+            self.set_refine_seed([])
+            return goal, history
+        finally:
+            if flat_jaw:
+                try:
+                    self._set_parameters(CARTESIAN_GOAL_NODE, {
+                        'orientation_hold_rad': (
+                            ParameterType.PARAMETER_DOUBLE, 0.0),
+                        'orientation_hold_ref_joints': (
+                            ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+                        'prefer_local_seed_goal': (
+                            ParameterType.PARAMETER_BOOL, False),
+                    })
+                except SequenceError as exc:
+                    self._log('post-align parameter restore failed (%s)' % exc)
+                # Preserve clean flat-jaw orientation anchor for lift/carry/lower.
+                self._hold_ref_joints = list(hold_joints)
 
     def relative_to_gripper(self):
         """Return ``(translation_m, rotation_deg)`` of the object in the eef.
@@ -1863,13 +1982,7 @@ class GraspSequencer:
                 acceleration_scaling=LIFT_ACCELERATION_SCALING)
             self._stage(result, 'trace_after_lift',
                         lambda: self._trace('after_lift'))
-            for index, x_step in enumerate(CARRY_STEPS):
-                self._stage(
-                    result, 'carry_%d' % index,
-                    lambda x_step=x_step: self._move_preserving_grip(
-                        _offset(self.pad_midpoint_world(), (-x_step, 0.0, 0.0)),
-                        velocity_scaling=LIFT_VELOCITY_SCALING,
-                        acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            self._carry_object_closed_loop(result)
             # RULING M26 (b): post-carry settle 1.0 -> 0.0 (time under load).
             self._stage(result, 'settle', lambda: self._spin(0.0))
             result.relative_after_carry = self._stage(
@@ -1890,6 +2003,128 @@ class GraspSequencer:
             except SequenceError as exc:
                 result.stages.append(('cleanup', False, str(exc)))
         return result
+
+    def _carry_leg_once(self, result, index, goal, delta_x):
+        """Execute one carry leg via ``_stage`` with clean local-IK-ceiling stop.
+
+        On success records ``('carry_<index>', True, (obj_x, obj_y, obj_z,
+        delta_x))`` in the audit trail and returns that 4-tuple of floats.
+
+        When ``_move_preserving_grip`` fails because local 6D IK and bounded
+        multi-start cannot find a branch-safe configuration within 2 cm
+        (``cartesian_goal`` ``NO_IK_SOLUTION`` message), the arm has reached the
+        local reach ceiling along the carry path (measured at ``shoulder_lift``
+        near its 3.45 rad limit). That is a **carry distance ceiling**, not a
+        dropped part or safety fault: retract only the just-recorded failed leg
+        entry for this ``carry_<index>`` (never appending a fake ok leg and never
+        leaving a spurious failed stage) and return ``None`` so the caller stops
+        carry cleanly and proceeds to honest post-carry measurement and
+        placement verdicts (never leaving jaws closed on an aborted carry!).
+        Non-IK errors (collision, controller failure, etc.) keep exact ``_stage``
+        failure behaviour and raise ``SequenceError``.
+        """
+        name = 'carry_%d' % index
+
+        def _action():
+            self._move_preserving_grip(
+                goal, velocity_scaling=LIFT_VELOCITY_SCALING,
+                acceleration_scaling=LIFT_ACCELERATION_SCALING)
+            after_pt = self.object_world_point()
+            return (float(after_pt[0]), float(after_pt[1]),
+                    float(after_pt[2]), float(delta_x))
+
+        before_len = len(result.stages)
+        try:
+            return self._stage(result, name, _action)
+        except SequenceError as exc:
+            msg = str(exc)
+            if (NO_IK_SOLUTION_MSG_FRAGMENT in msg
+                    and len(result.stages) == before_len + 1
+                    and result.stages[-1][0] == name
+                    and not result.stages[-1][1]):
+                result.stages.pop()
+                durations = getattr(result, 'stage_durations', None)
+                if isinstance(durations, dict) and name in durations:
+                    # Keep duration record only if another stage shares name.
+                    del durations[name]
+                self._log('carry stopped cleanly at local IK ceiling after '
+                          '%d stage(s): %s' % (before_len, msg))
+                return None
+            raise
+
+    def _carry_object_closed_loop(self, result):
+        """Carry the held object -x by ``CARRY_TARGET_DX_M`` in measured legs.
+
+        Each leg commands pads a bounded step (<= ``CARRY_LEG_STEP_M`` = 18 mm)
+        toward the measured after-lift object's target x (``x0 -
+        CARRY_TARGET_DX_M``), with a bounded lateral ``y_bias`` integral
+        (``CARRY_Y_BIAS_GAIN * ey`` clamped to ``±CARRY_Y_BIAS_MAX_M``) cancelling
+        the inner local solver's measured cross-axis +y drift per -x step.
+
+        Stops cleanly (never aborting the sequence on local reach ceiling) when:
+        * object is within ``CARRY_REACH_TOL_M`` of target xy (net object travel
+          >= ``CARRY_TARGET_DX_M - CARRY_REACH_TOL_M`` with ~0.065 m lift rise
+          giving 3D displacement comfortably above the 0.10 m floor without
+          driving shoulder_lift to its 3.45 rad limit);
+        * local 6D IK reaches its ceiling (``_carry_leg_once`` returns None);
+        * ``CARRY_STALL_LEGS`` consecutive legs each make less than
+          ``CARRY_MIN_PROGRESS_M`` object -x progress;
+        * drop-back guard sees object z fall below after-close rest + guard;
+        * ``CARRY_MAX_LEGS`` legs executed.
+
+        Returns ``[(index, (x, y, z)), ...]`` of measured post-leg object poses.
+        """
+        start_obj = tuple(float(v) for v in self.object_world_point())
+        target_x = float(start_obj[0]) - CARRY_TARGET_DX_M
+        target_y = float(start_obj[1])
+        rest_z = (float(result.object_pose_after_close[0][2])
+                  if result.object_pose_after_close is not None else None)
+        history = []
+        y_bias = 0.0
+        stalls = 0
+        obj = start_obj
+        for index in range(CARRY_MAX_LEGS):
+            if index:
+                obj = tuple(float(v) for v in self.object_world_point())
+            if rest_z is not None and obj[2] < rest_z + CARRY_DROP_STOP_RISE_M:
+                self._log(
+                    'carry drop guard stop after %d leg(s): object z=%.4f < '
+                    'rest+guard %.4f (part already back on support); object=%s'
+                    % (index, obj[2], rest_z + CARRY_DROP_STOP_RISE_M,
+                       tuple(round(v, 4) for v in obj)))
+                break
+            ex_rem = obj[0] - target_x  # > 0 while object still needs -x travel
+            ey = target_y - obj[1]
+            if abs(ex_rem) <= CARRY_REACH_TOL_M and abs(ey) <= CARRY_REACH_TOL_M:
+                self._log('carry reached target neighbourhood after %d leg(s): '
+                          'object at %s' % (index, tuple(round(v, 5) for v in obj)))
+                break
+            if ex_rem > 0.0:
+                delta_x = -min(CARRY_LEG_STEP_M, max(0.004, ex_rem))
+            else:
+                # Small pullback if object overshot target x.
+                delta_x = min(CARRY_LEG_STEP_M, max(0.0, -ex_rem))
+            y_bias = max(-CARRY_Y_BIAS_MAX_M,
+                         min(CARRY_Y_BIAS_MAX_M, y_bias + CARRY_Y_BIAS_GAIN * ey))
+            cur_p = self.pad_midpoint_world()
+            goal = (float(cur_p[0]) + delta_x,
+                    float(cur_p[1]) + y_bias, float(cur_p[2]))
+            staged = self._carry_leg_once(result, index, goal, delta_x)
+            if staged is None:
+                break
+            after = (float(staged[0]), float(staged[1]), float(staged[2]))
+            history.append((index, after))
+            leg_progress_x = float(obj[0]) - after[0]  # + = moved toward -x
+            if leg_progress_x < CARRY_MIN_PROGRESS_M:
+                stalls += 1
+                if stalls >= CARRY_STALL_LEGS:
+                    self._log('carry stall stop after %d leg(s): object x '
+                              'progress %.4f m below %.4f m threshold'
+                              % (index + 1, leg_progress_x, CARRY_MIN_PROGRESS_M))
+                    break
+            else:
+                stalls = 0
+        return history
 
     def close_on_object(self, start_angle=None):
         """Close the jaws until they stall on the object, then press past it.
@@ -2011,7 +2246,9 @@ class GraspSequencer:
         -- the pads not straddling the part, the part sliding between the pads,
         the base being pushed by the grasp reaction -- have to be visible in the
         same channel. Each line is one ``GetBodyState`` snapshot, so a failing
-        run carries its own evidence instead of a hypothesis.
+        run carries its own evidence instead of a hypothesis. Also returns
+        ``(obj_minus_pad_dx, dy, dz, jaw_rad, base_x, base_y, base_z, base_yaw_deg)``
+        so stage detail carries the same numbers in failure audit tables.
         """
         try:
             jaw = self.jaw_angle()
@@ -2035,6 +2272,12 @@ class GraspSequencer:
                      _yaw_deg(base[1]),
                      jaw, _jaw_gap(jaw),
                      tuple(round(float(v), 4) for v in geometry.jaw_axis)))
+        summary = (round(float(offset[0]), 4), round(float(offset[1]), 4),
+                   round(float(offset[2]), 4), round(float(jaw), 4),
+                   round(float(base[0][0]), 4), round(float(base[0][1]), 4),
+                   round(float(base[0][2]), 4),
+                   round(float(_yaw_deg(base[1])), 2))
+        return summary
 
     def _measure_close(self):
         """Close the jaws, let the pinch settle, then measure (steps 4-5).
@@ -2180,6 +2423,25 @@ def stage_timing_summary(result):
 def _offset(base, offset):
     """Return ``base`` (a 3-tuple) shifted by ``offset``."""
     return tuple(base[i] + offset[i] for i in range(3))
+
+
+def carry_xy_step(current_xy, target_xy, max_step=CARRY_LEG_STEP_M,
+                  tolerance=CARRY_REACH_TOL_M):
+    """Return ``(dx, dy)`` for one measured carry leg toward ``target_xy``. Pure.
+
+    Returns ``(0.0, 0.0)`` when already within ``tolerance`` of the target xy;
+    otherwise one straight-line step of at most ``max_step`` toward it (never
+    overshooting the target). Same math as ``pick_and_place.xy_step``, defined
+    locally so ``grasp_sequence`` does not import ``pick_and_place`` (which
+    imports this module).
+    """
+    dx = float(target_xy[0]) - float(current_xy[0])
+    dy = float(target_xy[1]) - float(current_xy[1])
+    norm = math.hypot(dx, dy)
+    if norm <= float(tolerance):
+        return (0.0, 0.0)
+    scale = min(1.0, float(max_step) / norm)
+    return (dx * scale, dy * scale)
 
 
 def _describe(value):

@@ -22,6 +22,19 @@ head-mounted camera link.
 Every actuated joint in the model is a Feetech STS3215 on one bus: 2 arms × 6
 + 3 base wheels + 1 column = 16 servos.
 
+On hardware those 16 servos sit on three TTL buses (`left_arm` `11`–`16`,
+`right_arm` `21`–`26`, `base_column` `31`–`34`); the two gripper mirror joints
+are state-only and receive no bus writes. The C++ `ros2_control`
+`SystemInterface` plugin `robot_sts3215_hardware/St3215System` (#196) drives
+them in Feetech velocity mode (`1`, wheels), `STEP` mode (`3`, column on
+nominal `5 mm` lead assumption pending bench verification, chunk-bounded to
+`0.02 m`) and position mode (`0`, arms/grippers), with a `0.2 s` latched command
+watchdog, comm-error-streak trip (zero wheel velocity + measured hold), soft
+limits inside mechanical endstops and safe reset = hold measured position.
+Pure C++ multi-turn tracking, endstop-switch clamps and column homing state
+machine plus an interlock-gated bench HIL smoke script are in
+`src/robot_sts3215_hardware/` (see its `README.md`).
+
 URDF/Xacro is canonical for kinematics and geometry. MJCF carries a thin
 sim-only physics layer. `RobotModel` constants are read from the URDF.
 `robot_description` is an `ament_python` package. The description gate expands
@@ -68,8 +81,11 @@ target pose. Reset is disabled at the MCP router
 (`allow_reset=False`, `reset_disabled`) and the backend's own reset is only
 zero-velocity + measured-position hold, never a seed teleport. `--backend ros`
 imports its runtime lazily, so `mock`/`mujoco` and default startup stay
-ROS-free. There is still **no direct physical-hardware `RealBackend`** (STS3215
-`ros2_control` interface and real bring-up are #196).
+ROS-free. There is still **no direct physical-hardware `RealBackend`** skill adapter: the
+STS3215 `ros2_control` `SystemInterface` plugin
+(`robot_sts3215_hardware/St3215System`) and its unit/launch-fake tests are
+merged (#196), while physical bench commissioning and a `RealBackend` adapter
+are not.
 
 On the ROS-free backends, `navigate_to` teleports the base to a named
 location. Grasp on the MuJoCo backend is attach-on-close against free-jointed
@@ -119,7 +135,7 @@ pick/place on that backend is tracked in #190.
 
 ## What is not built yet
 
-- No direct physical-hardware `RealBackend` (`ros2_control` STS3215 driver, #196).
+- No physical-hardware commissioning yet (no hardware purchased); STS3215 `ros2_control` driver (`robot_sts3215_hardware/St3215System`, #196) is CI-tested on fake transport only, and no `RealBackend` skill adapter exists yet.
 - Perception is a skeleton (core clustering/tracker merged, node wiring #194).
 - Full-tier CI proof of `robot_mcp` `--backend ros` driving ROS sim
   navigation + real-contact `remote_1` pick/place (#190 acceptance test).

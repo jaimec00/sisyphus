@@ -44,6 +44,9 @@ target_include_directories(sts3215_safety_ctypes PUBLIC
 
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY urdf/ DESTINATION share/${PROJECT_NAME}/urdf)
+install(PROGRAMS scripts/hil_sts3215_smoke.py
+  DESTINATION lib/${PROJECT_NAME}
+)
 install(TARGETS
   sts3215_system_plugins
   ARCHIVE DESTINATION lib
@@ -67,6 +70,8 @@ pluginlib_export_plugin_description_file(hardware_interface sts3215_system_plugi
 enable_testing()
 find_package(ament_cmake_pytest REQUIRED)
 ament_add_pytest_test(test_safety_core_ctypes test/test_safety_core_ctypes.py TIMEOUT 60)
+ament_add_pytest_test(test_column_safety_ctypes test/test_column_safety_ctypes.py TIMEOUT 120)
+ament_add_pytest_test(test_hil_smoke_dryrun test/test_hil_smoke_dryrun.py TIMEOUT 120)
 ament_add_pytest_test(test_ros2_control_launch_fake test/test_ros2_control_launch_fake.py TIMEOUT 300)
 
 ament_package()

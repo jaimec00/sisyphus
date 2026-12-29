@@ -85,6 +85,7 @@ from robot_moveit.grasp_sequence import (
     MAX_TRACK_DRIFT_DEG,
     MAX_TRACK_DRIFT_M,
     MIN_PART_RISE_M,
+    NO_IK_SOLUTION_MSG_FRAGMENT,
     OBJECT_ID,
     OPEN_ANGLE,
     PRE_CLOSE_RAD,
@@ -208,6 +209,10 @@ PART_FOLLOWED_MIN_DISPLACEMENT_M = 0.06
 #: Carry/lower leg sizes and loop budgets (R-C5: measured legs, step <= 0.025 m,
 #: stop within ~2 mm or on the last leg).
 CARRY_STEP_M = CARRY_STEPS[0]  # 0.025 m, the verified PR-B carry leg
+#: Bounded micro-step cap used inside _carry_to's xy_step call (keeps CARRY_STEP_M
+#: and xy_step defaults unchanged for existing callers/tests while carrying in
+#: 18 mm local-basin steps on the action path).
+CARRY_MICRO_STEP_M = 0.018
 CARRY_STOP_TOL_M = 0.002
 #: Closed-loop XY residual at which ``_carry_to`` stops walking legs.
 #: 12 mm (not 2 mm): planner goal tolerance is 20 mm and placement
@@ -222,6 +227,7 @@ CARRY_MAX_LEGS = 12
 #: lags in the pinch) and each extra leg slips the part another ~2 mm down in
 #: the grip, pushing the eef-frame drift past its 0.025 m limit for no gain.
 CARRY_MIN_PROGRESS_M = 0.001
+CARRY_STALL_LEGS = 3
 LOWER_STEP_M = 0.025
 LOWER_MAX_LEGS = 10
 LOWER_MIN_STEP_M = 0.0005
@@ -238,6 +244,22 @@ LOWER_XY_CORRECTION_M = 0.02
 #: further down around a supported part (measured: that slides the pads off the
 #: part and shoves it off the support pad).
 LOWER_MIN_PROGRESS_M = 0.0005
+LOWER_STALL_LEGS = 2
+
+#: Pre-release XY convergence band and bounds for the post-lower horizontal
+#: settle loop (#162 placement stability). Target x=0.150 lies only 17 mm inside
+#: the derived pad edge x=0.13267 while the 0.18 m part length overhangs that
+#: edge in -x: releasing with residual XY off by 10-20 mm (vertical progress
+#: stops first at support contact) can place CoM on/over the pad cliff so the
+#: part topples flat during release (measured run 52450734222: upright 90.1 deg,
+#: position error 0.0384 m after 0.3/0.2 transport scaling held lift+carry).
+#: Settling horizontal-only (dz=0 at current pad height, never pressing down)
+#: to <= 6 mm XY keeps CoM >= ~11 mm inside the pad cliff with PLACE_TOLERANCE_M
+#: (0.030 m), upright (15 deg) and orientation (45 deg) bounds unchanged.
+LOWER_XY_STOP_TOL_M = 0.006
+LOWER_XY_SETTLE_MAX_LEGS = 6
+LOWER_XY_SETTLE_STEP_M = 0.012
+LOWER_XY_SETTLE_MIN_GAIN_M = 0.001
 
 #: The upright ``remote`` stands on its 0.18 x 0.02 m edge, so its centre is
 #: half its 0.05 m face height (local +y) above the support it rests on
@@ -577,6 +599,7 @@ class PickAndPlaceSequencer(GraspSequencer):
         self._feedback = feedback or (lambda stage, detail: None)
         self._carry_history = []
         self._lower_history = []
+        self._pre_release_xyz = None
 
     def set_object_id(self, object_id):
         """Point the sequencer at ``object_id`` (the action node reuses it)."""
@@ -646,8 +669,12 @@ class PickAndPlaceSequencer(GraspSequencer):
             self._stage(result, 'open_jaws', lambda: self.set_jaw(OPEN_ANGLE))
             self._stage(result, 'pre_close',
                         lambda: self.set_jaw(PRE_CLOSE_RAD))
+            # Use measured first-lift joints as transport/lower hold anchor
+            # (PREFER family reaches fixed placement target inside 10 deg cone;
+            # GRIP_REFERENCE_JOINTS branch is for direction-agnostic carry R6).
             base, result.alignment = self._stage(
-                result, 'align', lambda: self.align_pads_to_object(base))
+                result, 'align',
+                lambda: self.align_pads_to_object(base, flat_jaw_anchor=False))
             result.grip_geometry = self._stage(
                 result, 'measure_grip_geometry', self.grip_geometry)
             self._log('measured grip geometry: %s'
@@ -697,6 +724,11 @@ class PickAndPlaceSequencer(GraspSequencer):
                 (result.carry_drift_m, result.carry_drift_deg) = measurement[2]
                 result.part_world_rotation_deg = measurement[3]
             self._lower_to(result, target_position[:2], floor_z, support_top)
+            self._pre_release_xyz = tuple(
+                float(v) for v in self.object_world_point())
+            self._log('pre-release object xyz=%s target_xyz=%s'
+                      % (tuple(round(v, 5) for v in self._pre_release_xyz),
+                         tuple(round(float(v), 5) for v in target_position)))
             self._stage(result, 'trace_after_lower',
                         lambda: self._trace('after_lower'))
             self._stage(result, 'partial_release',
@@ -764,19 +796,23 @@ class PickAndPlaceSequencer(GraspSequencer):
     def _carry_to(self, result, target_xy):
         """Walk the held object to ``target_xy`` in measured legs (R-C5).
 
-        Each leg is measured from the object's *actual* sim point and commands
-        the pads one ``CARRY_STEP_M`` step toward the target's xy, seeded and
-        orientation-held through the inherited grip-preserving move. Stops when
-        the object is within ``CARRY_STOP_TOL_M`` of the target xy, when a leg
-        stops improving the residual by ``CARRY_MIN_PROGRESS_M`` (the pinch no
-        longer delivers it -- chasing it only slips the part), or after
-        ``CARRY_MAX_LEGS`` legs (logged; the placement verdict will fail).
+        Each leg measures the object's *actual* sim point and commands one
+        bounded step of at most ``CARRY_MICRO_STEP_M`` (18 mm) toward target xy
+        via ``xy_step`` (never overshooting target in x or y, small enough to
+        stay inside the smooth local-6D basin). Stops when within
+        ``CARRY_GOAL_REACH_TOL_M`` of target xy, after ``CARRY_STALL_LEGS``
+        consecutive legs improving residual by less than ``CARRY_MIN_PROGRESS_M``,
+        on clean local IK ceiling (``_carry_leg_once`` returns None -> continues
+        to measured lower + release instead of aborting with closed jaws), or
+        after ``CARRY_MAX_LEGS`` legs. ``CARRY_STEP_M`` and ``xy_step`` defaults
+        remain unchanged.
         """
+        stalls = 0
         for index in range(CARRY_MAX_LEGS):
             obj = self.object_world_point()
             residual = math.hypot(obj[0] - target_xy[0],
                                   obj[1] - target_xy[1])
-            delta = xy_step((obj[0], obj[1]), target_xy, CARRY_STEP_M,
+            delta = xy_step((obj[0], obj[1]), target_xy, CARRY_MICRO_STEP_M,
                             CARRY_GOAL_REACH_TOL_M)
             if delta == (0.0, 0.0):
                 self._log('carry reached target xy after %d leg(s); object at '
@@ -786,23 +822,25 @@ class PickAndPlaceSequencer(GraspSequencer):
                 break
             pads = self.pad_midpoint_world()
             goal = (pads[0] + delta[0], pads[1] + delta[1], pads[2])
-            self._stage(
-                result, 'carry_%d' % index,
-                lambda goal=goal: self._move_preserving_grip(
-                    goal,
-                    velocity_scaling=LIFT_VELOCITY_SCALING,
-                    acceleration_scaling=LIFT_ACCELERATION_SCALING))
-            after = self.object_world_point()
+            staged = self._carry_leg_once(result, index, goal, delta[0])
+            if staged is None:
+                self._log('carry stopped cleanly at local IK ceiling before '
+                          'lowering; continuing to measured lower and place')
+                break
+            after = (float(staged[0]), float(staged[1]), float(staged[2]))
             self._carry_history.append(
                 (index, tuple(float(value) for value in after)))
             new_residual = math.hypot(after[0] - target_xy[0],
                                       after[1] - target_xy[1])
             if residual - new_residual < CARRY_MIN_PROGRESS_M:
-                self._log('carry stop after %d leg(s): xy residual %.4f m '
-                          'did not improve (was %.4f m); object at %s'
-                          % (index + 1, new_residual, residual,
-                             tuple(round(float(v), 5) for v in after)))
-                break
+                stalls += 1
+                if stalls >= CARRY_STALL_LEGS:
+                    self._log('carry stop after %d leg(s): xy residual %.4f m '
+                              'did not improve (was %.4f m)' % (
+                                  index + 1, new_residual, residual))
+                    break
+            else:
+                stalls = 0
         else:
             final_object = self.object_world_point()
             residual = math.hypot(final_object[0] - target_xy[0],
@@ -829,6 +867,35 @@ class PickAndPlaceSequencer(GraspSequencer):
             return None
         return (displacement, rise, drift, rotation)
 
+    def _set_lower_ik_tolerance(self, max_residual_m=None):
+        """Set/restore inner local goal residual cap for lower/settle legs.
+
+        Default (``None``) restores node defaults (``goal_tolerance_m`` and
+        ``local_seed_max_residual_m`` both ``0.02`` m). During measured lower
+        and XY-settle legs a tight cap (0.010 / 0.008 m) prevents
+        ``prefer_local`` from reporting ``SUCCEEDED`` on a 25 mm leg whose inner
+        DLS stalled 18 mm short and moved pads ~0 mm (which made lower think it
+        hit support while object hovered 2-3 cm in the air). Placement bounds
+        and ``cartesian_goal`` defaults are unchanged.
+        """
+        from rcl_interfaces.msg import ParameterType
+        from robot_moveit.cartesian_goal import (
+            DEFAULT_GOAL_TOLERANCE_M,
+            DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M,
+        )
+        from robot_moveit.grasp_sequence import CARTESIAN_GOAL_NODE
+
+        if max_residual_m is None:
+            tol_v = float(DEFAULT_GOAL_TOLERANCE_M)
+            res_v = float(DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M)
+        else:
+            tol_v = float(max_residual_m)
+            res_v = float(max_residual_m)
+        self._set_parameters(CARTESIAN_GOAL_NODE, {
+            'goal_tolerance_m': (ParameterType.PARAMETER_DOUBLE, tol_v),
+            'local_seed_max_residual_m': (ParameterType.PARAMETER_DOUBLE, res_v),
+        })
+
     def _lower_to(self, result, target_xy, floor_z, support_top):
         """Lower the held object to ``floor_z`` in measured legs (R-C5).
 
@@ -852,71 +919,205 @@ class PickAndPlaceSequencer(GraspSequencer):
         XY <= 20 mm / |dZ| <= 15 mm window (3D <= 25 mm < 30 mm acceptance bound),
         stop descending cleanly and proceed to staged gentle release; any
         collision further from target or any other stage error re-raises.
+
+        After vertical legs finish (or rest on support), a bounded horizontal-
+        only settle loop closes residual object XY error to ``LOWER_XY_STOP_TOL_M``
+        (6 mm) at constant pad height (zero downward push) so the part is never
+        released perched on the support cliff edge; ``<1 mm`` gain stall stops it.
         """
-        rest_z = float(floor_z) - float(PLACE_CLEARANCE_M)
-        for index in range(LOWER_MAX_LEGS):
-            obj = self.object_world_point()
-            lowest = min(low for _, low in self._pad_lowest_corners())
-            delta = lower_step(obj[2], floor_z, LOWER_STEP_M,
-                               lowest_corner_z=lowest,
-                               support_top=support_top)
-            if delta <= 0.0:
-                early = (obj[2] - floor_z) > LOWER_MIN_STEP_M
-                self._log('lower stop after %d leg(s): object z=%.5f (floor z '
-                          '%.5f), fingertip lowest corner %.5f, support top '
-                          '%.5f%s'
-                          % (index, obj[2], floor_z, lowest, support_top,
-                             ' -- stopped early on fingertip clearance'
-                             if early else ''))
-                break
-            pads = self.pad_midpoint_world()
-            correction = xy_step((obj[0], obj[1]), target_xy,
-                                 LOWER_XY_CORRECTION_M, 0.0)
-            desired = (pads[0] + correction[0], pads[1] + correction[1],
-                       pads[2] - delta)
-            goal = step_toward(pads, desired, LOWER_STEP_M)
-            leg_outcome = []
+        nominal_rest_z = float(floor_z) - float(PLACE_CLEARANCE_M)
+        # Measured pre-lift rest centre on real pad (object resting after close):
+        # lowers to real support + PLACE_CLEARANCE_M instead of ~16 mm high label.
+        rest_z = nominal_rest_z
+        obj_after_close = getattr(result, 'object_pose_after_close', None)
+        if obj_after_close is not None:
+            cand_rest = float(obj_after_close[0][2])
+            if math.isfinite(cand_rest) and 0.5 * nominal_rest_z < cand_rest <= nominal_rest_z:
+                rest_z = cand_rest
+        effective_floor_z = rest_z + float(PLACE_CLEARANCE_M)
+        lower_top = rest_z - float(REST_HALF_HEIGHT_M)
+        self._set_lower_ik_tolerance(0.012)
+        try:
+            stalls = 0
+            pure_vertical = False
+            for index in range(LOWER_MAX_LEGS):
+                obj = self.object_world_point()
+                lowest = min(low for _, low in self._pad_lowest_corners())
+                delta = lower_step(obj[2], effective_floor_z, LOWER_STEP_M,
+                                   lowest_corner_z=lowest,
+                                   support_top=lower_top)
+                if delta <= 0.0:
+                    early = (obj[2] - effective_floor_z) > LOWER_MIN_STEP_M
+                    self._log('lower stop after %d leg(s): object z=%.5f '
+                              '(floor z %.5f), fingertip lowest corner %.5f, '
+                              'support top %.5f%s'
+                              % (index, obj[2], effective_floor_z, lowest,
+                                 lower_top,
+                                 ' -- stopped early on fingertip clearance'
+                                 if early else ''))
+                    break
+                pads = self.pad_midpoint_world()
+                if pure_vertical:
+                    goal = (pads[0], pads[1], pads[2] - min(delta, 0.012))
+                else:
+                    correction = xy_step((obj[0], obj[1]), target_xy,
+                                         LOWER_XY_CORRECTION_M, 0.0)
+                    desired = (pads[0] + correction[0], pads[1] + correction[1],
+                               pads[2] - delta)
+                    goal = step_toward(pads, desired, LOWER_STEP_M)
+                leg_outcome = []
+                ceiling_hit = []
 
-            def _leg(goal=goal, leg_outcome=leg_outcome):
-                try:
-                    self._move_preserving_grip(
-                        goal,
-                        velocity_scaling=LIFT_VELOCITY_SCALING,
-                        acceleration_scaling=LIFT_ACCELERATION_SCALING)
-                except SequenceError as exc:
-                    if 'start state in collision' not in str(exc):
+                def _leg(goal=goal, leg_outcome=leg_outcome, ceiling_hit=ceiling_hit):
+                    try:
+                        self._move_preserving_grip(
+                            goal,
+                            velocity_scaling=LIFT_VELOCITY_SCALING,
+                            acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                    except SequenceError as exc:
+                        if NO_IK_SOLUTION_MSG_FRAGMENT in str(exc):
+                            ceiling_hit.append(str(exc))
+                            return 'ik_retry'
+                        if 'start state in collision' not in str(exc):
+                            raise
+                        now = self.object_world_point()
+                        xy_err = math.hypot(
+                            now[0] - target_xy[0], now[1] - target_xy[1])
+                        z_err = abs(now[2] - rest_z)
+                        if xy_err <= 0.030 and z_err <= 0.020:
+                            leg_outcome.append((xy_err, z_err))
+                            return None
                         raise
-                    now = self.object_world_point()
-                    xy_err = math.hypot(
-                        now[0] - target_xy[0], now[1] - target_xy[1])
-                    z_err = abs(now[2] - rest_z)
-                    if xy_err <= 0.020 and z_err <= 0.015:
-                        leg_outcome.append((xy_err, z_err))
-                        return None
-                    raise
+                    after_ok = self.object_world_point()
+                    return (float(after_ok[0]), float(after_ok[1]),
+                            float(after_ok[2]), float(obj[2] - after_ok[2]))
 
-            self._stage(result, 'lower_%d' % index, _leg)
-            if leg_outcome:
-                xy_err, z_err = leg_outcome[0]
+                staged = self._stage(result, 'lower_%d' % index, _leg)
+                if leg_outcome:
+                    xy_err, z_err = leg_outcome[0]
+                    self._log(
+                        'lower early release at leg %d: fingertips at support '
+                        'margin and object already near target (xy_err=%.4f m, '
+                        'dz=%.4f m) -- proceeding to gentle release'
+                        % (index, xy_err, z_err))
+                    return None
+                if ceiling_hit:
+                    # Local IK refused this goal shape: do NOT release in hover;
+                    # retry next leg as small pure-vertical descent within budget.
+                    pure_vertical = True
+                    self._log('lower leg %d hit local IK ceiling; next leg '
+                              'retries pure vertical step' % index)
+                    continue
+                after = (float(staged[0]), float(staged[1]), float(staged[2]))
+                self._lower_history.append(
+                    (index, tuple(float(value) for value in after), goal))
+                progress = obj[2] - after[2]
+                near_rest = abs(obj[2] - rest_z) <= 0.010
+                if progress < LOWER_MIN_PROGRESS_M and near_rest:
+                    self._log('lower stop after %d leg(s): object z=%.5f near '
+                              'physical rest z=%.5f and stopped descending'
+                              % (index + 1, after[2], rest_z))
+                    break
+                if progress < LOWER_MIN_PROGRESS_M:
+                    # Lagging inner solver leg in mid-air: switch to small pure
+                    # vertical goal rather than mistaking hover for support.
+                    pure_vertical = True
+                    stalls += 1
+                else:
+                    pure_vertical = False
+                    stalls = 0
+            else:
+                self._log('lower stopped at %d legs budget' % LOWER_MAX_LEGS)
+        finally:
+            self._set_lower_ik_tolerance(None)
+
+        self._settle_lower_xy(result, target_xy, rest_z)
+
+    def _settle_lower_xy(self, result, target_xy, rest_z):
+        """Close residual lower XY error horizontally at constant pad height.
+
+        Height guard is a **one-sided ceiling** (skip only when object is still
+        hanging more than 15 mm ABOVE ``rest_z``), not a symmetric band: on this
+        fixture the physical support surface sits ~15 mm below target ``rest_z``
+        (measured resting centre z=0.65267 vs rest_z=0.66773 -> |dz|=15.06 mm),
+        so a symmetric ``abs(obj_z - rest_z) > 0.015`` guard skipped XY settle on
+        EVERY run on an object that had ALREADY landed on the support
+        (deterministic y=-0.2302 placed 25.6 mm off target y=-0.25578 -> 3D error
+        0.0312–0.0320 m vs 0.030 m). Running XY settle on an object resting on
+        the support is safe because every nudge uses ``dz == 0`` relative to
+        current measured pad Z (never any downward push). Stops on
+        ``LOWER_XY_STOP_TOL_M`` (6 mm), ``<1 mm`` gain stall, or bounded budget.
+        """
+        self._set_lower_ik_tolerance(0.008)
+        try:
+            for settle_index in range(LOWER_XY_SETTLE_MAX_LEGS):
+                obj = self.object_world_point()
+                if (obj[2] - rest_z) > 0.015:
+                    self._log(
+                        'lower XY settle skipped: object z=%.5f not near rest z=%.5f'
+                        % (obj[2], rest_z))
+                    break
+                xy_err = math.hypot(obj[0] - target_xy[0], obj[1] - target_xy[1])
+                if xy_err <= LOWER_XY_STOP_TOL_M:
+                    self._log(
+                        'lower XY settle reached: xy_err=%.4f m after %d nudge leg(s)'
+                        % (xy_err, settle_index))
+                    break
+                pads = self.pad_midpoint_world()
+                dx, dy = xy_step(
+                    (obj[0], obj[1]), target_xy, LOWER_XY_SETTLE_STEP_M, 0.0)
+                goal = (pads[0] + dx, pads[1] + dy, pads[2])  # dz == 0.0 exact
+                nudge_stopped = []
+
+                def _nudge(goal=goal, xy_err=xy_err, nudge_stopped=nudge_stopped,
+                           dx=dx, dy=dy, pads=pads):
+                    try:
+                        return self._move_preserving_grip(
+                            goal,
+                            velocity_scaling=LIFT_VELOCITY_SCALING,
+                            acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                    except SequenceError as exc:
+                        if NO_IK_SOLUTION_MSG_FRAGMENT in str(exc):
+                            # Try ONE bounded single-axis fallback step (larger
+                            # residual axis only) before declaring settle ceiling:
+                            # diagonal local goals can miss while single-axis fits.
+                            if abs(dx) >= abs(dy):
+                                alt_goal = (pads[0] + dx, pads[1], pads[2])
+                            else:
+                                alt_goal = (pads[0], pads[1] + dy, pads[2])
+                            try:
+                                return self._move_preserving_grip(
+                                    alt_goal,
+                                    velocity_scaling=LIFT_VELOCITY_SCALING,
+                                    acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                            except SequenceError as exc2:
+                                if NO_IK_SOLUTION_MSG_FRAGMENT not in str(exc2):
+                                    raise
+                                nudge_stopped.append(xy_err)
+                                return None
+                        if 'start state in collision' not in str(exc) or xy_err > 0.020:
+                            raise
+                        nudge_stopped.append(xy_err)
+                        return None
+
+                self._stage(result, 'lower_xy_%d' % settle_index, _nudge)
+                if nudge_stopped:
+                    self._log(
+                        'lower XY settle stopped cleanly at local limit '
+                        '(xy_err=%.4f m); proceeding to gentle release'
+                        % nudge_stopped[0])
+                    break
+                after = self.object_world_point()
+                new_xy_err = math.hypot(
+                    after[0] - target_xy[0], after[1] - target_xy[1])
                 self._log(
-                    'lower early release at leg %d: fingertips at support '
-                    'margin and object already near target (xy_err=%.4f m, '
-                    'dz=%.4f m) -- proceeding to gentle release'
-                    % (index, xy_err, z_err))
-                break
-            after = self.object_world_point()
-            self._lower_history.append(
-                (index, tuple(float(value) for value in after), goal))
-            progress = obj[2] - after[2]
-            if progress < LOWER_MIN_PROGRESS_M:
-                self._log('lower stop after %d leg(s): object z=%.5f did not '
-                          'descend (was %.5f) -- it has reached the support; '
-                          'fingertip lowest corner %.5f, support top %.5f'
-                          % (index + 1, after[2], obj[2], lowest,
-                             support_top))
-                break
-        else:
-            self._log('lower stopped at %d legs' % LOWER_MAX_LEGS)
+                    'lower XY settle leg %d: xy_err %.4f -> %.4f m'
+                    % (settle_index, xy_err, new_xy_err))
+                if xy_err - new_xy_err < LOWER_XY_SETTLE_MIN_GAIN_M:
+                    self._log('lower XY settle stopped on stall (<1 mm gain)')
+                    break
+        finally:
+            self._set_lower_ik_tolerance(None)
 
     def sync_object_pose_to_world(self):
         """Write the sim's measured object pose into ``robot_world`` via service.

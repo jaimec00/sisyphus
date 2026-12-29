@@ -19,6 +19,7 @@ from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile
 from robot_nav.odom_dead_reckoning import (
     DeadReckoner,
     odom_quaternion_xyzw,
@@ -51,6 +52,13 @@ class WheelOdomNode(Node):
         self.declare_parameter('publish_tf', True)
         self.declare_parameter('max_dt_s', 0.5)
         self.declare_parameter('max_wheel_dq_rad', 25.0)
+        # Subscriber-side buffer depth for /joint_states. Default 20 messages
+        # (= 0.4 s at 50 Hz) overflowed during multi-worker CI CPU stalls, dropping
+        # samples and producing dt > max_dt_s re-anchor gaps that discarded whole
+        # turn intervals (~45 deg yaw loss seen on CI runs 52460061447 and
+        # 52477505146). 1000 samples (~20 s at 50 Hz) absorb executor bursts
+        # without dropping encoder increments; same default QoS reliability.
+        self.declare_parameter('joint_state_queue_depth', 1000)
 
         odom_frame = str(self.get_parameter('odom_frame').value)
         base_frame = str(self.get_parameter('base_frame').value)
@@ -64,10 +72,16 @@ class WheelOdomNode(Node):
             max_dt_s=float(self.get_parameter('max_dt_s').value),
             max_wheel_dq_rad=float(self.get_parameter('max_wheel_dq_rad').value))
 
+        queue_depth = max(
+            1, int(self.get_parameter('joint_state_queue_depth').value))
+        self._joint_state_queue_depth = queue_depth
+        self._last_reanchor_count = 0
+        self._prev_in_stamp_s = None
         self._pub = self.create_publisher(Odometry, odom_topic, 10)
         self._tf = TransformBroadcaster(self)
         self.create_subscription(
-            JointState, joint_topic, self._on_joint_states, 20)
+            JointState, joint_topic, self._on_joint_states,
+            QoSProfile(depth=queue_depth))
 
         self.get_logger().info(
             f'wheel_odom up: wheels {list(WHEEL_JOINT_NAMES)} -> {odom_topic}, '
@@ -84,7 +98,17 @@ class WheelOdomNode(Node):
 
         prev_x, prev_y, prev_yaw = (
             self._reckoner.x, self._reckoner.y, self._reckoner.yaw)
+        prev_in_stamp = self._prev_in_stamp_s
+        self._prev_in_stamp_s = stamp_s
         x, y, yaw = self._reckoner.step(q, stamp_s)
+        rc = int(getattr(self._reckoner, 'reanchor_count', 0))
+        if rc > self._last_reanchor_count:
+            gap_dt = (stamp_s - prev_in_stamp
+                      if prev_in_stamp is not None else 0.0)
+            self.get_logger().warning(
+                f'wheel_odom re-anchored {rc - self._last_reanchor_count} '
+                f'time(s) (sample dt={gap_dt:.3f}s): interval not integrated')
+            self._last_reanchor_count = rc
         # Estimate published body velocity from pose step on actual dt
         stamp_prev = getattr(self, '_last_pub_stamp', stamp_s)
         dt_pub = stamp_s - stamp_prev
