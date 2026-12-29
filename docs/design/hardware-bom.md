@@ -30,23 +30,74 @@ Motor Kit $189, own printing) saves ~$210.
 
 ## v1.1 bring-up additions (safety, power, homing, localization, wiring)
 
-Prices below are **ESTIMATED allowances or TBD** — not live-checked quotes
-(D29). Buy them or equivalents before powering the assembled robot.
+Component quotes below were **checked online on 2026-12-28/29 UTC** against the
+linked vendor/distributor pages (D29 — dated quotes, not timeless truths):
+quoted figures **exclude shipping and local tax/duties unless stated**, and
+single low-cost boards/switches are shipping-dominated. `E5`'s exact `>=20 A`
+PSU SKU quote and all shipping/duty charges remain **TBD at order day** —
+re-open every link and re-confirm SKU variant, stock and landed total before
+purchase. Buy these or verified equivalents before powering the robot.
 
 | ID | Item | Qty | Allowance / status | Why it is required before bring-up |
 |---|---|---:|---|---|
-| **E1** | **Hardware E-stop & servo power cutoff** — emergency-stop mushroom button + DC-rated relay/contactor (or fused disconnect loop) interrupting **12 V servo bus power** (not only software torque-off), plus master fuse holder and blade fuses sized per branch | 1 set | **ESTIMATED ~$40–$80 allowance** (unverified) | Software `SafetyLayer` is not a physical safety barrier. One hard power cut must de-energise all arm/base/column motors on operator press, on cable pull or on comms loss relay drop. |
-| **E2** | **Column limit / homing switches & mechanical end stops** — 3 switches (bottom limit, top limit, home/index) + brackets and mechanical hard-stop bumpers on rail ends | 1 set | **ESTIMATED ~$20–$40 allowance** (unverified) | STS3215 ball-screw drive position is relative/multi-turn after power-on; without homing switches and end stops the lift can drive into hard stops or lose position after power cycle. GPIO/UART endstop read path documented in Real bring-up issue #196. |
-| **E3** | **IMU for base attitude & angular velocity** — 9-axis MEMS IMU module (e.g. BNO085/BNO086 or BMI088 class breakout; exact part chosen before order) mounted rigidly on base frame | 1 | **ESTIMATED ~$20–$50 allowance** (unverified) | Sim uses `ground_truth_odom` (sim body pose). Omniwheel slip is proven in sim (#132/#137), so wheel-only odometry drifts; IMU gyro + accel fusion gives yaw rate and gravity reference on the real base. |
-| **E4** | **Localization sensor choice — pick A or B before order** — **A (preferred):** 2D 360° LiDAR (RPLIDAR / LD19 class) for `sensor_msgs/LaserScan` + AMCL on the derived/static map; **B (RGB-D only):** keep Orbbec Gemini 335 and run RGB-D visual/depth odometry + SLAM (no LiDAR bought, higher CPU cost, no scan AMCL until tested) | 1 | **LiDAR: TBD (~$100–$200 class unverified); Option B: $0 extra if camera kept** | Nav2 today runs with ground-truth `map == odom` and "no scan (D36)". Real hardware needs a tested localization source that matches the URDF optical/base frames. See roadmap #195 for sim non-ground-truth localization tests that pick A vs B **before** purchase. |
-| **E5** | **12 V servo bus supply & power budget** — for bench bring-up: current-limited **12 V bench PSU (≥20 A class recommended, verify sizing below)** + branch fuses; onboard LeKiwi 12 V 4500 mAh battery for untethered later | 1 | **ESTIMATED ~$60–$120 bench PSU allowance** (unverified; $0 if suitable bench supply already owned — **not** assumed without checking) | LeKiwi battery is specced in kit for a 3-servo base; powering 13 additional arm/column servos from it without current budget can brown-out or trip voltage sag. |
-| **E6** | **Servo bus / USB-TTL driver topology & cables** — **3 serial bus chains** recommended (see bus plan below) instead of one 16-servo chain: 3 USB-to-TTL STS3215 bus boards (arm kits include 2 boards; add **1** matching 12 V-capable driver board + spare TTL cable set) | +1 board | **ESTIMATED ~$15–$35 allowance** (unverified) | Replaces "one bus, 16 servos" physical daisy chain with 3 clean chains (arms separate from base/column), isolating a stalled arm bus from base wheel commands and simplifying ID ranges. |
+| **E1** | **Hardware E-stop & servo power cutoff** — emergency-stop mushroom button + DC-rated relay/contactor (or fused disconnect loop) interrupting **12 V servo bus power** (not only software torque-off), plus master fuse holder and blade fuses sized per branch | 1 set | **Verified parts $23.49** (mxuteuk `HB2-BS544` **2NC** mushroom E-stop **$9.99** + Nilight `50003R` 5-pack 12V 40A/30A relays w/ harness **$13.50**, NO contacts rated **40 A @ 14 VDC**) + ~$8–12 fuses/holders; landed est. **~$40–$55** incl. shipping (fuse & shipping exact TBD). Links: [mxuteuk store](https://www.amazon.com/stores/mxuteuk/page/71641D73-D49A-4743-A359-799D9ED475C3), [Hz-JTSS station $19.99](https://us.amazon.com/dp/B07W8T7BNF), [Nilight 50003R](https://amazon.com/dp/B0748F1JK4) / [spec](https://nilight.com/products/5-pack-nilight-automotive-relay-harness-set-5-pin-30-40a-12v-spdt-with-interlocking-relay-socket-wiring-harness-2-years-warranty) | Software `SafetyLayer` is not a physical safety barrier. One hard power cut must de-energise all arm/base/column motors on operator press, on cable pull or on comms loss relay drop. |
+| **E2** | **Column limit / homing switches & mechanical end stops** — 3 switches (bottom limit, top limit, home/index) + brackets and mechanical hard-stop bumpers on rail ends | 1 set | **Verified switches $7.83** (3× Omron/Aratas `SS-5GL2` SPDT lever microswitches at **$2.61** each on DigiKey US; `SS-5GL-2` $2.19, 10-pack $21.60) — SPDT gives COM/NO/**NC** for failsafe NC wiring; + 3D-printed brackets/bumpers (in row 6 bracketry) -> landed est. **~$15–$25**. Link: [DigiKey SS-5GL2](https://www.digikey.com/en/products/detail/aratas-formerly-omron-components/SS-5GL2/137204) | STS3215 ball-screw drive position is relative/multi-turn after power-on; without homing switches and end stops the lift can drive into hard stops or lose position after power cycle. GPIO/UART endstop read path documented in Real bring-up issue #196. |
+| **E3** | **IMU for base attitude & angular velocity** — 9-axis MEMS IMU module (e.g. BNO085/BNO086 or BMI088 class breakout; exact part chosen before order) mounted rigidly on base frame | 1 | **Verified $34.95** — SparkFun VR IMU Breakout **BNO086 (Qwiic)** SKU `SEN-22857`, listed **in stock** (9-axis accel/gyro/mag, I²C/SPI/UART, 25.4×30.48 mm; add Qwiic/I²C cable ~$4–6 if not on hand). Link: [SparkFun BNO086](https://www.sparkfun.com/sparkfun-vr-imu-breakout-bno086-qwiic.html) | Sim uses `ground_truth_odom` (sim body pose). Omniwheel slip is proven in sim (#132/#137), so wheel-only odometry drifts; IMU gyro + accel fusion gives yaw rate and gravity reference on the real base. |
+| **E4** | **Localization sensor choice — pick A or B before order** — **A (preferred):** 2D 360° LiDAR (RPLIDAR / LD19 class) for `sensor_msgs/LaserScan` + AMCL on the derived/static map; **B (RGB-D only):** keep Orbbec Gemini 335 and run RGB-D visual/depth odometry + SLAM (no LiDAR bought, higher CPU cost, no scan AMCL until tested) | 1 | **Option A verified examples:** LDROBOT **LD19 $99.00** ([Sunhokey](https://sunhokey.cn/products/dtof-lidar-ld19); secondary street range ~$40–$70 cited on [mechsen](https://mechsen.com/best-lidar-sensor-for-robots)) or Slamtec **RPLIDAR A1M8** ~**$94.05** after coupon on Amazon / **$110.01** on Amazon.de ([Amazon search](https://www.amazon.com/rplidar-a1m8), [Amazon.de WayPonDEV B0C9CB2Z29](https://amazon.de/-/en/WayPonDEV-Slamtec-RPLIDAR-A1M8-Scanner/dp/B0C9CB2Z29)) -> **Option A ~$94–$110 verified** (A1M8 coupon price fluctuates; confirm list price at checkout). **Option B: $0 extra** if RGB-D camera kept. | Nav2 today runs with ground-truth `map == odom` and "no scan (D36)". Real hardware needs a tested localization source that matches the URDF optical/base frames. See roadmap #195 for sim non-ground-truth localization tests that pick A vs B **before** purchase. |
+| **E5** | **12 V servo bus supply & power budget** — for bench bring-up: current-limited **12 V bench PSU (≥20 A class recommended, verify sizing below)** + branch fuses; onboard LeKiwi 12 V 4500 mAh battery for untethered later | 1 | **>=20 A @ 12 V allowance retained (~$60–$120, exact SKU quote TBD)** — $0 if a suitable >=20 A current-limited PSU is already owned (**verify amperage label, not assumed**). **Warning:** verified cheap `30V/10A` adjustable units (e.g. NICE-POWER `SPS-C3010` **$36.53**, [Amazon B0CDW12H3X](https://amazon.com/NICE-POWER-Adjustable-Switching-Regulated-Adjustments/dp/B0CDW12H3X)) are **10 A max and undersized** for full base+column bus (`10.8 A` all-stall — see sizing note below). | LeKiwi battery is specced in kit for a 3-servo base; powering 13 additional arm/column servos from it without current budget can brown-out or trip voltage sag. |
+| **E6** | **Servo bus / USB-TTL driver topology & cables** — **3 serial bus chains** recommended (see bus plan below) instead of one 16-servo chain: 3 USB-to-TTL STS3215 bus boards (arm kits include 2 boards; add **1** matching 12 V-capable driver board + spare TTL cable set) | +1 board | **Board price verified $4.99–$5.00** — **preferred matching arm-kit board:** Seeed **Servo Driver Board for LeRobot** SKU `100011625` **$5.00** ([Seeed](https://www.seeedstudio.com/Servo-Driver-Board-for-LeRobot-p-6685.html), `5–12 V DC` screw-terminal input, USB/UART jumper — **not** the ESP32 XIAO variant); alt. Waveshare **Bus Servo Adapter (A)** **$4.99** ([Waveshare](https://www.waveshare.com/bus-servo-adapter-a.htm), USB-C+UART, `9–12.6 V`). Landed ~**$15–$25** incl. shipping (single-board shipping dominates). | Replaces "one bus, 16 servos" physical daisy chain with 3 clean chains (arms separate from base/column), isolating a stalled arm bus from base wheel commands and simplifying ID ranges. |
 
-**Original 6-line total stays ~$1,210 (camera incl.) / ~$950 (no camera).** The
-v1.1 additions add an unverified allowance on the order of **~$255–$495** with
-LiDAR (or **~$155–$295** with RGB-D-only localization and existing bench PSU).
-These allowances are planning numbers, **not** checked retail totals — re-quote
-every line before purchase.
+**Original 6-line total stays ~$1,210 (camera incl.) / ~$950 (no camera).**
+For v1.1 additions, summing the verified component prices above (plus `$8.00`
+mid-allowance fuses/holders in E1) gives **~$79.27** in
+pre-shipping parts for `E1`+`E2`+`E3`+`E6` **before** PSU and `E4` localization
+choice:
+
+- **Option B (RGB-D-only localization, `$0` extra camera) + suitable bench PSU
+  already owned:** ~**$79** parts + **~$35–$65 shipping/tax allowance** =
+  **~$115–$145** landed (shipping estimate TBD).
+- **Option B + new `>=20 A` bench PSU (`$60–$120`):** ~**$139–$199** parts + shipping.
+- **Option A (verified `~$99` LD19 LiDAR) + new `>=20 A` bench PSU:** ~**$238–$298**
+  parts before shipping/duties (i.e. roughly **$275–$360** landed allowing
+  ~$37–$62 shipping/tax — **shipping/duty and E5 exact PSU quote are estimates**,
+  all component prices above are dated vendor quotes).
+
+#### `E1` / `E5` / `E6` safety & electrical verification notes (pre-purchase)
+
+- **`E1` de-energize-to-trip wiring (non-negotiable):** wire the E-stop **NC**
+  contact(s) in series with the **relay coil supply** (12 V, tens of mA) and use
+  the relay's **NO contact** to interrupt the **12 V servo bus power**. Under
+  this topology pressing the E-stop, a broken/disconnected E-stop coil wire,
+  cable pull, or loss of controller/relay drive power **all de-energise the
+  12 V servo bus** (fail-safe drop-out). **Never run servo bus current through
+  the E-stop button contacts themselves** — button ratings quoted (`3–10 A` AC
+  class; lower at DC) are far below 12 V DC bus stall current (`43.2 A` across
+  16 servos). Automotive SPDT relays here are interposing/cutoff relays; if an
+  operator-certified safety relay/contactor is required for an application,
+  substitute an appropriately rated DC contactor and update E1 quote.
+- **`E5` PSU sizing math:** verified stall current per ST-3215-C018 is
+  **`2.7 A`** (`hardware-bom.md` table above). Bus C alone (3 wheels + 1 column)
+  all-stall is `4 × 2.7 A = 10.8 A` (> `10 A` cap of common `30V/10A` bench
+  units); all 16 servos all-stall is **`43.2 A`** (`2.7 A × 16`). Therefore:
+  (a) full-chain bench bring-up PSU must be **12 V output rated >=20 A continuous
+  with adjustable current limit**, plus per-branch blade fuses; (b) software
+  **branch power sequencing / avoiding simultaneous stall across all 16 servos**
+  and E1 hardware cutoff remain required — do not rely on an infinite-current PSU;
+  (c) a 10 A current-limited supply set to `12.0 V` and `3.5 A` limit is acceptable
+  **only for one isolated single-bus / few-servo bench test** (column stall
+  `2.7 A` leaves margin) and must be labelled as bench-only until replaced.
+- **`E6` board voltage check:** Seeed `100011625` spec lists `5–12 V DC` input
+  (nominal 12 V ceiling) vs Waveshare Bus Servo Adapter (A) `9–12.6 V`. Keep the
+  regulated servo PSU set to **`12.0 V` nominal (max `12.0–12.2 V`, verify
+  unloaded/floating voltage is not >12.2 V before connecting driver board)** and
+  confirm Seeed board input capacitor/terminal rating on the bench wiki page
+  before first power-on.
+- **Localization software availability (for E3/E4 & #195):** `pixi.lock` already
+  locks **`ros-jazzy-robot-localization` `3.8.3`** and **`ros-jazzy-nav2-amcl`
+  `1.3.12`** on both `linux-64` and `linux-aarch64` from `robostack-jazzy`
+  (transitive deps of `ros-jazzy-navigation2` already in `pixi.toml`) — EKF
+  (`robot_localization` EKF fusing wheel odometry + E3 IMU) and `AMCL` can be
+  tested in CI **without any `pixi.toml` or `pixi.lock` change**.
 
 ### Verified STS3215 datasheet specifications (ST-3215-C018, 12 V class) and column speed check
 
@@ -138,6 +189,22 @@ physical TTL serial buses** (logical robot model unchanged):
 
 - Each bus has its own USB-TTL adapter/board and GND common to its 12 V rail
   (star ground return to PSU, not through laptop ground loops).
+- **Serial transport / SDK choice (#196):** pin **`pyserial = ">=3.5,<4"` from
+  `conda-forge`** (verified `3.5` `noarch` package available on `conda-forge`,
+  BSD-3-Clause; `pixi.toml` already has `conda-forge` channel) and drive our own
+  unit-tested `robot_hardware_sts3215.protocol` / `driver.Sts3215Bus` framing over
+  `serial.Serial(..., baudrate=1_000_000, timeout=0, write_timeout=0.2)`
+  (`PySerialTransport` adapter in `serial_transport.py` and multi-bus
+  `Sts3215MultiBusBridge` in `bridge.py`). `pyserial` is not yet in `pixi.lock`
+  — its `pixi.toml` addition and `pixi.lock` regeneration run on CI only (never
+  on the dev Pi). **Why not PyPI `feetech-servo-sdk==1.0.0`:** checked PyPI JSON
+  metadata shows it is a **third-party repack by `vertigra`/`Adam-Software`**
+  (2022-11-08, sdist-only no wheel, `requires_dist: null` missing its `pyserial`
+  dependency, `UNLICENSE` metadata), and official `ftservo/FTServo_Python` has no
+  root `setup.py`/`pyproject.toml` to pin cleanly as a git package. Because our
+  protocol codec is already tested against verified STS3215 register/sign-mag
+  vectors, `pyserial` alone avoids all three packaging traps (optional bench
+  cross-check with `scservo_sdk` can be installed manually on the bench only).
 - Servo operating modes differ by bus: arm joints and driven grippers in position
   mode (`Mode` register address `33` value `0`), base wheels in velocity mode
   (`value 1`), and the ball-screw column in **Feetech `STEP` mode (`value 3`)**
