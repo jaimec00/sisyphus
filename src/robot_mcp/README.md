@@ -5,9 +5,11 @@ by tool calls alone: perceive with `get_observation`, act with one tool per
 skill, read the returned scene, decide the next call.
 
 Pure Python over the official MCP SDK (`mcp >= 2.0`), stdio transport, backed by
-`MockBackend` by default (`--backend mujoco` hosts the MuJoCo backend) —
-**no ROS graph is required to run or test it** (enforced by
-`test/test_no_ros_runtime.py`).
+`MockBackend` by default (`--backend mujoco` hosts the MuJoCo backend;
+`--backend ros` hosts `RosRobotBackend` on a live ROS graph via
+`robot_ros_backend.runtime` with `allow_reset=False` at the MCP router and
+`--world-state`/`--world-seed` refused) — **no ROS graph is required for the
+default `mock`/`mujoco` modes** (enforced by `test/test_no_ros_runtime.py`).
 
 ## Contents
 - `schemas.py` — JSON Schemas derived from the skill dataclasses. Nothing is

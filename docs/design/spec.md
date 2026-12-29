@@ -50,8 +50,23 @@ IK.
 
 **Backend.** Mock and Sim (`MuJoCoBackend`) implement one `RobotBackend`
 interface: `reset()`, `get_observation()`, `execute(skill)`. New code works
-against Mock first. `robot_mcp` can host Mock or MuJoCo (`--backend mock|mujoco`).
-There is **no Real backend**.
+against Mock first. `robot_mcp` can host Mock, MuJoCo (`--backend mock|mujoco`)
+or a live ROS-graph backend (`--backend ros`, `RosRobotBackend` in
+`robot_ros_backend` over `Ros2Gateway`). On `--backend ros`, `navigate_to`
+calls `NavigateToLocation` (`semantic_nav` -> Nav2), `move_gripper` calls
+`cartesian_goal`, and gripper/column skills write the group position controller
+holding non-target joints at measured positions; `side=None` on side-bearing
+skills resolves deterministically to `right` and `side='left'` is refused with
+`unsupported_skill` until left-arm parity lands (#192). Standalone `grasp`/`place`
+do NOT call `PickAndPlace` blindly (`grasp_place_enabled=False`): `PickAndPlace`
+is one atomic `object_id`+target chore while `Grasp` carries no target and
+`Place` carries no `object_id` (the part is already held); an explicit atomic
+pick-and-place bridge is tracked separately under #190. Reset is disabled at the MCP router
+(`allow_reset=False`, `reset_disabled`) and the backend's own reset is only
+zero-velocity + measured-position hold, never a seed teleport. `--backend ros`
+imports its runtime lazily, so `mock`/`mujoco` and default startup stay
+ROS-free. There is still **no direct physical-hardware `RealBackend`** (STS3215
+`ros2_control` interface and real bring-up are #196).
 
 On the ROS-free backends, `navigate_to` teleports the base to a named
 location. Grasp on the MuJoCo backend is attach-on-close against free-jointed
@@ -94,14 +109,17 @@ field bumps the version and updates every binder in the same change.
   grasp, lift, carry, lower, release, verify.
 - **Foxglove** via `foxglove_bridge` for headless visualization.
 
-The brain skill path (`robot_mcp` / `RobotBackend`) is **not wired** to the
-Nav2/MoveIt ROS stack. Those ROS skills run as their own classical track.
+The brain skill path (`robot_mcp` / `RobotBackend`) has `--backend ros` wiring
+to the Nav2/MoveIt ROS track (`RosRobotBackend` -> `Ros2Gateway`); full-tier CI
+acceptance proof of MCP-driven Nav2 motion and real-contact `remote_1`
+pick/place on that backend is tracked in #190.
 
 ## What is not built yet
 
-- No Real backend.
-- Perception is a skeleton.
-- The brain skill path is not wired to the Nav2/MoveIt ROS stack.
+- No direct physical-hardware `RealBackend` (`ros2_control` STS3215 driver, #196).
+- Perception is a skeleton (core clustering/tracker merged, node wiring #194).
+- Full-tier CI proof of `robot_mcp` `--backend ros` driving ROS sim
+  navigation + real-contact `remote_1` pick/place (#190 acceptance test).
 - No hardware purchased.
 - Collision checking in the safety layer is still stub keep-out geometry.
 

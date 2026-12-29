@@ -38,11 +38,13 @@ file that survives restarts, ``--world-seed PATH`` overrides the scene
 process -- the pre-D23 behaviour, kept as the default on purpose so that
 running the documented command never writes to disk behind anyone's back.
 
-Pure Python: no ROS graph is needed to run or test it (``test_no_ros_runtime``).
+Pure Python on ``mock``/``mujoco``: no ROS graph is needed to run or test them
+(``test_no_ros_runtime``). ``--backend ros`` opts into a live ROS graph lazily.
 """
 
 import argparse
 from dataclasses import replace
+from functools import partial
 import json
 import os
 from typing import Any, Mapping, Sequence
@@ -94,8 +96,9 @@ WORLD_SEED_ENV = 'ROBOT_WORLD_SEED'
 BACKEND_ENV = 'ROBOT_BACKEND'
 
 #: The backends the server can host under the flag. ``mock`` (and no flag at
-#: all) is the historical behaviour; ``mujoco`` drives the MuJoCo sim (D34).
-BACKENDS = ('mock', 'mujoco')
+#: all) is the historical behaviour; ``mujoco`` drives the MuJoCo sim (D34);
+#: ``ros`` drives ``RosRobotBackend`` on a live ROS graph with reset disabled.
+BACKENDS = ('mock', 'mujoco', 'ros')
 
 #: Server identity reported to the client during initialization.
 SERVER_NAME = 'robot_mcp'
@@ -384,9 +387,11 @@ def build_server(
 async def run_stdio(
     backend: RobotBackend | None = None,
     safety: SafetyLayer | None = None,
+    *,
+    allow_reset: bool = True,
 ) -> None:
     """Serve one stdio client until it disconnects."""
-    server = build_server(backend, safety)
+    server = build_server(backend, safety, allow_reset=allow_reset)
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
 
@@ -415,8 +420,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=BACKENDS,
         default=os.environ.get(BACKEND_ENV) or None,
         help=(
-            f'Backend to host: "mock" (default, the historical in-memory Mock) '
-            f'or "mujoco" (the in-process MuJoCo sim, D34). Reads '
+            f'Backend to host: "mock" (default, the historical in-memory Mock), '
+            f'"mujoco" (the in-process MuJoCo sim, D34), or "ros" (live ROS graph '
+            f'via RosRobotBackend; reset disabled). Reads '
             f'${BACKEND_ENV} if the flag is absent.'),
     )
     parser.add_argument(
@@ -446,6 +452,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def _validate_options(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Refuse option combinations that would silently do nothing."""
+    if args.backend == 'ros' and (
+            args.world_state is not None or args.world_seed is not None):
+        parser.error(
+            '--world-state and --world-seed are not used with --backend ros: '
+            'the world store lives behind robot_world services on the ROS '
+            'graph, never a per-server file.')
     if args.world_seed is not None and args.world_state is None:
         if args.backend in (None, 'mock'):
             parser.error(
@@ -482,6 +494,10 @@ def backend_from_options(
     fallback is :func:`parse_args`'s job, and this function takes already-
     resolved options so tests can call it directly.
     """
+    if backend == 'ros':
+        raise ValueError(
+            "backend 'ros' needs an owning runtime: use main() (which closes "
+            'the runtime) or robot_ros_backend.runtime.make_ros_backend()')
     if backend == 'mujoco':
         if world_seed is not None:
             document = read_document(world_seed)
@@ -494,9 +510,32 @@ def backend_from_options(
     return MockBackend(store=FileWorldStore(world_state, seed_path=world_seed))
 
 
+def _make_ros_backend_and_runtime():
+    """Build the live ROS backend and its owning runtime via lazy import.
+
+    Imported inside this function so ``import robot_mcp`` and default
+    ``build_server()`` never pull ``rclpy``/``rosidl`` (test_no_ros_runtime).
+    Column limits come from the same ``SafetyLimits.defaults()`` the gate uses.
+    """
+    from robot_ros_backend.runtime import make_ros_backend
+    column = default_safety_layer().limits.column
+    return make_ros_backend(
+        column_limits=(column.min_height, column.max_height),
+        grasp_place_enabled=False)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Console-script entry point: run the stdio server."""
     args = parse_args(argv)
-    backend = backend_from_options(
-        args.world_state, args.world_seed, backend=args.backend)
-    anyio.run(run_stdio, backend)
+    allow_reset = args.backend != 'ros'
+    runtime = None
+    if args.backend == 'ros':
+        backend, runtime = _make_ros_backend_and_runtime()
+    else:
+        backend = backend_from_options(
+            args.world_state, args.world_seed, backend=args.backend)
+    try:
+        anyio.run(partial(run_stdio, backend, allow_reset=allow_reset))
+    finally:
+        if runtime is not None:
+            runtime.close()

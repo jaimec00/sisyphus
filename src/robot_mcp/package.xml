@@ -14,6 +14,9 @@
   <!-- Every skill tool call is gated by robot_safety before the backend runs
        it (D4/D17): a runtime dependency, not a test one. -->
   <depend>robot_safety</depend>
+  <!-- Runtime dependency used only by the ros backend flag; imported lazily so
+       mock and mujoco and the bare-interpreter startup probe stay ROS-free. -->
+  <depend>robot_ros_backend</depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
