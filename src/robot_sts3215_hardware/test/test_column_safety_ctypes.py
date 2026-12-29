@@ -177,6 +177,10 @@ def test_mt_tracker_90_revolutions_round_trip_and_python_parity(lib):
     try:
         total = ctypes.c_longlong(-1)
         raw = 2048
+        # Prime anchor first (first update anchors prev_raw without integrating,
+        # matching Python MultiTurnTracker).
+        assert lib.sts_mt_tracker_update(h, raw, ctypes.byref(total)) == 1
+        assert py.update(raw) == 0 and total.value == 0
         deltas = [800] * 460 + [640]
         assert sum(deltas) == 368640
         for d in deltas:

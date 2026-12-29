@@ -135,8 +135,8 @@ private:
 /// Joint travel convention: increasing position moves AWAY from the lower
 /// endstop switch and TOWARD the upper endstop switch. Commands first clamp to
 /// [soft_lo, soft_hi]; then:
-/// - `lower_sw` active: `out <= measured` (retreat upward still allowed);
-/// - `upper_sw` active: `out >= measured` (retreat downward still allowed);
+/// - `lower_sw` active: `out >= measured` (retreat upward still allowed);
+/// - `upper_sw` active: `out <= measured` (retreat downward still allowed);
 /// - both switches active (wiring fault): hold measured position.
 /// Non-finite inputs or `soft_lo >= soft_hi` return false and leave `out` alone.
 inline bool endstop_clamp_position_m(
@@ -156,11 +156,11 @@ inline bool endstop_clamp_position_m(
   {
     v = m;
   }
-  else if (lower_sw && v > m)
+  else if (lower_sw && v < m)
   {
     v = m;
   }
-  else if (upper_sw && v < m)
+  else if (upper_sw && v > m)
   {
     v = m;
   }

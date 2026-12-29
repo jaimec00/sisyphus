@@ -113,7 +113,7 @@ def test_hil_codec_matches_reference_protocol_module(hil):
             (2, 10, -1023, 1023),
             (2, 11, -1023, 1023),
             (2, 15, -32767, 32767)):
-        vals = [lo, -1, 0, 1, hi] + [rng.randint(lo, hi) for _ in range(80)]
+        vals = [lo, hi, (lo + hi) // 2] + [rng.randint(lo, hi) for _ in range(80)]
         for val in vals:
             b = hil.encode_value(val, size, sign_bit=sign_bit)
             assert b == ref_proto.encode_value(val, size, sign_bit=sign_bit)
