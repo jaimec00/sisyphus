@@ -2427,3 +2427,30 @@ def test_so101_gripper_fingertip_is_macro_parameterized(share_dir):
     assert 'fingertip_x' in source and 'fingertip_mass' in source, (
         'the fingertip default must carry a real size and mass (the upstream '
         'empty *_tip frame is exactly what R2 forbids copying)')
+
+
+def test_so101_arm_joints_carry_joint_damping_for_position_servos(parsed_model):
+    """All five left/right arm joints declare joint-level dof_damping (#162).
+
+    Mirrors the gripper jaw damping contract (#156): pure P <position kp="100">
+    actuators have no dampratio, so damping must be URDF <dynamics damping>
+    (MuJoCo dof_damping) on every arm revolute joint, identical on both sides.
+    """
+    expected = {
+        'shoulder_pan': 2.5,
+        'shoulder_lift': 2.5,
+        'elbow_flex': 1.5,
+        'wrist_flex': 0.8,
+        'wrist_roll': 0.5,
+    }
+    for suffix, want in expected.items():
+        name = '%s' % suffix
+        for side in ('left', 'right'):
+            j = parsed_model.joint_map['%s_%s' % (side, name)]
+            damping = j.dynamics.damping if j.dynamics else None
+            assert damping is not None and damping > 0.0, (
+                '%s_%s missing positive arm damping' % (side, name))
+            assert abs(float(damping) - want) < 1e-9, (
+                '%s_%s damping %r != expected %r' % (side, name, damping, want))
+        assert (parsed_model.joint_map['left_%s' % name].dynamics.damping
+                == parsed_model.joint_map['right_%s' % name].dynamics.damping)

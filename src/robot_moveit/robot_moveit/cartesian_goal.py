@@ -274,6 +274,16 @@ DEFAULT_REFINE_SEED = None
 #: grasp. The damping starts small (a good seed is already close) and follows
 #: the usual accept-halve / reject-double schedule.
 DLS_ITERATIONS = 200
+
+#: Iteration budget for multi-start fallback local DLS solves on held-object legs.
+#: Multi-start runs 8 perturbed solves; at full 200 iterations x 12 backtracks
+#: each MoveIt is_state_colliding call per trial can cost >200 s wall time under
+#: 4-worker CI load (measured: PR #243 iter 11 carry_5 240 s service timeout after
+#: single-start residual 0.0234 m triggered multi-start). 45 iterations is >5x
+#: more budget than a converging local step needs (typical convergence <15 iters)
+#: while bounding worst-case multi-start collision checks so unreachable legs
+#: fail fast to NO_IK_SOLUTION -> clean carry ceiling stop. Single-start keeps 200.
+DLS_MULTI_START_ITERATIONS = 45
 DLS_STEP_EPS_RAD = 1e-5
 DLS_DAMPING0 = 1e-3
 DLS_DAMPING_MIN = 1e-7
@@ -304,14 +314,14 @@ DLS_MIN_STEP_IMPROVEMENT_M = 1e-6
 #: that actually reach their target. Opt-in, default off elsewhere.
 DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M = DEFAULT_GOAL_TOLERANCE_M
 
-#: Orientation task weight (m per radian) in the 6D local DLS residual vector
-#: when ``prefer_local_seed_goal`` is on. 0.16 m/rad is the pad-offset lever arm
-#: (~0.15 m): each radian of tilt away from the grasp orientation counts as
-#: ~16 cm of tip error, so DLS steers orientation BACK toward the hold anchor
-#: on every step instead of drifting blindly to the 10 deg cone wall and
-#: freezing (pure URDF FK math study: 0 grid fallbacks, lift+carry net EEF
-#: displacement 0.116-0.120 m vs 0.070 m for 3D DLS).
-DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD = 0.16
+#: lever-arm weight (m per rad) for grip-preserving local 6D DLS. Raised
+#: 0.16 -> 0.22 (PR #243 iter 6): exact URDF-FK simulation from the grasp pose
+#: showed 0.16 lets lift/carry drift all the way onto the 10 deg hold cone wall
+#: (orientation excursion ~10 deg, where part torque levers the pinch open),
+#: whereas 0.22 tracks the grasp orientation to ~2 deg excursion across the
+#: full +70 mm lift and -0.11..-0.12 m carry with zero local misses inside the
+#: unchanged 0.02 m per-leg residual cap and 10 deg cone.
+DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD = 0.22
 
 #: Non-improving line-search patience for the 6D orientation-weighted local
 #: solver (two-cone trade-off needs a few extra backtracks near cone boundary).
@@ -322,6 +332,30 @@ DLS_LOCAL_6D_STALL_PATIENCE = 16
 #: sim settling droops epsilon past it, and MoveIt rejects the next leg's plan
 #: with START_STATE_INVALID (-26, contacts=0) -- measured #162 iter 9 lower_1.
 DLS_LOCAL_BOUND_MARGIN_RAD = 0.01
+
+#: Float-roundoff tolerance (rad) on the orientation-hold cone comparison.
+#: _orientation_error uses 2*acos(dot), which can round an exactly-on-boundary
+#: angle to hold + 1e-16 and make backtracking reject every shrinking step.
+#: 1e-9 rad (~5.7e-8 deg) absorbs float noise without moving the physical cone
+#: (pinned tiny by unit test: hold + 1e-6 rad still refused).
+DLS_HOLD_EPS_RAD = 1e-9
+
+#: Max per-joint excursion (rad) from current measured seed allowed for a
+#: multi-start local fallback candidate on grip-preserving legs. Prevents large
+#: wrist reconfigurations from returning under the "local" label.
+MAX_LOCAL_FALLBACK_DQ_RAD = 0.8
+
+#: Deterministic single-joint seed offsets (joint index, delta rad) for local
+#: multi-start fallback around current seed when first local DLS stalls above
+#: 0.02 m. Pure stdlib verification on URDF FK chain: single-start stalled on
+#: 2/4 lift+carry runs while these 8 offsets completed 4/4 with zero global
+#: grid jumps and residuals 0.0175-0.0198 m (all inside 0.02 m cap).
+LOCAL_MULTI_START_OFFSETS = (
+    (0, 0.18), (0, -0.18),
+    (1, 0.18), (1, -0.18),
+    (2, 0.18), (2, -0.18),
+    (4, 0.2), (4, -0.2),
+)
 
 #: Axis quality (worst requested axis cosine) a *seed* may have before it is
 #: refused. 0.85 is ~32 deg. A seed is the robot's real configuration -- read
@@ -441,6 +475,39 @@ def accept_seeded_candidate(
             and d <= float(max_local_residual_m))
 
 
+def select_local_branch_candidate(
+        candidates, seed_joints, tolerance_m, max_residual_m, max_dq_rad):
+    """Pick smoothest branch-safe local candidate or ``None`` (pure).
+
+    ``candidates`` is an iterable of ``(positions, distance_m)``. A candidate
+    is eligible iff ``accept_seeded_candidate(..., prefer_local_seed_goal=True,
+    max_local_residual_m=max_residual_m)`` holds (finite distance within
+    ``max_residual_m``) and its maximum per-joint excursion from
+    ``seed_joints`` is ``<= max_dq_rad``. Winner minimises ``(max_dq, distance)``
+    so a local fallback takes the smallest joint excursion before tightening
+    residual. Returns ``(positions, distance_m, max_dq)`` or ``None``.
+    """
+    best_key = None
+    best_val = None
+    seed = [float(v) for v in seed_joints]
+    for positions, dist in candidates:
+        d = float(dist)
+        if len(positions) != len(seed):
+            continue
+        if not accept_seeded_candidate(
+                d, tolerance_m, True, max_local_residual_m=max_residual_m):
+            continue
+        dq = (max(abs(float(a) - b) for a, b in zip(positions, seed))
+              if seed else float('inf'))
+        if dq > float(max_dq_rad):
+            continue
+        key = (dq, d)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_val = (list(positions), d, dq)
+    return best_val
+
+
 def _product_of_ranges(dimensions, samples):
     """Yield every index tuple in ``range(samples) ** dimensions`` (a grid).
 
@@ -528,7 +595,8 @@ def _within_orientation_hold(rotation, seed_quaternion, hold,
     """
     reference = (seed_quaternion if hold_reference_quaternion is None
                  else hold_reference_quaternion)
-    return _orientation_error(rotation, reference) <= hold
+    return _orientation_error(rotation, reference) <= (
+        float(hold) + DLS_HOLD_EPS_RAD)
 
 
 def _parameter_or_none(node, name):
@@ -729,6 +797,7 @@ class CartesianGoalNode(Node):
         self.declare_parameter('tf_wait_timeout_s', DEFAULT_TF_WAIT_TIMEOUT_S)
         self.declare_parameter('moveit_node_name', 'cartesian_goal_moveit')
         self.declare_parameter('goal_tolerance_m', DEFAULT_GOAL_TOLERANCE_M)
+        self.declare_parameter('local_seed_max_residual_m', DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M)
         self.declare_parameter('ik_samples_per_joint', DEFAULT_IK_SAMPLES)
         self.declare_parameter('ik_max_candidates', DEFAULT_IK_MAX_CANDIDATES)
         self.declare_parameter('ik_refine_iterations',
@@ -1212,7 +1281,7 @@ class CartesianGoalNode(Node):
 
         def _solve_local_6d(seed, axis_floor, orientation_hold,
                             hold_reference_quaternion, weight_m_per_rad,
-                            collision_free_fn=None):
+                            collision_free_fn=None, max_iterations=None):
             """6D position + orientation-weighted local DLS (#162 iter 8).
 
             Augmented residual is ``[target_xyz - point, w*(u_ref - u_cur)]``
@@ -1277,16 +1346,26 @@ class CartesianGoalNode(Node):
                     return False
 
             cur_aug, _p0, _r0 = _eval(q)
-            best_pos_d = _distance(point, target_xyz)
-            if _is_cf(q):
-                best = (list(q), float(best_pos_d))
+            # Gate the initial best on the SAME axis floor, orientation-hold cone
+            # and collision check as accepted steps. Before this, perturbed
+            # multi-start seeds (offset +-0.18..0.2 rad from measured seed) that
+            # already lay inside the position residual cap initialised `best`
+            # un-gated and could be returned unchanged with 14-20 deg of wrist
+            # error -- outside GRIP_ORIENTATION_HOLD_RAD (10 deg).
+            if (_axis_quality(_r0, approach_axis, grasp_axis) >= floor
+                    and _within_orientation_hold(
+                        _r0, seed_quaternion, hold, hold_reference_quaternion)
+                    and _is_cf(q)):
+                best = (list(q), float(_distance(point, target_xyz)))
             else:
                 best = (None, float('inf'))
             best_aug_err = float(np.linalg.norm(target_aug - cur_aug))
             damping = DLS_DAMPING0
             stalled = 0
 
-            for _iteration in range(DLS_ITERATIONS):
+            iters = (DLS_ITERATIONS if max_iterations is None
+                     else int(max_iterations))
+            for _iteration in range(iters):
                 cur_aug, cur_pt, _cur_rot = _eval(q)
                 err = target_aug - cur_aug
                 aug_norm = float(np.linalg.norm(err))
@@ -1350,14 +1429,16 @@ class CartesianGoalNode(Node):
                     stalled = 0
                     best_aug_err = min(best_aug_err, cur_aug_norm)
             if best[0] is None:
-                # No collision-free point found; inf residual is refused by
-                # accept_seeded_candidate (math.isfinite gate) -> grid fallback.
+                # No cone/axis/collision-valid point found; inf residual is
+                # refused by accept_seeded_candidate (math.isfinite gate) so
+                # prefer_local callers go to bounded multi-start, never grid.
                 return list(q), float('inf')
             return best
 
         def _solve(seed, axis_floor=None, orientation_hold=None,
                    hold_reference_quaternion=None,
-                   orientation_weight=0.0, collision_free_fn=None):
+                   orientation_weight=0.0, collision_free_fn=None,
+                   max_iterations=None):
             """Damped-least-squares descent on the offset point from ``seed``.
 
             The same algorithm `robot_backends`' IK uses on this arm (a
@@ -1391,7 +1472,8 @@ class CartesianGoalNode(Node):
                     seed, axis_floor, orientation_hold,
                     hold_reference_quaternion,
                     float(orientation_weight),
-                    collision_free_fn=collision_free_fn)
+                    collision_free_fn=collision_free_fn,
+                    max_iterations=max_iterations)
             import numpy as np
 
             floor = min_dot if axis_floor is None else float(axis_floor)
@@ -1406,7 +1488,9 @@ class CartesianGoalNode(Node):
             best = (list(q), float(np.linalg.norm(error)))
             damping = DLS_DAMPING0
             stalled = 0
-            for iteration in range(DLS_ITERATIONS):
+            iters = (DLS_ITERATIONS if max_iterations is None
+                     else int(max_iterations))
+            for iteration in range(iters):
                 step_length = float(np.linalg.norm(error))
                 if step_length <= DLS_POSITION_TOL_M:
                     break
@@ -1644,8 +1728,12 @@ class CartesianGoalNode(Node):
                 # goal 60 mm away executed as a 0.3 mm move, with every stage
                 # "ok". The tolerance is the contract, so a short descent falls
                 # through to the global grid, which enforces it.
+                max_local_res = float(
+                    _parameter_or_none(self, 'local_seed_max_residual_m')
+                    or DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M)
                 if accept_seeded_candidate(
-                        best_distance, self._goal_tolerance_m, prefer_local):
+                        best_distance, self._goal_tolerance_m, prefer_local,
+                        max_local_residual_m=max_local_res):
                     if best_distance > self._goal_tolerance_m:
                         self.get_logger().info(
                             '%s seeded local step kept at residual %.4f m '
@@ -1654,6 +1742,58 @@ class CartesianGoalNode(Node):
                     state.set_joint_group_positions(group_name, refined)
                     state.update()
                     return state
+                if prefer_local:
+                    # Held-object leg: NEVER fall back to the unconstrained
+                    # global lexicographic FK grid. Measured (#162 run
+                    # 52455919539): lift held part cleanly, one carry leg
+                    # stalled above 0.02 m -> global grid picked a far wrist
+                    # cell -> arm swung part ~139 deg out of jaws (obj-pads
+                    # offset -0.77 m in z, empty jaw closed to -0.03 target).
+                    # Try bounded multi-start of the SAME local 6D DLS (inner
+                    # joint margin, orientation cone to fixed anchor and
+                    # collision filter all enforced inside _solve_local_6d)
+                    # around current measured seed; accept only <= 0.02 m
+                    # residual candidates within MAX_LOCAL_FALLBACK_DQ_RAD
+                    # joint excursion; otherwise return None (clean IK fail,
+                    # no wrist-jumping trajectory executed).
+                    ms_candidates = [(refined, best_distance)]
+                    axis_floor_ms = (0.0 if hold_value is not None else quality)
+                    for j_idx, delta_j in LOCAL_MULTI_START_OFFSETS:
+                        if j_idx >= len(bounds):
+                            continue
+                        ms_seed = list(trial)
+                        low_j, high_j = bounds[j_idx]
+                        ms_seed[j_idx] = min(
+                            max(ms_seed[j_idx] + delta_j, low_j), high_j)
+                        q_ms, d_ms = _solve(
+                            ms_seed, axis_floor=axis_floor_ms,
+                            orientation_hold=hold_value,
+                            hold_reference_quaternion=hold_reference_quat,
+                            orientation_weight=(
+                                DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD),
+                            collision_free_fn=collision_free,
+                            max_iterations=DLS_MULTI_START_ITERATIONS)
+                        ms_candidates.append((q_ms, d_ms))
+                    chosen = select_local_branch_candidate(
+                        ms_candidates, trial, self._goal_tolerance_m,
+                        max_local_res, MAX_LOCAL_FALLBACK_DQ_RAD)
+                    if chosen is not None:
+                        q_pick, d_pick, dq_pick = chosen
+                        self.get_logger().info(
+                            '%s local multi-start branch kept: residual '
+                            '%.4f m max_dq %.3f rad (no global grid jump)'
+                            % (side, d_pick, dq_pick))
+                        state.set_joint_group_positions(group_name, q_pick)
+                        state.update()
+                        return state
+                    self.get_logger().warn(
+                        '%s: local branch stalled at best residual %.4f m '
+                        'and multi-start found no branch-safe <= %.3f m '
+                        'candidate within %.2f rad excursion; refusing '
+                        'global grid jump on held-object leg'
+                        % (side, best_distance,
+                           max_local_res, MAX_LOCAL_FALLBACK_DQ_RAD))
+                    return None
                 self.get_logger().warn(
                     '%s: seeded joint goal stalled at residual %.4f m '
                     '(tolerance %.4f); falling back to the global FK grid'
