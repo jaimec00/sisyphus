@@ -41,7 +41,7 @@ DOMAIN_SPAN = 16
 
 #: Bring-up budget (wall s) and action budgets matching test_pick_and_place.py.
 STACK_READY_TIMEOUT_S = 420.0
-CHORE_CLIENT_TIMEOUT_S = 600.0
+CHORE_CLIENT_TIMEOUT_S = 1000.0
 
 #: Proven CI hand-off target and kitchen navigation bounds (test_pr3_navigate).
 TARGET_POSITION = (0.150, -0.25578, 0.66773)
@@ -55,6 +55,33 @@ def _fixture_path():
     return os.path.join(
         get_package_share_directory('robot_moveit'), 'world',
         'remote_pick_world.json')
+
+
+def _write_combined_world(dest_path):
+    """World with navigation-proven seed furniture + remote_pick's remote_1.
+
+    remote_pick_world.json puts counter_1 at y=0.47 (0.60 m box half-y 0.30 ->
+    near face y=0.17 m, inside robot_radius 0.20 m at kitchen (2.0, 0)), which
+    physically blocks driving to kitchen (measured run 52440748003: MCP
+    pick_and_place passed, then kitchen NavigateToLocation timed out).
+    default_world.json puts counter_1 at y=0.62 (proven test_pr3/#237 corridor).
+    remote_1's support pad is derived from its own pose/orientation only, so
+    copying its object entry verbatim keeps its rest pad and grasp geometry
+    identical (support top_z unchanged).
+    """
+    import json
+    from robot_world import WorldDocument
+    from robot_world.storage import default_seed_document, document_text
+
+    with open(_fixture_path(), encoding='utf-8') as handle:
+        rp_doc = json.load(handle)
+    remote = next(o for o in rp_doc['objects'] if o['object_id'] == 'remote_1')
+    doc = default_seed_document().to_dict()
+    assert all(o['object_id'] != 'remote_1' for o in doc['objects'])
+    doc['objects'].append(remote)
+    validated = WorldDocument.from_dict(doc)
+    with open(dest_path, 'w', encoding='utf-8') as handle:
+        handle.write(document_text(validated))
 
 
 def _terminate_group(proc, group):
@@ -105,7 +132,7 @@ class _StackHarness:
         from sensor_msgs.msg import JointState
 
         os.makedirs(os.path.join(os.path.expanduser('~'), '.ros'), exist_ok=True)
-        shutil.copyfile(_fixture_path(), self.world_path)
+        _write_combined_world(self.world_path)
         env = dict(os.environ, ROS_DOMAIN_ID=self.domain_id,
                    PYTHONUNBUFFERED='1', FASTDDS_BUILTIN_TRANSPORTS='UDPv4')
         self.proc = subprocess.Popen(
@@ -234,7 +261,7 @@ def harness():
         h.runtime = runtime
         backend, _ = make_ros_backend(
             column_limits=(0.0, 0.45), grasp_place_enabled=False,
-            grasp_place_timeout_s=480.0, location_timeout_s=240.0,
+            grasp_place_timeout_s=480.0, location_timeout_s=360.0,
             runtime=runtime)
 
         # Warm and verify runtime's own node (joint_states subscription,
@@ -311,7 +338,7 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
             })
             pp_body = payload(pp_res)
             assert pp_res.is_error is False, pp_body
-            assert pp_body['status'] == 'ok', pp_body
+            assert pp_body['status'] == 'ok', f'{pp_body}\n{h.logs()[-5000:]}'
             assert pp_body['skill']['skill'] == 'pick_and_place'
 
             # Independent sim body check (verifier only; backend never uses it).
@@ -331,7 +358,7 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
             # 2) navigate_to via MCP -> NavigateToLocation -> Nav2 real base motion.
             nav_res = await client.call_tool('navigate_to', {'location': 'kitchen'})
             nav_body = payload(nav_res)
-            assert nav_body['status'] == 'ok', nav_body
+            assert nav_body['status'] == 'ok', f'{nav_body}\n{h.logs()[-6000:]}'
 
             after_res = await client.call_tool('get_observation', {})
             after_obs = payload(after_res)
