@@ -31,17 +31,27 @@ wheel_odom:
   ros__parameters:
     # Deployment-only CPU-stall window (s). DeadReckoner / WheelOdomNode library
     # default max_dt_s stays 0.5 (and unit-pinned); launched wheel_odom integrates
-    # encoder deltas over 0.5-3.0 s CPU-stall intervals instead of re-anchoring
-    # and discarding ~45 deg of yaw on dropped spans under full-tier load.
-    max_dt_s: 3.0
+    # encoder deltas across long CPU-stall intervals instead of re-anchoring and
+    # discarding ~45 deg of yaw on dropped spans under full-tier load (main
+    # nightly 52633826480 failed both wheel_odom tests at ~44.4 deg with a >3 s
+    # stall). Yaw delta is linear in total wheel-angle delta, so integrating the
+    # gap is exact; max_wheel_dq_rate_rad_s scales the wheel-jump reset guard
+    # with dt (physical max wheel speed < 6 rad/s; 20 rad/s leaves 3x headroom)
+    # while short-sample jumps still re-anchor at 25 rad.
+    max_dt_s: 30.0
+    max_wheel_dq_rate_rad_s: 20.0
+    # ~40 s of /joint_states at 50 Hz so a long full-tier CPU stall drains
+    # every encoder sample without publisher/RMW KEEP_LAST overflow.
+    joint_state_queue_depth: 2000
 
 
 ekf_filter_node:
   ros__parameters:
     frequency: 30.0
-    # CPU-stall tolerant sensor timeout (s): 0.2 s tripped staleness on brief
+    # CPU-stall tolerant sensor timeout (s), matched to wheel_odom's 30 s
+    # stall window + margin: 0.2 s / 1.0 s tripped staleness on longer
     # full-tier executor pauses, dropping velocity fusion during turns.
-    sensor_timeout: 1.0
+    sensor_timeout: 35.0
     two_d_mode: true
     publish_tf: true
     publish_acceleration: false
@@ -50,10 +60,11 @@ ekf_filter_node:
     base_link_frame: base_link
     world_frame: odom
     odom0: /wheel_odom
-    # Subscriber buffer for /wheel_odom burst catch-up (10 msgs = 0.2 s at
-    # 50 Hz overflowed during CPU stalls and dropped vyaw velocity samples,
-    # losing ~43 deg of turn yaw on wheel_odom_ekf runs).
-    odom0_queue_size: 200
+    # Subscriber buffer for /wheel_odom burst catch-up (~30 s at 50 Hz): 10
+    # msgs (0.2 s) overflowed and lost ~43 deg on run 52601280610; 200 msgs
+    # (4 s) could still overflow on a longer >4 s stall, so size it to the
+    # deployed 30 s integration window (1500 msgs).
+    odom0_queue_size: 1500
     odom0_differential: false
     odom0_relative: false
     # Order: x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az.

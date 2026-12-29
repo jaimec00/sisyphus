@@ -52,6 +52,7 @@ class WheelOdomNode(Node):
         self.declare_parameter('publish_tf', True)
         self.declare_parameter('max_dt_s', 0.5)
         self.declare_parameter('max_wheel_dq_rad', 25.0)
+        self.declare_parameter('max_wheel_dq_rate_rad_s', 0.0)
         # Subscriber-side buffer depth for /joint_states. Default 20 messages
         # (= 0.4 s at 50 Hz) overflowed during multi-worker CI CPU stalls, dropping
         # samples and producing dt > max_dt_s re-anchor gaps that discarded whole
@@ -70,7 +71,9 @@ class WheelOdomNode(Node):
 
         self._reckoner = DeadReckoner(
             max_dt_s=float(self.get_parameter('max_dt_s').value),
-            max_wheel_dq_rad=float(self.get_parameter('max_wheel_dq_rad').value))
+            max_wheel_dq_rad=float(self.get_parameter('max_wheel_dq_rad').value),
+            max_wheel_dq_rate_rad_s=float(
+                self.get_parameter('max_wheel_dq_rate_rad_s').value))
 
         queue_depth = max(
             1, int(self.get_parameter('joint_state_queue_depth').value))
