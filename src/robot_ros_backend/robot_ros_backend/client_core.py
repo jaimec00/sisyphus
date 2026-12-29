@@ -86,7 +86,7 @@ class RosRobotBackend(RobotBackend):
     def __init__(self, gateway, *,
                  supported_sides: tuple[Side, ...] = (Side.RIGHT,),
                  preferred_side: Side = Side.RIGHT,
-                 column_limits: tuple[float, float] = (0.0, 1.2),
+                 column_limits: tuple[float, float] = (0.0, 0.45),
                  jaw_open_threshold_rad: float = -0.8,
                  location_timeout_s: float = 120.0,
                  cartesian_timeout_s: float = 30.0,

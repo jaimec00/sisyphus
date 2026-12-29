@@ -177,13 +177,21 @@ def test_gripper_skills_right_open_and_close_call_gateway():
 
 def test_extend_column_in_range_executes_and_out_of_range_refused_locally():
     backend, gw = _make()
+    # Default local defence-in-depth limits match reconciled 0.00-0.45 m URDF (#185).
+    assert backend._column_min == 0.0 and backend._column_max == 0.45
     assert backend.execute(ExtendColumn(0.45)).succeeded
     assert gw.calls[-1][0] == 'col' and gw.calls[-1][1] == 0.45
 
     n_before = len(gw.calls)
-    res = backend.execute(ExtendColumn(1.5))
-    assert res.code is FailureCode.OUT_OF_RANGE and not res.succeeded
+    for bad_h in (0.46, 1.5):
+        res = backend.execute(ExtendColumn(bad_h))
+        assert res.code is FailureCode.OUT_OF_RANGE and not res.succeeded
     assert len(gw.calls) == n_before  # refused before gateway call
+
+    # Explicit column_limits override still honoured by the caller.
+    custom, cgw = _make(column_limits=(0.0, 0.9))
+    assert custom.execute(ExtendColumn(0.6)).succeeded
+    assert cgw.calls[-1][0] == 'col' and cgw.calls[-1][1] == 0.6
 
 
 def test_grasp_and_place_default_disabled_and_side_none_is_right():
