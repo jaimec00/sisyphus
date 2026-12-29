@@ -1205,16 +1205,21 @@ class CartesianGoalNode(Node):
                     _axes_match(rotation, approach_axis, grasp_axis, min_dot))
 
         def _solve_local_6d(seed, axis_floor, orientation_hold,
-                            hold_reference_quaternion, weight_m_per_rad):
+                            hold_reference_quaternion, weight_m_per_rad,
+                            collision_free_fn=None):
             """6D position + orientation-weighted local DLS (#162 iter 8).
 
             Augmented residual is ``[target_xyz - point, w*(u_ref - u_cur)]``
             with ``u`` the axis-angle vector of the link quaternion and ``w``
             the lever-arm weight. Backtracking accepts a step when the
-            *augmented* residual norm decreases while axis floor and hard
-            orientation-hold cone still hold; ``best`` tracks the smallest
-            true Euclidean POSITION residual among accepted states, so
-            returned ``distance`` stays metres of position error only.
+            *augmented* residual norm decreases while axis floor, hard
+            orientation-hold cone and (when given) ``collision_free_fn``
+            still hold — so the local descent slides along self-collision
+            boundaries instead of returning a colliding goal state (#162
+            iter 8 ``status=2`` at close-in carry/lower positions). ``best``
+            tracks the smallest true Euclidean POSITION residual among
+            collision-free accepted states, so returned ``distance`` stays
+            metres of position error only.
             """
             import numpy as np
 
@@ -1243,9 +1248,20 @@ class CartesianGoalNode(Node):
                     [pt[0], pt[1], pt[2],
                      w * lq[0], w * lq[1], w * lq[2]], dtype=float)
 
+            def _is_cf(positions):
+                if collision_free_fn is None:
+                    return True
+                try:
+                    return bool(collision_free_fn(positions))
+                except Exception:  # noqa: BLE001 - fail closed on check error
+                    return False
+
             cur_aug = _aug(q)
             best_pos_d = _distance(point, target_xyz)
-            best = (list(q), float(best_pos_d))
+            if _is_cf(q):
+                best = (list(q), float(best_pos_d))
+            else:
+                best = (None, float('inf'))
             best_aug_err = float(np.linalg.norm(target_aug - cur_aug))
             damping = DLS_DAMPING0
             stalled = 0
@@ -1289,7 +1305,8 @@ class CartesianGoalNode(Node):
                                 rotation, approach_axis, grasp_axis) >= floor
                             and _within_orientation_hold(
                                 rotation, seed_quaternion, hold,
-                                hold_reference_quaternion)):
+                                hold_reference_quaternion)
+                            and _is_cf(candidate)):
                         accepted = True
                         break
                 if accepted:
@@ -1310,11 +1327,15 @@ class CartesianGoalNode(Node):
                 else:
                     stalled = 0
                     best_aug_err = min(best_aug_err, cur_aug_norm)
+            if best[0] is None:
+                # No collision-free point found; inf residual is refused by
+                # accept_seeded_candidate (math.isfinite gate) -> grid fallback.
+                return list(q), float('inf')
             return best
 
         def _solve(seed, axis_floor=None, orientation_hold=None,
                    hold_reference_quaternion=None,
-                   orientation_weight=0.0):
+                   orientation_weight=0.0, collision_free_fn=None):
             """Damped-least-squares descent on the offset point from ``seed``.
 
             The same algorithm `robot_backends`' IK uses on this arm (a
@@ -1347,7 +1368,8 @@ class CartesianGoalNode(Node):
                 return _solve_local_6d(
                     seed, axis_floor, orientation_hold,
                     hold_reference_quaternion,
-                    float(orientation_weight))
+                    float(orientation_weight),
+                    collision_free_fn=collision_free_fn)
             import numpy as np
 
             floor = min_dot if axis_floor is None else float(axis_floor)
@@ -1555,14 +1577,39 @@ class CartesianGoalNode(Node):
                 prefer_local = bool(
                     _parameter_or_none(self, 'prefer_local_seed_goal')
                     or False)
-                refined, best_distance = _solve(
-                    trial,
-                    axis_floor=(0.0 if hold_value is not None else quality),
-                    orientation_hold=hold_value,
-                    hold_reference_quaternion=hold_reference_quat,
-                    orientation_weight=(
-                        DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD
-                        if prefer_local else 0.0))
+                collision_free = None
+                from contextlib import ExitStack
+                with ExitStack() as stack:
+                    if prefer_local:
+                        try:
+                            monitor = moveit.get_planning_scene_monitor()
+                            scene = stack.enter_context(monitor.read_only())
+                            cf_state = MoveItRobotState(robot_model)
+                            cf_state.set_to_default_values()
+                            cf_state.update()
+
+                            def _cf(positions, _scene=scene, _st=cf_state):
+                                _st.set_joint_group_positions(
+                                    group_name, positions)
+                                _st.update()
+                                return not _scene.is_state_colliding(
+                                    _st, group_name, False)
+
+                            collision_free = _cf
+                        except Exception as exc:  # noqa: BLE001
+                            self.get_logger().warn(
+                                'local 6D collision filter unavailable: %s'
+                                % exc)
+                            collision_free = None
+                    refined, best_distance = _solve(
+                        trial,
+                        axis_floor=(0.0 if hold_value is not None else quality),
+                        orientation_hold=hold_value,
+                        hold_reference_quaternion=hold_reference_quat,
+                        orientation_weight=(
+                            DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD
+                            if prefer_local else 0.0),
+                        collision_free_fn=collision_free)
                 self.get_logger().info(
                     '%s seeded joint goal -> residual %.4f m (axis %.3f) %s'
                     % (side, best_distance, _axis_quality(
