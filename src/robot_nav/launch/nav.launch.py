@@ -12,9 +12,15 @@ Six concerns come up here (PR3 extends PR2's five):
   a named location into a Nav2 ``NavigateToPose`` goal and records the arrival
   (PR3/issue #135, RULING 1/D30/D36).
 
-Localization (PR1 / issue #121):
+Localization (PR1 / issue #121, #195 profile arg ``localization``):
 * ``ground_truth_odom`` -- publishes ``odom -> base_link`` TF + ``/odom``
   (RULING 3/D29); since PR2 the pose is live from the sim's ``GetBodyState``.
+  Selected by ``localization:=ground_truth`` (default, unchanged).
+* ``wheel_odom`` -- non-ground-truth wheel-encoder dead reckoning from
+  ``/joint_states`` (omniwheel kinematics ``DeadReckoner``), selected by
+  ``localization:=wheel_odom`` (#195). Integrates real wheel slip and never
+  reads ground-truth body pose; ``ground_truth_odom`` is disabled in that
+  profile so ``odom -> base_link`` has exactly one broadcaster.
 * ``map_node`` -- the lifecycle node that queries ``/world_query/get_world``,
   derives the grid, and publishes ``/map`` + the identity ``map -> odom``.
 * a **real Nav2 lifecycle node**, ``nav2_map_server``, brought ACTIVE by
@@ -48,10 +54,12 @@ from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, EmitEvent,
                             IncludeLaunchDescription, OpaqueFunction,
                             RegisterEventHandler)
+from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessStart
 from launch.events import matches_action
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import (LaunchConfiguration, PathJoinSubstitution,
+                                  PythonExpression)
 from launch_ros.actions import LifecycleNode as RosLifecycleNode
 from launch_ros.actions import Node
 from launch_ros.event_handlers import OnStateTransition
@@ -160,12 +168,30 @@ def generate_launch_description():
     world_service = LaunchConfiguration('world_service')
     nav_params = _nav_params_path()
 
+    localization = LaunchConfiguration('localization')
     odom_node = Node(
         package='robot_nav',
         executable='ground_truth_odom',
         name='ground_truth_odom',
         output='screen',
+        condition=IfCondition(PythonExpression([
+            "'", localization, "' == 'ground_truth'"])),
         parameters=[nav_params, {'use_sim_time': use_sim_time}],
+    )
+    wheel_odom_node = Node(
+        package='robot_nav',
+        executable='wheel_odom',
+        name='wheel_odom',
+        output='screen',
+        condition=IfCondition(PythonExpression([
+            "'", localization, "' == 'wheel_odom'"])),
+        parameters=[nav_params, {
+            'use_sim_time': use_sim_time,
+            'odom_frame': 'odom',
+            'base_frame': 'base_link',
+            'joint_state_topic': '/joint_states',
+            'odom_topic': '/odom',
+        }],
     )
 
     map_node = RosLifecycleNode(
@@ -250,12 +276,20 @@ def generate_launch_description():
             'use_sim_time', default_value='false',
             description='Run against /clock (the sim bringup sets true).'),
         DeclareLaunchArgument(
+            'localization', default_value='ground_truth',
+            choices=['ground_truth', 'wheel_odom'],
+            description=(
+                'Odometry -> base_link source (#195): "ground_truth" (default, '
+                'sim ground truth, D36) or "wheel_odom" (non-ground-truth wheel '
+                'encoder dead reckoning from /joint_states).')),
+        DeclareLaunchArgument(
             'world_service', default_value='/world_query/get_world',
             description='World query service the map is derived from.'),
         DeclareLaunchArgument(
             'world_state_path', default_value=DEFAULT_WORLD_STATE,
             description='Live world-state file the demo PGM is rendered from.'),
         odom_node,
+        wheel_odom_node,
         map_node,
         omni_base_controller,
         semantic_nav,
