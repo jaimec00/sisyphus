@@ -79,11 +79,27 @@ physical TTL serial buses** (logical robot model unchanged):
 
 - Each bus has its own USB-TTL adapter/board and GND common to its 12 V rail
   (star ground return to PSU, not through laptop ground loops).
-- Servo operating modes differ by bus: arm joints and column in position mode
-  (column multi-turn/homing handling per #185/#196 — **verify STS3215 multi-turn
-  range vs RM1605 5 mm lead needing ~120 revolutions for 600 mm travel**), base
-  wheels in continuous/velocity mode. Keeping wheels on Bus C with column
-  (separate from arms) keeps wheel velocity writes off the arm position buses.
+- Servo operating modes differ by bus: arm joints and driven grippers in position
+  mode (`Mode` register address `33` value `0`), base wheels in velocity mode
+  (`value 1`), and the ball-screw column in **Feetech `STEP` mode (`value 3`)**
+  because single-turn position mode spans one screw lead only (5 mm at nominal
+  RM1605 pitch -> 120 revolutions for 600 mm, 240 for 1.2 m — see #185). The
+  STS3215 mode values `0=position, 1=velocity, 2=pwm, 3=step` and register map
+  are verified against Feetech's control table (`rustypot` STS3215 definition):
+  `Goal_Position` address `42` (2 B sign-magnitude bit 15), `Goal_Speed` address
+  `46` (2 B sign-magnitude bit 15), `Present_Position` address `56` (2 B sign-mag
+  bit 15), `Torque_Enable` address `40`. Keep wheels on Bus C separate from arm
+  position buses so a stalled arm bus never delays wheel velocity commands.
+- **Column homing, turn-count reset and soft limits (implemented in pure core
+  `robot_hardware_sts3215` on PR #213, wired into `ros2_control` / driver launch
+  under #196):** home on the physical min limit switch (`seek fast -> backoff
+  -> seek slow` to switch edge, then record offset; phase/total timeouts and
+  stuck-switch detection command `0.0` m/s velocity on fault). Feetech
+  `0x0A` resets the servo's internal turn count (preserving EEPROM ID and
+  position limits — never `0x06` factory reset). Soft position limits sit
+  strictly inside mechanical hard stops (`hard_min < soft_min <= soft_max <
+  hard_max`, nominal `5 mm` margin inside endstops); relative `STEP` commands
+  are chunk-bounded (`<= 20 mm` per command) and require measured position.
 - All 16 IDs are single-address unique **within** their bus; `RosRobotBackend` /
   `ros2_control` hardware interface (#196) maps URDF joint names to
   `(serial_port, servo_id, mode, direction_sign, homing_offset)` in one config
