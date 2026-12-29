@@ -80,7 +80,7 @@ from robot_moveit.grasp_sequence import (
     GraspResult,
     GraspSequencer,
     LIFT_ACCELERATION_SCALING,
-    LIFT_STEPS,
+    LIFT_TARGET_RISE_M,
     LIFT_VELOCITY_SCALING,
     MAX_TRACK_DRIFT_DEG,
     MAX_TRACK_DRIFT_M,
@@ -99,18 +99,42 @@ from robot_world import WorldDocument
 from robot_world_ros_interfaces.srv import GetWorld, UpdateObjectPose
 
 __all__ = [
-    'ACTION_NAME', 'CARRY_STEP_M', 'GRIPPER_OPEN_RAD', 'LOWER_STEP_M',
-    'PART_FOLLOWED_MIN_DISPLACEMENT_M', 'PLACE_CLEARANCE_M',
-    'PLACE_ORIENTATION_TOL_DEG', 'PLACE_TOLERANCE_M',
-    'PLACE_UPRIGHT_TOL_DEG', 'RELEASE_CLEAR_ANGLE', 'RELEASE_MAX_STEPS',
+    'ACTION_NAME',
+    'CARRY_GOAL_REACH_TOL_M',
+    'CARRY_STEP_M',
+    'carry_verdict',
+    'GRIPPER_OPEN_RAD',
+    'gripper_open_verdict',
+    'lower_step',
+    'LOWER_STEP_M',
+    'main',
+    'normalized_pose',
+    'PART_FOLLOWED_MIN_DISPLACEMENT_M',
+    'PickAndPlaceNode',
+    'PickAndPlaceResult',
+    'PickAndPlaceSequencer',
+    'PLACE_CLEARANCE_M',
+    'PLACE_ORIENTATION_TOL_DEG',
+    'PLACE_TOLERANCE_M',
+    'PLACE_UPRIGHT_TOL_DEG',
+    'placement_errors',
+    'placement_verdict',
+    'pose_message_from_tuple',
+    'pose_tuple_from_message',
+    'RELEASE_CLEAR_ANGLE',
+    'release_command',
+    'RELEASE_MAX_STEPS',
+    'RELEASE_SETTLE_S',
+    'RELEASE_STEP_RAD',
+    'resolve_target',
+    'REST_HALF_HEIGHT_M',
+    'result_message',
+    'step_toward',
+    'TIP_SUPPORT_CLEARANCE_M',
+    'unknown_location_error',
+    'validate_goal',
     'WORLD_UPDATE_POSE_SERVICE',
-    'RELEASE_SETTLE_S', 'RELEASE_STEP_RAD', 'REST_HALF_HEIGHT_M',
-    'TIP_SUPPORT_CLEARANCE_M', 'PickAndPlaceNode', 'PickAndPlaceResult',
-    'PickAndPlaceSequencer', 'carry_verdict', 'gripper_open_verdict',
-    'lower_step', 'main', 'normalized_pose', 'placement_errors',
-    'placement_verdict', 'pose_message_from_tuple', 'pose_tuple_from_message',
-    'release_command', 'resolve_target', 'result_message', 'step_toward',
-    'unknown_location_error', 'validate_goal', 'xy_step',
+    'xy_step',
 ]
 
 #: The public action name (R3: a new action, not an overload of the skills).
@@ -185,6 +209,12 @@ PART_FOLLOWED_MIN_DISPLACEMENT_M = 0.06
 #: stop within ~2 mm or on the last leg).
 CARRY_STEP_M = CARRY_STEPS[0]  # 0.025 m, the verified PR-B carry leg
 CARRY_STOP_TOL_M = 0.002
+#: Closed-loop XY residual at which ``_carry_to`` stops walking legs.
+#: 12 mm (not 2 mm): planner goal tolerance is 20 mm and placement
+#: acceptance allows 30 mm (18 mm margin kept). Chasing 2 mm residual
+#: with a 20 mm-tolerance planner adds extra carry legs under load,
+#: and grip slip here is time-under-load driven (#162, M22).
+CARRY_GOAL_REACH_TOL_M = 0.012
 CARRY_MAX_LEGS = 12
 #: A carry leg that fails to reduce the xy residual by at least this much is
 #: the last one. Measured on the real stack (PR-C run 3): once the residual is
@@ -638,17 +668,16 @@ class PickAndPlaceSequencer(GraspSequencer):
                     'the jaw reached the commanded angle without stalling -- '
                     'it closed on air'))
             result.pad_bearing = self._verdict(
-                result, 'pad_bearing', self.pad_bearing,
+                result, 'pad_bearing',
+                lambda: self.pad_bearing(result.grip_geometry),
                 lambda value: (value[0], _describe(value)))
             self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
-            self._stage(result, 'measure_lift_origin', self.pad_midpoint_world)
-            for index, height in enumerate(LIFT_STEPS):
-                self._stage(
-                    result, 'lift_%d' % index,
-                    lambda height=height: self._move_preserving_grip(
-                        _offset(self.pad_midpoint_world(), (0.0, 0.0, height)),
-                        velocity_scaling=LIFT_VELOCITY_SCALING,
-                        acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            lift_origin = self._stage(
+                result, 'measure_lift_origin', self.pad_midpoint_world)
+            self._lift_pads_by_height(
+                result, LIFT_TARGET_RISE_M, lift_origin,
+                velocity_scaling=LIFT_VELOCITY_SCALING,
+                acceleration_scaling=LIFT_ACCELERATION_SCALING)
             self._stage(result, 'trace_after_lift',
                         lambda: self._trace('after_lift'))
             self._carry_to(result, target_position[:2])
@@ -748,7 +777,7 @@ class PickAndPlaceSequencer(GraspSequencer):
             residual = math.hypot(obj[0] - target_xy[0],
                                   obj[1] - target_xy[1])
             delta = xy_step((obj[0], obj[1]), target_xy, CARRY_STEP_M,
-                            CARRY_STOP_TOL_M)
+                            CARRY_GOAL_REACH_TOL_M)
             if delta == (0.0, 0.0):
                 self._log('carry reached target xy after %d leg(s); object at '
                           '%s (target xy %s)'
@@ -812,7 +841,19 @@ class PickAndPlaceSequencer(GraspSequencer):
         stops when the floor is reached, the clearance would be violated, the
         object no longer descends (it has reached the support -- e.g. resting on
         a few degrees of tilt), or ``LOWER_MAX_LEGS`` is spent.
+
+        Support-margin early release (#162 iter 10): near rest height the
+        fingertips sit close to the support collision model, and MoveIt can
+        refuse the *next* lower leg with ``START_STATE_IN_COLLISION`` even while
+        the held part is already within placement bounds (measured iter 10:
+        object 1.3 cm XY / 4 mm Z from target at lower_2 while ``PLACE_CLEARANCE_M``
+        stays 1 mm and ``0.030 m`` tolerance unchanged). If that specific
+        refusal arrives when the measured object is already within a tighter
+        XY <= 20 mm / |dZ| <= 15 mm window (3D <= 25 mm < 30 mm acceptance bound),
+        stop descending cleanly and proceed to staged gentle release; any
+        collision further from target or any other stage error re-raises.
         """
+        rest_z = float(floor_z) - float(PLACE_CLEARANCE_M)
         for index in range(LOWER_MAX_LEGS):
             obj = self.object_world_point()
             lowest = min(low for _, low in self._pad_lowest_corners())
@@ -834,12 +875,35 @@ class PickAndPlaceSequencer(GraspSequencer):
             desired = (pads[0] + correction[0], pads[1] + correction[1],
                        pads[2] - delta)
             goal = step_toward(pads, desired, LOWER_STEP_M)
-            self._stage(
-                result, 'lower_%d' % index,
-                lambda goal=goal: self._move_preserving_grip(
-                    goal,
-                    velocity_scaling=LIFT_VELOCITY_SCALING,
-                    acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            leg_outcome = []
+
+            def _leg(goal=goal, leg_outcome=leg_outcome):
+                try:
+                    self._move_preserving_grip(
+                        goal,
+                        velocity_scaling=LIFT_VELOCITY_SCALING,
+                        acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                except SequenceError as exc:
+                    if 'start state in collision' not in str(exc):
+                        raise
+                    now = self.object_world_point()
+                    xy_err = math.hypot(
+                        now[0] - target_xy[0], now[1] - target_xy[1])
+                    z_err = abs(now[2] - rest_z)
+                    if xy_err <= 0.020 and z_err <= 0.015:
+                        leg_outcome.append((xy_err, z_err))
+                        return None
+                    raise
+
+            self._stage(result, 'lower_%d' % index, _leg)
+            if leg_outcome:
+                xy_err, z_err = leg_outcome[0]
+                self._log(
+                    'lower early release at leg %d: fingertips at support '
+                    'margin and object already near target (xy_err=%.4f m, '
+                    'dz=%.4f m) -- proceeding to gentle release'
+                    % (index, xy_err, z_err))
+                break
             after = self.object_world_point()
             self._lower_history.append(
                 (index, tuple(float(value) for value in after), goal))

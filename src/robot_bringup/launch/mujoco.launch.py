@@ -319,11 +319,12 @@ def generate_launch_description():
             description='Runtime path for the derived MJCF the sim loads.'),
         DeclareLaunchArgument(
             'localization', default_value='ground_truth',
-            choices=['ground_truth', 'wheel_odom'],
+            choices=['ground_truth', 'wheel_odom', 'wheel_odom_ekf'],
             description=(
                 'Localization source forwarded to robot_nav nav.launch.py '
-                '(#195): "ground_truth" (default) or "wheel_odom" (wheel '
-                'encoder dead reckoning without ground-truth body pose).')),
+                '(#195): "ground_truth" (default), "wheel_odom" (wheel '
+                'encoder dead reckoning) or "wheel_odom_ekf" (robot_localization '
+                'EKF fusing wheel_odom velocities into odom TF).')),
         DeclareLaunchArgument(
             'nav', default_value='true',
             description=('Start the Nav2 localization layer (map + lifecycle '

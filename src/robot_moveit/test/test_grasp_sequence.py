@@ -227,9 +227,10 @@ def _wait_for_sim_service(stack):
 
 
 def _stage_report(result):
-    """Return a readable dump of the sequence's audit trail."""
+    """Return a readable dump of the sequence's audit trail and stage times."""
     lines = ['  %-24s %s %s' % (name, 'ok ' if ok else 'FAIL', detail)
              for name, ok, detail in result.stages]
+    lines.append('  stage wall times: %s' % gs.stage_timing_summary(result))
     return '\n'.join(lines)
 
 
@@ -795,8 +796,11 @@ def test_clear_goal_constraints_restores_every_parameter_the_sequence_sets():
     # _move_preserving_grip (orientation hold / refine seed / both scalings).
     for name in ('axis_min_dot', 'max_velocity_scaling_factor',
                  'max_acceleration_scaling_factor', 'orientation_hold_rad',
-                 'refine_seed'):
+                 'orientation_hold_ref_joints', 'refine_seed',
+                 'prefer_local_seed_goal'):
         assert name in clear_values, name
+    assert clear_values['orientation_hold_ref_joints'][1] == []
+    assert clear_values['prefer_local_seed_goal'][1] is False
     assert clear_values['axis_min_dot'][1] == gs.DEFAULT_AXIS_MIN_DOT
     assert (clear_values['max_velocity_scaling_factor'][1]
             == gs.DEFAULT_VELOCITY_SCALING)
@@ -808,6 +812,38 @@ def test_clear_goal_constraints_restores_every_parameter_the_sequence_sets():
     assert clear_values['max_velocity_scaling_factor'][1] == pytest.approx(0.5)
     assert (clear_values['max_acceleration_scaling_factor'][1]
             == pytest.approx(0.5))
+
+    # Exercise the REAL _set_parameters serializer too (mocking _set_parameters
+    # above hid a missing PARAMETER_BOOL branch from fast CI, failing only in
+    # sim with 'unsupported parameter type 1' at set_goal_constraints).
+    from rcl_interfaces.msg import ParameterType as PT
+    seq_real = object.__new__(gs.GraspSequencer)
+    sent = []
+
+    class _FakeParamClient:
+        srv_name = '/fake/set_parameters'
+
+    def _fake_call(client, request, timeout=None):
+        sent.append(request)
+        return type('Resp', (), {
+            'results': [type('R', (), {'successful': True, 'reason': ''})()]})
+
+    seq_real._client = lambda srv_type, name: _FakeParamClient()
+    seq_real._call = _fake_call
+    seq_real.set_goal_constraints()
+    seq_real.clear_goal_constraints()
+    gs.GraspSequencer._set_parameters(seq_real, gs.CARTESIAN_GOAL_NODE, {
+        'prefer_local_seed_goal': (PT.PARAMETER_BOOL, True)})
+    assert len(sent) == 3
+    for req in sent:
+        by_name = {p.name: p.value for p in req.parameters}
+        if 'prefer_local_seed_goal' in by_name:
+            pv = by_name['prefer_local_seed_goal']
+            assert pv.type == PT.PARAMETER_BOOL
+            assert isinstance(pv.bool_value, bool)
+    assert sent[0].parameters and True in [
+        p.value.bool_value for p in sent[2].parameters
+        if p.name == 'prefer_local_seed_goal']
 
 
 def test_failing_verdicts_make_the_result_unsuccessful():
@@ -867,3 +903,198 @@ def test_part_followed_verdict_fails_success_when_the_part_is_not_carried():
     carried.object_pose_after_carry = ((0.12, 0.0, 0.035), unit_orientation)
     sequencer._record_grasp_checks(carried)
     assert carried.success
+
+
+def test_within_orientation_hold_anchors_to_fixed_reference_not_per_seed():
+    """A drifted seed must not let a candidate drift another hold past anchor."""
+    from robot_moveit.cartesian_goal import _within_orientation_hold
+
+    def z_rot(deg):
+        rad = math.radians(deg)
+        c, s = math.cos(rad), math.sin(rad)
+        return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+
+    def z_quat(deg):
+        rad = math.radians(deg / 2.0)
+        return (0.0, 0.0, math.sin(rad), math.cos(rad))
+
+    ref_q = z_quat(0.0)
+    seed_q = z_quat(6.0)
+    hold = math.radians(5.0)
+    rot_10deg = z_rot(10.0)
+
+    assert _within_orientation_hold(rot_10deg, seed_q, hold)
+    assert not _within_orientation_hold(
+        rot_10deg, seed_q, hold, hold_reference_quaternion=ref_q)
+    assert _within_orientation_hold(
+        z_rot(3.0), seed_q, hold, hold_reference_quaternion=ref_q)
+
+
+def test_move_preserving_grip_captures_hold_reference_once_across_legs():
+    """Across legs, hold reference stays fixed while refine_seed tracks pose."""
+    from types import SimpleNamespace
+
+    sequencer = object.__new__(gs.GraspSequencer)
+    sequencer._hold_ref_joints = None
+    seeds = iter([
+        [0.1, -0.2, 0.3, 0.4, 0.5],
+        [0.25, -0.15, 0.35, 0.45, 0.55],
+    ])
+    sequencer.achieved_arm_joints = lambda: list(next(seeds))
+    writes = []
+    sequencer._set_parameters = lambda node_name, values: writes.append(values)
+    sequencer._log = lambda *args, **kwargs: None
+    sequencer.move_to_world = (
+        lambda point, **scaling: SimpleNamespace(message='ok'))
+
+    def _no_sim(*args, **kwargs):
+        raise gs.SequenceError('unit test: no sim')
+
+    sequencer.pad_midpoint_world = _no_sim
+    sequencer.object_world_point = _no_sim
+    sequencer.grip_geometry = _no_sim
+    sequencer.jaw_angle = _no_sim
+
+    sequencer._move_preserving_grip((0.2, -0.2, 0.7))
+    sequencer._move_preserving_grip((0.18, -0.2, 0.73))
+
+    first_ref = writes[0]['orientation_hold_ref_joints'][1]
+    second_ref = writes[1]['orientation_hold_ref_joints'][1]
+    assert writes[0]['prefer_local_seed_goal'][1] is True
+    assert writes[1]['prefer_local_seed_goal'][1] is True
+    assert first_ref == [0.1, -0.2, 0.3, 0.4, 0.5]
+    assert second_ref == first_ref
+    assert writes[0]['refine_seed'][1] == [0.1, -0.2, 0.3, 0.4, 0.5]
+    assert writes[1]['refine_seed'][1] == [0.25, -0.15, 0.35, 0.45, 0.55]
+
+
+def _fake_lift_sequencer(initial_z=0.665, track_fraction=1.0):
+    """Build an unbound-``GraspSequencer`` lift harness with virtual pad z."""
+    from types import MethodType, SimpleNamespace
+
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *args, **kwargs: None
+    state = {'z': float(initial_z)}
+
+    def _move(goal, **kwargs):
+        target_z = float(goal[2])
+        state['z'] += (target_z - state['z']) * track_fraction
+        return SimpleNamespace(message='ok')
+
+    seq.pad_midpoint_world = lambda: (0.25, -0.25, state['z'])
+    seq._move_preserving_grip = _move
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+    return seq, result_for_lift(), state
+
+
+def result_for_lift():
+    return gs.GraspResult()
+
+
+def test_outer_lift_reaches_target_despite_partial_leg_tracking():
+    # Arm achieves only 40% of every commanded step (severe shortfall):
+    # outer loop must still raise pads to target within LIFT_STOP_TOL_M.
+    seq, result, state = _fake_lift_sequencer(track_fraction=0.4)
+    origin_z = state['z']
+    seq._lift_pads_by_height(
+        result, gs.LIFT_TARGET_RISE_M, (0.25, -0.25, origin_z),
+        velocity_scaling=None, acceleration_scaling=None)
+
+    achieved_rise = state['z'] - origin_z
+    assert achieved_rise >= gs.LIFT_TARGET_RISE_M - gs.LIFT_STOP_TOL_M - 1e-9
+    assert achieved_rise > 0.05
+    names = [name for name, ok, _ in result.stages if ok]
+    assert names == ['lift_%d' % i for i in range(len(names))]
+    assert len(names) >= 4  # needed more legs than the old fixed 3-step list
+
+
+def test_outer_lift_stops_bounded_on_stall_or_max_legs():
+    # 0% progress -> stops after LIFT_STALL_LEGS legs (never loops forever).
+    seq_stall, result_stall, _ = _fake_lift_sequencer(track_fraction=0.0)
+    seq_stall._lift_pads_by_height(
+        result_stall, gs.LIFT_TARGET_RISE_M, (0.25, -0.25, 0.665),
+        velocity_scaling=None, acceleration_scaling=None)
+    stall_legs = [s for s in result_stall.stages if s[0].startswith('lift_')]
+    assert len(stall_legs) == gs.LIFT_STALL_LEGS
+
+    # Tiny 3 mm per leg progress (> 2 mm stall threshold) never finishes 70 mm
+    # target -> must stop at LIFT_MAX_LEGS budget, bounded.
+    seq_cap, result_cap, state_cap = _fake_lift_sequencer(track_fraction=1.0)
+
+    def _tiny_move(goal, **kwargs):
+        state_cap['z'] += 0.003
+        return 'ok'
+
+    seq_cap._move_preserving_grip = _tiny_move
+    seq_cap._lift_pads_by_height(
+        result_cap, gs.LIFT_TARGET_RISE_M, (0.25, -0.25, 0.665),
+        velocity_scaling=None, acceleration_scaling=None)
+    cap_legs = [s for s in result_cap.stages if s[0].startswith('lift_')]
+    assert len(cap_legs) == gs.LIFT_MAX_LEGS
+
+
+def test_service_call_returns_immediately_when_future_already_done():
+    """_call checks done() before spinning so completed replies cost 0 ticks."""
+    from types import SimpleNamespace
+
+    seq = object.__new__(gs.GraspSequencer)
+    expected = SimpleNamespace(value=42)
+    future = SimpleNamespace(done=lambda: True, result=lambda: expected)
+
+    class _Client:
+        srv_name = '/unit_fake_service'
+
+        def service_is_ready(self):
+            return True
+
+        def call_async(self, request):
+            return future
+
+    def _no_spin(_s):
+        raise AssertionError('_spin must not run when future is already done')
+
+    seq._spin = _no_spin
+    got = seq._call(_Client(), object(), timeout=1.0)
+    assert got is expected
+
+
+def test_stage_records_wall_durations_and_summary():
+    """_stage records non-negative wall durations into GraspResult audit."""
+    result = gs.GraspResult()
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *args, **kwargs: None
+    out = seq._stage(result, 'unit_stage_a', lambda: 7)
+    assert out == 7
+    assert result.stage_durations['unit_stage_a'] >= 0.0
+    assert 'unit_stage_a=' in gs.stage_timing_summary(result)
+
+
+def test_set_jaw_repeat_s_zero_streams_without_inter_spin():
+    """Fine-close repeat_s=0 streams samples with zero set_jaw spin sleeps."""
+    seq = object.__new__(gs.GraspSequencer)
+    sent = []
+    spins = []
+    seq._command_pub = type('P', (), {'publish': lambda self, m: sent.append(list(m.data))})()
+    seq._spin = lambda s: spins.append(s)
+    seq._column_lift = 0.3
+    seq._wait_for_column_lift = lambda: None
+    seq._log = lambda *a, **k: None
+
+    seq.set_jaw(-0.2, repeat_s=0.0)
+    assert len(sent) == 2 and spins == []
+    assert sent[0] == sent[1] and sent[0][2] == -0.2
+
+
+def test_set_jaw_default_keeps_three_sample_spaced_publish():
+    """Default set_jaw repeat_s keeps original 3x0.1 s startup behavior."""
+    seq = object.__new__(gs.GraspSequencer)
+    sent = []
+    spins = []
+    seq._command_pub = type('P', (), {'publish': lambda self, m: sent.append(list(m.data))})()
+    seq._spin = lambda s: spins.append(s)
+    seq._column_lift = 0.3
+    seq._wait_for_column_lift = lambda: None
+    seq._log = lambda *a, **k: None
+
+    seq.set_jaw(-0.2)
+    assert len(sent) == 3 and spins == [0.1, 0.1, 0.1]

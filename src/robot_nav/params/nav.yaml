@@ -26,3 +26,29 @@ ground_truth_odom:
   ros__parameters:
     # TF broadcast rate for the ground-truth odom -> base_link transform.
     publish_rate: 50.0
+
+
+ekf_filter_node:
+  ros__parameters:
+    frequency: 30.0
+    sensor_timeout: 0.2
+    two_d_mode: true
+    publish_tf: true
+    publish_acceleration: false
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_link
+    world_frame: odom
+    odom0: /wheel_odom
+    odom0_queue_size: 10
+    odom0_differential: false
+    odom0_relative: false
+    # Order: x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az.
+    # Fuse planar wheel velocities ONLY (never integrate x/y/yaw pose twice);
+    # EKF motion model integrates vx/vy/vyaw into its own odom->base_link pose.
+    # Sim has no IMU sensor today; E3 IMU gyros slot into vyaw / yaw on hardware.
+    odom0_config: [
+      false, false, false, false, false, false,
+      true, true, false, false, false, true,
+      false, false, false
+    ]

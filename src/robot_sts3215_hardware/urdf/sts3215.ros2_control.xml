@@ -1,0 +1,244 @@
+<ros2_control name="STS3215Hardware" type="system">
+  <!-- Default is fake transport for CI; on bench switch transport param to serial and set serial_port or port_<bus> params plus verified servo IDs. -->
+  <hardware>
+    <plugin>robot_sts3215_hardware/St3215System</plugin>
+    <param name="transport">fake</param>
+    <param name="watchdog_timeout_s">0.2</param>
+    <param name="max_comm_errors">3</param>
+  </hardware>
+  <joint name="base_left_wheel">
+    <command_interface name="velocity" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">31</param>
+    <param name="bus">base_column</param>
+    <param name="mode">velocity</param>
+    <param name="direction">1.0</param>
+    <param name="max_velocity">3.0</param>
+    <param name="soft_min">-10.0</param>
+    <param name="soft_max">10.0</param>
+  </joint>
+  <joint name="base_back_wheel">
+    <command_interface name="velocity" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">32</param>
+    <param name="bus">base_column</param>
+    <param name="mode">velocity</param>
+    <param name="direction">1.0</param>
+    <param name="max_velocity">3.0</param>
+    <param name="soft_min">-10.0</param>
+    <param name="soft_max">10.0</param>
+  </joint>
+  <joint name="base_right_wheel">
+    <command_interface name="velocity" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">33</param>
+    <param name="bus">base_column</param>
+    <param name="mode">velocity</param>
+    <param name="direction">1.0</param>
+    <param name="max_velocity">3.0</param>
+    <param name="soft_min">-10.0</param>
+    <param name="soft_max">10.0</param>
+  </joint>
+  <joint name="column_lift">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">34</param>
+    <param name="bus">base_column</param>
+    <param name="mode">step</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">0.005</param>
+    <param name="soft_max">0.445</param>
+    <param name="lead_m_per_rev">0.005</param>
+    <param name="initial_position">0.3</param>
+  </joint>
+  <joint name="left_shoulder_pan">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">11</param>
+    <param name="bus">left_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-2.05</param>
+    <param name="soft_max">2.05</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">0.23</param>
+  </joint>
+  <joint name="left_shoulder_lift">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">12</param>
+    <param name="bus">left_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-0.05</param>
+    <param name="soft_max">3.4</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">0.0</param>
+  </joint>
+  <joint name="left_elbow_flex">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">13</param>
+    <param name="bus">left_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-0.15</param>
+    <param name="soft_max">3.09159</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">0.0</param>
+  </joint>
+  <joint name="left_wrist_flex">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">14</param>
+    <param name="bus">left_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-1.75</param>
+    <param name="soft_max">1.75</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">0.0</param>
+  </joint>
+  <joint name="left_wrist_roll">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">15</param>
+    <param name="bus">left_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-3.09159</param>
+    <param name="soft_max">3.09159</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">0.0</param>
+  </joint>
+  <joint name="left_gripper">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">16</param>
+    <param name="bus">left_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-1.45</param>
+    <param name="soft_max">-0.025</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">-0.3</param>
+  </joint>
+  <joint name="left_gripper_mirror">
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="mimic_of">left_gripper</param>
+    <param name="mimic_multiplier">-1.0</param>
+  </joint>
+  <joint name="right_shoulder_pan">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">21</param>
+    <param name="bus">right_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-2.05</param>
+    <param name="soft_max">2.05</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">0.0</param>
+  </joint>
+  <joint name="right_shoulder_lift">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">22</param>
+    <param name="bus">right_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-0.05</param>
+    <param name="soft_max">3.4</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">0.0</param>
+  </joint>
+  <joint name="right_elbow_flex">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">23</param>
+    <param name="bus">right_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-0.15</param>
+    <param name="soft_max">3.09159</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">0.0</param>
+  </joint>
+  <joint name="right_wrist_flex">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">24</param>
+    <param name="bus">right_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-1.75</param>
+    <param name="soft_max">1.75</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">0.0</param>
+  </joint>
+  <joint name="right_wrist_roll">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">25</param>
+    <param name="bus">right_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-3.09159</param>
+    <param name="soft_max">3.09159</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">0.0</param>
+  </joint>
+  <joint name="right_gripper">
+    <command_interface name="position" />
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="servo_id">26</param>
+    <param name="bus">right_arm</param>
+    <param name="mode">position</param>
+    <param name="direction">1.0</param>
+    <param name="soft_min">-1.45</param>
+    <param name="soft_max">-0.025</param>
+    <param name="max_velocity">3.5</param>
+    <param name="initial_position">-0.3</param>
+  </joint>
+  <joint name="right_gripper_mirror">
+    <state_interface name="position" />
+    <state_interface name="velocity" />
+    <state_interface name="effort" />
+    <param name="mimic_of">right_gripper</param>
+    <param name="mimic_multiplier">-1.0</param>
+  </joint>
+</ros2_control>
