@@ -926,12 +926,8 @@ class PickAndPlaceSequencer(GraspSequencer):
         released perched on the support cliff edge; ``<1 mm`` gain stall stops it.
         """
         nominal_rest_z = float(floor_z) - float(PLACE_CLEARANCE_M)
-        # Physical rest centre measured pre-lift (object resting on real pad after
-        # close): TARGET_POSITION[2] sits ~15 mm above real pad rest centre
-        # (0.66773 vs measured 0.65267), so targeting nominal floor_z releases
-        # narrow-edge part from 16-30 mm hover and it topples 90 deg on impact.
-        # Lower down to measured pre-lift rest height + unchanged
-        # PLACE_CLEARANCE_M (0.001 m) instead. Fallback for tests/None unchanged.
+        # Measured pre-lift rest centre on real pad (object resting after close):
+        # lowers to real support + PLACE_CLEARANCE_M instead of ~16 mm high label.
         rest_z = nominal_rest_z
         obj_after_close = getattr(result, 'object_pose_after_close', None)
         if obj_after_close is not None:
@@ -940,9 +936,10 @@ class PickAndPlaceSequencer(GraspSequencer):
                 rest_z = cand_rest
         effective_floor_z = rest_z + float(PLACE_CLEARANCE_M)
         lower_top = rest_z - float(REST_HALF_HEIGHT_M)
-        self._set_lower_ik_tolerance(0.010)
+        self._set_lower_ik_tolerance(0.012)
         try:
             stalls = 0
+            pure_vertical = False
             for index in range(LOWER_MAX_LEGS):
                 obj = self.object_world_point()
                 lowest = min(low for _, low in self._pad_lowest_corners())
@@ -951,23 +948,27 @@ class PickAndPlaceSequencer(GraspSequencer):
                                    support_top=lower_top)
                 if delta <= 0.0:
                     early = (obj[2] - effective_floor_z) > LOWER_MIN_STEP_M
-                    self._log('lower stop after %d leg(s): object z=%.5f (floor z '
-                              '%.5f), fingertip lowest corner %.5f, support top '
-                              '%.5f%s'
-                              % (index, obj[2], effective_floor_z, lowest, lower_top,
+                    self._log('lower stop after %d leg(s): object z=%.5f '
+                              '(floor z %.5f), fingertip lowest corner %.5f, '
+                              'support top %.5f%s'
+                              % (index, obj[2], effective_floor_z, lowest,
+                                 lower_top,
                                  ' -- stopped early on fingertip clearance'
                                  if early else ''))
                     break
                 pads = self.pad_midpoint_world()
-                correction = xy_step((obj[0], obj[1]), target_xy,
-                                     LOWER_XY_CORRECTION_M, 0.0)
-                desired = (pads[0] + correction[0], pads[1] + correction[1],
-                           pads[2] - delta)
-                goal = step_toward(pads, desired, LOWER_STEP_M)
+                if pure_vertical:
+                    goal = (pads[0], pads[1], pads[2] - min(delta, 0.012))
+                else:
+                    correction = xy_step((obj[0], obj[1]), target_xy,
+                                         LOWER_XY_CORRECTION_M, 0.0)
+                    desired = (pads[0] + correction[0], pads[1] + correction[1],
+                               pads[2] - delta)
+                    goal = step_toward(pads, desired, LOWER_STEP_M)
                 leg_outcome = []
-                ceiling_stop = []
+                ceiling_hit = []
 
-                def _leg(goal=goal, leg_outcome=leg_outcome, ceiling_stop=ceiling_stop):
+                def _leg(goal=goal, leg_outcome=leg_outcome, ceiling_hit=ceiling_hit):
                     try:
                         self._move_preserving_grip(
                             goal,
@@ -975,12 +976,8 @@ class PickAndPlaceSequencer(GraspSequencer):
                             acceleration_scaling=LIFT_ACCELERATION_SCALING)
                     except SequenceError as exc:
                         if NO_IK_SOLUTION_MSG_FRAGMENT in str(exc):
-                            now = self.object_world_point()
-                            xy_err = math.hypot(
-                                now[0] - target_xy[0], now[1] - target_xy[1])
-                            z_err = abs(now[2] - rest_z)
-                            ceiling_stop.append((xy_err, z_err))
-                            return None
+                            ceiling_hit.append(str(exc))
+                            return 'ik_retry'
                         if 'start state in collision' not in str(exc):
                             raise
                         now = self.object_world_point()
@@ -1004,30 +1001,33 @@ class PickAndPlaceSequencer(GraspSequencer):
                         'dz=%.4f m) -- proceeding to gentle release'
                         % (index, xy_err, z_err))
                     return None
-                if ceiling_stop:
-                    xy_err, z_err = ceiling_stop[0]
-                    self._log(
-                        'lower stopped cleanly at local IK ceiling at leg %d '
-                        '(xy_err=%.4f m, dz=%.4f m); proceeding to measured '
-                        'XY settle and gentle release' % (index, xy_err, z_err))
-                    break
+                if ceiling_hit:
+                    # Local IK refused this goal shape: do NOT release in hover;
+                    # retry next leg as small pure-vertical descent within budget.
+                    pure_vertical = True
+                    self._log('lower leg %d hit local IK ceiling; next leg '
+                              'retries pure vertical step' % index)
+                    continue
                 after = (float(staged[0]), float(staged[1]), float(staged[2]))
                 self._lower_history.append(
                     (index, tuple(float(value) for value in after), goal))
                 progress = obj[2] - after[2]
+                near_rest = abs(obj[2] - rest_z) <= 0.010
+                if progress < LOWER_MIN_PROGRESS_M and near_rest:
+                    self._log('lower stop after %d leg(s): object z=%.5f near '
+                              'physical rest z=%.5f and stopped descending'
+                              % (index + 1, after[2], rest_z))
+                    break
                 if progress < LOWER_MIN_PROGRESS_M:
+                    # Lagging inner solver leg in mid-air: switch to small pure
+                    # vertical goal rather than mistaking hover for support.
+                    pure_vertical = True
                     stalls += 1
-                    if stalls >= LOWER_STALL_LEGS:
-                        self._log('lower stop after %d leg(s): object z=%.5f did '
-                                  'not descend on %d consecutive legs -- treating '
-                                  'as support contact (was %.5f)'
-                                  % (index + 1, after[2], stalls, obj[2]))
-                        break
                 else:
+                    pure_vertical = False
                     stalls = 0
             else:
-                self._log('lower stopped at %d legs' % LOWER_MAX_LEGS)
-
+                self._log('lower stopped at %d legs budget' % LOWER_MAX_LEGS)
         finally:
             self._set_lower_ik_tolerance(None)
 
