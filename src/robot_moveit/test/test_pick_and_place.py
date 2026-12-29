@@ -469,8 +469,10 @@ def test_placed_object_is_at_the_target_pose_in_the_sim(observation):
           % (tuple(round(float(v), 5) for v in final_pose[0]), position_error,
              upright, orientation, height_error))
     assert position_error <= PLACE_TOLERANCE_M, (
-        'the placed object is %.4f m from the target (limit %.3f m); pose %r'
-        % (position_error, PLACE_TOLERANCE_M, final_pose))
+        'the placed object is %.4f m from the target (limit %.3f m); pose %r; '
+        'recent feedback: %r'
+        % (position_error, PLACE_TOLERANCE_M, final_pose,
+           [(s, str(d)[:120]) for s, d in observation['feedback'][-25:]]))
     assert upright <= UPRIGHT_TOLERANCE_DEG, (
         'the placed object is %.1f deg off upright (limit %.0f deg)'
         % (upright, UPRIGHT_TOLERANCE_DEG))
@@ -1086,6 +1088,9 @@ def _lower_fake_seq(obj_pos, exc_to_raise=None, calls=None):
 
     seq._move_preserving_grip = _move
     seq._stage = types.MethodType(pp.PickAndPlaceSequencer._stage, seq)
+    seq.param_writes = []
+    seq._set_parameters = lambda node, values: seq.param_writes.append(
+        (node, dict(values)))
     return seq, made_calls
 
 
@@ -1131,3 +1136,317 @@ def test_lower_start_collision_far_or_non_collision_error_fails_closed():
     with pytest.raises(gs.SequenceError):
         pp.PickAndPlaceSequencer._lower_to(seq2, r2, target_xy, floor_z, sup)
     assert len(calls2) == 1 and r2.failures
+
+
+def _lower_xy_fake(state_pos, track_fraction=1.0, dx_fraction=1.0):
+    """Stateful fake sequencer for lower + XY-settle unit tests (pure Python)."""
+    import types
+    seq = object.__new__(pp.PickAndPlaceSequencer)
+    seq._lower_history = []
+    seq._log = lambda *a, **k: None
+    seq._feedback = lambda *a, **k: None
+    pos = list(state_pos)
+    seq.object_world_point = lambda: tuple(pos)
+    seq.pad_midpoint_world = lambda: (pos[0], pos[1], pos[2] + 0.03)
+    seq._pad_lowest_corners = lambda: [(0.0, 0.66)] * 2
+    goals = []
+
+    def _move(goal, **kw):
+        goals.append(tuple(goal))
+        px, py, pz = pos[0], pos[1], pos[2] + 0.03
+        pos[0] = px + (float(goal[0]) - px) * dx_fraction
+        pos[1] = py + (float(goal[1]) - py) * dx_fraction
+        pos[2] = pz + (float(goal[2]) - pz) * track_fraction - 0.03
+        return 'moved'
+
+    seq._move_preserving_grip = _move
+    seq._stage = types.MethodType(pp.PickAndPlaceSequencer._stage, seq)
+    seq.param_writes = []
+    seq._set_parameters = lambda node, values: seq.param_writes.append(
+        (node, dict(values)))
+    return seq, pos, goals
+
+
+def test_lower_xy_settle_closes_xy_at_constant_pad_z():
+    """Residual 10 mm XY at rest height closes to <= 6 mm without downward push."""
+    target_xy = (0.150, -0.25578)
+    rest_z = 0.66773
+    seq, pos, goals = _lower_xy_fake((0.140, -0.252, rest_z))
+    result = pp.PickAndPlaceResult()
+
+    seq._settle_lower_xy(result, target_xy, rest_z)
+
+    xy_err = math.hypot(pos[0] - target_xy[0], pos[1] - target_xy[1])
+    assert xy_err <= pp.LOWER_XY_STOP_TOL_M + 1e-12
+    assert goals, 'settle leg must run when initial xy_err ~ 10 mm'
+    for g in goals:
+        assert math.isclose(g[2], rest_z + 0.03, abs_tol=1e-12)  # dz == 0 exact
+    xy_stages = [s for s in result.stages if s[0].startswith('lower_xy_')]
+    assert xy_stages and all(ok for _n, ok, _d in xy_stages)
+    assert result.failures == []
+    assert xy_stages[-1][0].startswith('lower_')  # keep lower_ stage prefix
+
+
+def test_lower_xy_settle_stall_and_height_guards_are_bounded():
+    """Stall stops after one nudge; object high above support never nudges XY."""
+    target_xy = (0.150, -0.25578)
+    rest_z = 0.66773
+    floor_z = rest_z + pp.PLACE_CLEARANCE_M
+
+    # 1) dx_fraction=0: no horizontal response -> stops on <1 mm gain guard.
+    seq_s, pos_s, goals_s = _lower_xy_fake((0.135, -0.255, rest_z), dx_fraction=0.0)
+    r_s = pp.PickAndPlaceResult()
+    seq_s._settle_lower_xy(r_s, target_xy, rest_z)
+    assert len(goals_s) == 1  # bounded single stall-check leg, no grinding loop
+    assert r_s.failures == []
+
+    # 2) Object still 5 cm above rest height -> full _lower_to never XY-nudges air.
+    seq_h, _pos_h, goals_h = _lower_xy_fake((0.135, -0.255, rest_z + 0.05))
+    r_h = pp.PickAndPlaceResult()
+    # Simulate support stall in air so vertical loop stops fast without progress.
+    seq_h._move_preserving_grip = lambda goal, **kw: goals_h.append(tuple(goal))
+    pp.PickAndPlaceSequencer._lower_to(seq_h, r_h, target_xy, floor_z, 0.64273)
+    assert not any(s[0].startswith('lower_xy_') for s in r_h.stages)
+
+
+def test_lower_xy_settle_collision_window_stops_cleanly_or_fails_closed():
+    """Near-target support margin on settle stops cleanly; far one fails closed."""
+    target_xy = (0.150, -0.25578)
+    rest_z = 0.66773
+    exc = gs.SequenceError(
+        'goal (0.14, -0.25, 0.68) failed: status=2 plan rejected: '
+        'start state in collision (error_code=-10, contacts=0)')
+
+    seq1, _p1, _g1 = _lower_xy_fake((0.135, -0.255, rest_z))
+
+    def _raise_near(goal, **kw):
+        raise exc
+
+    seq1._move_preserving_grip = _raise_near
+    r1 = pp.PickAndPlaceResult()
+    seq1._settle_lower_xy(r1, target_xy, rest_z)
+    assert len(r1.stages) == 1 and r1.stages[0][0] == 'lower_xy_0'
+    assert r1.failures == []
+
+    seq2, _p2, _g2 = _lower_xy_fake((0.175, -0.255, rest_z))
+    seq2._move_preserving_grip = _raise_near
+    r2 = pp.PickAndPlaceResult()
+    with pytest.raises(gs.SequenceError):
+        seq2._settle_lower_xy(r2, target_xy, rest_z)
+    assert r2.failures
+
+
+def test_carry_to_ik_ceiling_stops_cleanly_to_allow_lower_and_place():
+    """NO_IK_SOLUTION carry ceiling stops carry without aborting or failing stages."""
+    from types import MethodType
+
+    seq = object.__new__(pp.PickAndPlaceSequencer)
+    seq._log = lambda *args, **kwargs: None
+    seq._carry_history = []
+    state = {'x': 0.25, 'y': -0.25, 'calls': 0}
+
+    seq.pad_midpoint_world = lambda: (state['x'], state['y'], 0.72)
+    seq.object_world_point = lambda: (state['x'], state['y'], 0.72)
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+
+    def _move(goal, **kwargs):
+        state['calls'] += 1
+        if state['calls'] >= 3:
+            raise gs.SequenceError(
+                'goal (0.15, -0.25, 0.72) failed: status=3 no arm configuration '
+                'puts the gripper within 0.02 m of (0.15, -0.25, 0.73)')
+        state['x'] = goal[0]
+        return 'ok'
+
+    seq._move_preserving_grip = _move
+    result = pp.PickAndPlaceResult()
+    seq._carry_to(result, (0.15, -0.25))
+    assert state['calls'] == 3  # third call hit ceiling and broke cleanly
+    assert result.failures == []
+    assert [s[0] for s in result.stages] == ['carry_0', 'carry_1']
+    assert len(seq._carry_history) == 2
+
+
+def test_lower_no_ik_ceiling_stops_cleanly_without_failed_stage():
+    """NO_IK_SOLUTION local reach ceiling in lower loop breaks cleanly to release path."""
+    exc = gs.SequenceError(
+        'goal (0.1496, -0.2459, 0.677) failed: status=3 no arm configuration '
+        'puts the gripper within 0.02 m of (0.15, -0.25, 0.68)')
+    target_xy = (0.150, -0.25578)
+    target_pos = (0.150, -0.25578, 0.66773)
+    seq, calls = _lower_fake_seq((0.1605, -0.2289, 0.676), exc)
+    result = pp.PickAndPlaceResult()
+    pp.PickAndPlaceSequencer._lower_to(
+        seq, result, target_xy, target_pos[2] + pp.PLACE_CLEARANCE_M, 0.64273)
+
+    # Lower loop broke on first ceiling leg, and XY settle also stopped cleanly
+    # on its first NO_IK_SOLUTION refusal -- zero failed stages anywhere.
+    assert result.failures == [], result.stages
+    assert all(ok for _n, ok, _d in result.stages)
+    names = [s[0] for s in result.stages]
+    assert names[0] == 'lower_0'
+    assert all(n.startswith('lower_') for n in names)
+
+
+def test_lower_xy_no_ik_ceiling_stops_cleanly():
+    """NO_IK_SOLUTION during XY settle stops cleanly without failing stage."""
+    rest_z = 0.66773
+    exc = gs.SequenceError(
+        'goal failed: status=3 no arm configuration puts the gripper within '
+        '0.02 m of (0.15, -0.26, 0.70)')
+    seq, _pos, goals = _lower_xy_fake((0.135, -0.255, rest_z))
+
+    def _raise(goal, **kw):
+        goals.append(tuple(goal))
+        raise exc
+
+    seq._move_preserving_grip = _raise
+    result = pp.PickAndPlaceResult()
+    seq._settle_lower_xy(result, (0.150, -0.25578), rest_z)
+    assert len(goals) == 2  # 1 diagonal + 1 single-axis fallback, both NO_IK
+    assert result.failures == []
+    assert result.stages == [('lower_xy_0', True, 'None')]
+
+
+def test_lower_xy_settle_runs_on_object_resting_below_nominal_rest_z():
+    """Object resting on support below rest_z must still XY-settle (one-sided ceiling guard)."""
+    rest_z = 0.66773
+    obj_z_on_support = 0.65267  # physical support rest height (~15 mm below rest_z)
+    target_xy = (0.150, -0.25578)
+    # Initial y offset matching CI runs (-0.2302 vs target -0.25578).
+    seq, pos, goals = _lower_xy_fake((0.1599, -0.2302, obj_z_on_support))
+    # Keep object resting on physical support surface z (never sinks below it):
+    orig_move = seq._move_preserving_grip
+    pz_phys = obj_z_on_support
+
+    def _move_on_support(goal, **kw):
+        out = orig_move(goal, **kw)
+        pos[2] = max(pz_phys, pos[2])
+        return out
+
+    seq._move_preserving_grip = _move_on_support
+    result = pp.PickAndPlaceResult()
+    seq._settle_lower_xy(result, target_xy, rest_z)
+
+    assert goals, 'XY settle must run on support-resting object below rest_z'
+    xy_err = math.hypot(pos[0] - target_xy[0], pos[1] - target_xy[1])
+    assert xy_err <= pp.LOWER_XY_STOP_TOL_M + 1e-9
+    assert result.failures == []
+    # Also 3D placement error (including the -15 mm rest height delta vs target
+    # rest_z) stays comfortably inside 0.030 m bound.
+    dz = pos[2] - rest_z
+    assert math.sqrt(xy_err ** 2 + dz ** 2) < 0.025
+
+
+def test_settle_lower_xy_no_ik_diagonal_retries_axis_fallback():
+    """NO_IK_SOLUTION on diagonal settle nudge retries single-axis fallback cleanly."""
+    rest_z = 0.65267
+    seq, pos, goals = _lower_xy_fake((0.158, -0.228, rest_z), track_fraction=1.0)
+    # _lower_xy_fake pads are pos_z + 0.03; override pad height consistent:
+    seq.pad_midpoint_world = lambda: (pos[0], pos[1], pos[2] + 0.015)
+    target_xy = (0.150, -0.25578)
+    call_info = {'n': 0, 'first_failed': False}
+    seen_goals = []
+
+    def _move(goal, **kw):
+        call_info['n'] += 1
+        seen_goals.append(tuple(goal))
+        if call_info['n'] == 1:
+            # First combined diagonal nudge misses; fallback must run and work.
+            raise gs.SequenceError(
+                'goal failed: status=3 no arm configuration puts the gripper within 0.02 m')
+        pz = pos[2] + 0.015
+        pos[0] = goal[0]
+        pos[1] = goal[1]
+        pos[2] = pz - 0.015
+        return 'moved'
+
+    seq._move_preserving_grip = _move
+    result = pp.PickAndPlaceResult()
+    seq._settle_lower_xy(result, target_xy, rest_z)
+
+    # Fallback was attempted right after the failed diagonal on same pads:
+    assert len(seen_goals) >= 2
+    # First call was diagonal (both dx and dy nonzero in offset from start), second is single-axis:
+    start_px, start_py = 0.158, -0.228
+    assert abs(seen_goals[0][0] - start_px) > 1e-6 and abs(seen_goals[0][1] - start_py) > 1e-6
+    assert (abs(seen_goals[1][0] - start_px) < 1e-9
+            or abs(seen_goals[1][1] - start_py) < 1e-9)
+    assert result.failures == []
+
+
+def test_settle_lower_xy_no_ik_both_fail_stops_cleanly():
+    """When both diagonal and single-axis fallback miss IK, settle stops cleanly."""
+    rest_z = 0.65267
+    seq, pos, goals = _lower_xy_fake((0.158, -0.228, rest_z))
+
+    def _always_ik_fail(goal, **kw):
+        goals.append(tuple(goal))
+        raise gs.SequenceError(
+            'goal failed: status=3 no arm configuration puts the gripper within 0.02 m')
+
+    seq._move_preserving_grip = _always_ik_fail
+    result = pp.PickAndPlaceResult()
+    seq._settle_lower_xy(result, (0.150, -0.25578), rest_z)
+    # Bounded: 1 diagonal + 1 single-axis fallback, then clean stop, zero failures.
+    assert len(goals) == 2
+    assert result.failures == []
+    assert result.stages == [('lower_xy_0', True, 'None')]
+
+
+def test_carry_measurement_method_present_on_sequencer():
+    """Regression pin: _carry_to refactors must never drop _carry_measurement."""
+    assert hasattr(pp.PickAndPlaceSequencer, '_carry_measurement')
+    assert pp.CARRY_STEP_M == pytest.approx(0.025)
+    assert pp.CARRY_MICRO_STEP_M == pytest.approx(0.018)
+
+
+def test_pick_and_place_sequence_calls_align_with_flat_jaw_anchor_false(monkeypatch):
+    """Pin pick_and_place opting out of flat_jaw_anchor so lift-seed hold anchor is used."""
+    import inspect
+    src = inspect.getsource(pp.PickAndPlaceSequencer.pick_and_place)
+    assert 'flat_jaw_anchor=False' in src
+
+
+def test_lower_uses_measured_prelift_rest_height_for_floor_when_available():
+    """When object_pose_after_close is recorded, lower floor uses real rest + PLACE_CLEARANCE."""
+    seq, pos, goals = _lower_xy_fake((0.150, -0.25578, 0.66), track_fraction=1.0)
+
+    def _move_z_track(goal, **kw):
+        goals.append(tuple(goal))
+        pos[2] = goal[2] - (pos[2] + 0.03) + 0.0  # track vertical leg cleanly
+        # Keep pos[2] descending to commanded goal minus pad offset:
+        pos[2] = goal[2] - 0.03
+        pos[0] = goal[0]
+        pos[1] = goal[1]
+        return 'moved'
+    seq._move_preserving_grip = _move_z_track
+    result = pp.PickAndPlaceResult()
+    # Pre-lift measured physical rest centre on real pad = 0.65267:
+    result.object_pose_after_close = ((0.150, -0.25578, 0.65267), (0.0, 0.0, 0.0, 1.0))
+    target_xy = (0.150, -0.25578)
+    nominal_floor = 0.66773 + pp.PLACE_CLEARANCE_M
+    seq._lower_to(result, target_xy, nominal_floor, 0.64273)
+
+    # Effective target floor = 0.65267 + 0.001 = 0.65367 -> object lowered below 0.656 m
+    # (i.e. to ~1 mm above physical rest, NOT stopping high at nominal 0.66773!).
+    assert pos[2] < 0.656
+    assert pos[2] >= 0.65267 - 1e-6
+    assert result.failures == []
+
+
+def test_lower_and_settle_tighten_inner_ik_residual_and_restore_default():
+    """Lower tightens inner goal residual to 0.010 and restores 0.02 default afterward."""
+    seq, _pos, _goals = _lower_xy_fake((0.150, -0.25578, 0.6537), track_fraction=1.0)
+    result = pp.PickAndPlaceResult()
+    seq._lower_to(result, (0.150, -0.25578), 0.66873, 0.64273)
+    # Collect goal_tolerance_m values written through real _set_parameters serializer:
+    tol_writes = []
+    for _node, vals in seq.param_writes:
+        if 'goal_tolerance_m' in vals:
+            tol_writes.append(vals['goal_tolerance_m'][1])
+    assert 0.012 in tol_writes and 0.008 in tol_writes
+    assert tol_writes[-1] == pytest.approx(0.02)
+    res_writes = [vals['local_seed_max_residual_m'][1]
+                  for _n, vals in seq.param_writes if 'local_seed_max_residual_m' in vals]
+    assert res_writes[-1] == pytest.approx(0.02)
