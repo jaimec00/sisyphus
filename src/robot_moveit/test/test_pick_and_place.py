@@ -1298,3 +1298,33 @@ def test_lower_xy_no_ik_ceiling_stops_cleanly():
     assert len(goals) == 1
     assert result.failures == []
     assert result.stages == [('lower_xy_0', True, 'None')]
+
+
+def test_lower_xy_settle_runs_on_object_resting_below_nominal_rest_z():
+    """Object resting on support below rest_z must still XY-settle (one-sided ceiling guard)."""
+    rest_z = 0.66773
+    obj_z_on_support = 0.65267  # physical support rest height (~15 mm below rest_z)
+    target_xy = (0.150, -0.25578)
+    # Initial y offset matching CI runs (-0.2302 vs target -0.25578).
+    seq, pos, goals = _lower_xy_fake((0.1599, -0.2302, obj_z_on_support))
+    # Keep object resting on physical support surface z (never sinks below it):
+    orig_move = seq._move_preserving_grip
+    pz_phys = obj_z_on_support
+
+    def _move_on_support(goal, **kw):
+        out = orig_move(goal, **kw)
+        pos[2] = max(pz_phys, pos[2])
+        return out
+
+    seq._move_preserving_grip = _move_on_support
+    result = pp.PickAndPlaceResult()
+    seq._settle_lower_xy(result, target_xy, rest_z)
+
+    assert goals, 'XY settle must run on support-resting object below rest_z'
+    xy_err = math.hypot(pos[0] - target_xy[0], pos[1] - target_xy[1])
+    assert xy_err <= pp.LOWER_XY_STOP_TOL_M + 1e-9
+    assert result.failures == []
+    # Also 3D placement error (including the -15 mm rest height delta vs target
+    # rest_z) stays comfortably inside 0.030 m bound.
+    dz = pos[2] - rest_z
+    assert math.sqrt(xy_err ** 2 + dz ** 2) < 0.025

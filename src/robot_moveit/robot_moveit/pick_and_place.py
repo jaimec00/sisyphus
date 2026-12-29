@@ -964,15 +964,21 @@ class PickAndPlaceSequencer(GraspSequencer):
     def _settle_lower_xy(self, result, target_xy, rest_z):
         """Close residual lower XY error horizontally at constant pad height.
 
-        Only runs when the measured object is already within 15 mm of its rest
-        height ``rest_z`` (never slides an object still hanging high above the
-        support). Uses ``dz=0`` goals relative to current measured pad Z and
-        stops on ``LOWER_XY_STOP_TOL_M`` (6 mm), ``<1 mm`` gain stall, or the
-        bounded ``LOWER_XY_SETTLE_MAX_LEGS`` budget.
+        Height guard is a **one-sided ceiling** (skip only when object is still
+        hanging more than 15 mm ABOVE ``rest_z``), not a symmetric band: on this
+        fixture the physical support surface sits ~15 mm below target ``rest_z``
+        (measured resting centre z=0.65267 vs rest_z=0.66773 -> |dz|=15.06 mm),
+        so a symmetric ``abs(obj_z - rest_z) > 0.015`` guard skipped XY settle on
+        EVERY run on an object that had ALREADY landed on the support
+        (deterministic y=-0.2302 placed 25.6 mm off target y=-0.25578 -> 3D error
+        0.0312–0.0320 m vs 0.030 m). Running XY settle on an object resting on
+        the support is safe because every nudge uses ``dz == 0`` relative to
+        current measured pad Z (never any downward push). Stops on
+        ``LOWER_XY_STOP_TOL_M`` (6 mm), ``<1 mm`` gain stall, or bounded budget.
         """
         for settle_index in range(LOWER_XY_SETTLE_MAX_LEGS):
             obj = self.object_world_point()
-            if abs(obj[2] - rest_z) > 0.015:
+            if (obj[2] - rest_z) > 0.015:
                 self._log(
                     'lower XY settle skipped: object z=%.5f not near rest z=%.5f'
                     % (obj[2], rest_z))
