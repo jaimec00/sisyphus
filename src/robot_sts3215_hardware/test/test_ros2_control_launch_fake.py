@@ -276,7 +276,6 @@ def positive_stack():
                 'update_rate': 50,
                 'use_sim_time': False,
                 'lock_memory': False,
-                'hardware_components_initial_state': {'inactive': ['STS3215Hardware']},
                 'joint_state_broadcaster': {
                     'type': 'joint_state_broadcaster/JointStateBroadcaster'},
                 'pos_group': {
@@ -341,15 +340,16 @@ def test_ros2_control_plugin_full_lifecycle_on_fake_transport(positive_stack):
     urdf_text, expected_joint_names = _build_urdf_xml()
     assert len(expected_joint_names) == 18
 
-    # 1) Loaded and configured against fake transport, held in inactive state.
+    # 1) Loaded, configured and activated against fake transport on default
+    #    bring-up (ResourceManager auto-activates unlisted components).
     resp = probe.list_hw(timeout_s=30.0)
     comp = next(c for c in resp.component if c.name == 'STS3215Hardware')
     pname = comp.plugin_name or ''
     ctype = comp.class_type or ''
     assert 'St3215System' in pname or 'St3215System' in ctype, (
         f'unexpected plugin name/type: plugin_name={pname!r} class_type={ctype!r}')
-    assert int(comp.state.id) == State.PRIMARY_STATE_INACTIVE, (
-        f'expected configured inactive hardware before spawner, got state {comp.state.label}')
+    assert int(comp.state.id) == State.PRIMARY_STATE_ACTIVE, (
+        f'expected active hardware after default bring-up, got {comp.state.label}')
     assert len(comp.command_interfaces) == 16, (
         f'expected exactly 16 physical command interfaces (mimics state-only), '
         f'got {len(comp.command_interfaces)}')
