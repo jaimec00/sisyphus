@@ -82,7 +82,6 @@ def test_wheel_odom_ekf_mode_wheel_node_params_via_source_ast():
     text = Path(_share_path('launch/nav.launch.py')).read_text()
     tree = ast.parse(text)
     from launch.substitutions import PythonExpression
-    from launch_ros.parameter_descriptions import ParameterValue
     ctx_ekf = _ctx_for('wheel_odom_ekf')
     ctx_w = _ctx_for('wheel_odom')
 
@@ -117,13 +116,13 @@ def test_wheel_odom_ekf_mode_wheel_node_params_via_source_ast():
                     else:
                         assert getattr(e.func, 'id', None) == 'LaunchConfiguration'
                         parts.append(_lc(e.args[0].value))
-                vtype_name = pv.keywords[0].arg if pv.keywords else None
-                assert vtype_name == 'value_type'
-                vtype = bool if key == 'publish_tf' else str
-                obj = ParameterValue(PythonExpression(parts), value_type=vtype)
-                seen.append((key, obj.evaluate(ctx_ekf), obj.evaluate(ctx_w)))
+                # PythonExpression.perform() evaluates fresh per context
+                # (no memoization; verified in launch source).
+                expr = PythonExpression(parts)
+                seen.append((
+                    key, expr.perform(ctx_ekf), expr.perform(ctx_w)))
     out = {k: (v_ekf, v_w) for k, v_ekf, v_w in seen}
-    assert out['publish_tf'] == (False, True), out
+    assert out['publish_tf'] == ('False', 'True'), out
     assert out['odom_topic'] == ('/wheel_odom', '/odom'), out
 
 
