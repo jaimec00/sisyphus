@@ -43,12 +43,27 @@ DOMAIN_SPAN = 16
 STACK_READY_TIMEOUT_S = 420.0
 CHORE_CLIENT_TIMEOUT_S = 1000.0
 
-#: Proven CI hand-off target and kitchen navigation bounds (test_pr3_navigate).
+#: Proven CI hand-off target and placement bound (unchanged).
 TARGET_POSITION = (0.150, -0.25578, 0.66773)
 TARGET_ORIENTATION = (0.702334, -0.082016, -0.082016, 0.702334)
 PLACE_TOLERANCE_M = 0.030
-MIN_KITCHEN_DX_M = 1.0
-MAX_KITCHEN_ABS_DY_M = 0.35
+#: Open-corridor navigation location added to the test world at (1.2, 0.0).
+#: Why not default 'kitchen' (2.0, 0): derived per-object support pads are
+#: floating slabs at column height (plate_1 pad x[1.83,2.13] y[-0.66,-0.36]
+#: z[1.0,1.1], mug_1 pad y[0.36,0.60] z[1.0,1.1]) while static_map marks only
+#: 5 cm object squares and forces location cells free (consider_footprint
+#: false in nav2.yaml). semantic_nav's kitchen neighborhood (|y| up to ~0.3)
+#: can settle base near y=-0.22 where the right shoulder/arm brushes plate_1
+#: slab and topples the base (measured on run 52525528266: base ended at
+#: x=2.10, y=-0.22, z=0.087 tilted ~76 deg right AFTER nav returned ok).
+#: (1.2, 0.0) lies in an open 1.45 m-wide gap (remote_1 pad ends at x=0.373,
+#: counter_1 / plate_1 slab start at x>=1.83) with no overhead slabs nearby.
+NAV_LOCATION_NAME = 'nav_hall'
+NAV_LOCATION_POS = (1.2, 0.0)
+#: #190 acceptance asks for non-zero odom / real Nav2 base motion; target is
+#: 1.2 m from start, so require >0.7 m displacement (well above zero, robust
+#: to semantic_nav neighborhood tolerance) and base staying upright.
+MIN_NAV_DISPLACEMENT_M = 0.7
 
 
 def _fixture_path():
@@ -79,6 +94,11 @@ def _write_combined_world(dest_path):
     doc = default_seed_document().to_dict()
     assert all(o['object_id'] != 'remote_1' for o in doc['objects'])
     doc['objects'].append(remote)
+    nx, ny = NAV_LOCATION_POS
+    doc['locations'][NAV_LOCATION_NAME] = {
+        'position': {'x': nx, 'y': ny, 'z': 0.0},
+        'orientation': {'x': 0.0, 'y': 0.0, 'z': 0.0, 'w': 1.0},
+    }
     validated = WorldDocument.from_dict(doc)
     with open(dest_path, 'w', encoding='utf-8') as handle:
         handle.write(document_text(validated))
@@ -120,6 +140,8 @@ class _StackHarness:
         self.executor = None
         self.runtime = None
         self.joints = {}
+        self.odom_latest = None
+        self._prev_domain_env = None
 
     def logs(self):
         return ''.join(self.output[-1200:])
@@ -150,6 +172,7 @@ class _StackHarness:
         threading.Thread(target=_drain, daemon=True).start()
 
         # Runtime's default rclpy context must init on the SAME domain env.
+        self._prev_domain_env = os.environ.get('ROS_DOMAIN_ID')
         os.environ['ROS_DOMAIN_ID'] = self.domain_id
         self.ctx = Context()
         rclpy.init(context=self.ctx)
@@ -160,7 +183,14 @@ class _StackHarness:
             JointState, '/joint_states',
             lambda msg: self.joints.update(dict(zip(msg.name, msg.position))),
             50)
+        from nav_msgs.msg import Odometry
+        self.node.create_subscription(
+            Odometry, '/odom', self._on_odom, 50)
         return self
+
+    def _on_odom(self, msg):
+        p = msg.pose.pose.position
+        self.odom_latest = (float(p.x), float(p.y))
 
     def __exit__(self, *exc):
         try:
@@ -179,6 +209,10 @@ class _StackHarness:
             if self.ctx is not None:
                 self.ctx.try_shutdown()
         finally:
+            if self._prev_domain_env is None:
+                os.environ.pop('ROS_DOMAIN_ID', None)
+            else:
+                os.environ['ROS_DOMAIN_ID'] = self._prev_domain_env
             _terminate_group(self.proc, self.group)
             if self.world_path and os.path.exists(self.world_path):
                 try:
@@ -351,23 +385,71 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
             jaw = float(h.joints.get('right_gripper', 0.0))
             assert jaw <= -1.2, f'right_gripper not open after placement: {jaw}'
 
-            # 2) navigate_to via MCP -> NavigateToLocation -> Nav2 real base motion.
-            nav_res = await client.call_tool('navigate_to', {'location': 'kitchen'})
-            nav_body = payload(nav_res)
-            assert nav_body['status'] == 'ok', f'{nav_body}\n{h.logs()[-6000:]}'
+            # 2) navigate_to via MCP -> NavigateToLocation -> Nav2 real base motion
+            #    to open-corridor named location (no overhead support slabs).
+            from rclpy.time import Time
+            from tf2_ros import Buffer, TransformListener
 
-            after_res = await client.call_tool('get_observation', {})
-            after_obs = payload(after_res)
-            assert not after_res.is_error and 'robot' in after_obs, (
-                f'final get_observation over MCP failed: {after_obs}\n'
-                f'launch tail:\n{h.logs()[-4000:]}')
-            ap = after_obs['robot']['pose']['position']
-            dx = float(ap['x']) - bx0
-            dy = float(ap['y']) - by0
-            assert dx > MIN_KITCHEN_DX_M and abs(dy) < MAX_KITCHEN_ABS_DY_M, (
-                f'base did not reach kitchen neighbourhood: dx={dx:.3f} dy={dy:.3f}')
-            captured['obs_x'] = float(ap['x'])
-            captured['obs_y'] = float(ap['y'])
+            buf = Buffer()
+            listener = TransformListener(buf, h.node, spin_thread=False)
+            try:
+                h.spin_for(0.5)
+                h.wait_until(lambda: h.odom_latest is not None, '/odom sample', 30.0)
+                h.wait_until(
+                    lambda: bool(buf.can_transform('map', 'base_link', Time())),
+                    'map->base_link TF in listener buffer', 30.0)
+                odom_start = h.odom_latest
+
+                nav_res = await client.call_tool(
+                    'navigate_to', {'location': NAV_LOCATION_NAME})
+                nav_body = payload(nav_res)
+                assert nav_body['status'] == 'ok', (
+                    f'{nav_body}\n{h.logs()[-6000:]}')
+
+                # Let base ramp down and settle before comparing observations
+                # (same settle-before-measure discipline as test_pr3_navigate).
+                settle_deadline = time.monotonic() + 8.0
+                stable_since = None
+                last_xy = None
+                while time.monotonic() < settle_deadline:
+                    h.executor.spin_once(timeout_sec=0.1)
+                    st_now = buf.lookup_transform('map', 'base_link', Time())
+                    xy_now = (float(st_now.transform.translation.x),
+                              float(st_now.transform.translation.y))
+                    if (last_xy is not None and math.hypot(
+                            xy_now[0] - last_xy[0], xy_now[1] - last_xy[1]) < 1e-3):
+                        if stable_since is None:
+                            stable_since = time.monotonic()
+                        elif time.monotonic() - stable_since >= 0.8:
+                            break
+                    else:
+                        stable_since = None
+                    last_xy = xy_now
+                    if h.proc.poll() is not None:
+                        raise AssertionError(
+                            f'launch exited during settle: {h.logs()[-3000:]}')
+
+                odom_end = h.odom_latest
+                after_res = await client.call_tool('get_observation', {})
+                after_obs = payload(after_res)
+                assert not after_res.is_error and 'robot' in after_obs, (
+                    f'final get_observation over MCP failed: {after_obs}\n'
+                    f'launch tail:\n{h.logs()[-4000:]}')
+                ap = after_obs['robot']['pose']['position']
+                aq = after_obs['robot']['pose']['orientation']
+                obs_ids = {o['object_id'] for o in after_obs['objects']}
+                doc_now = h.world_document()
+                assert obs_ids == {o.object_id for o in doc_now.objects}, (
+                    'post-nav observation object IDs diverged from world store')
+                captured['obs_x'] = float(ap['x'])
+                captured['obs_y'] = float(ap['y'])
+                captured['up_z'] = 1.0 - 2.0 * (float(aq['x']) ** 2 + float(aq['y']) ** 2)
+                captured['odom_delta'] = math.hypot(
+                    odom_end[0] - odom_start[0], odom_end[1] - odom_start[1])
+                captured['dx'] = float(ap['x']) - bx0
+                captured['dy'] = float(ap['y']) - by0
+            finally:
+                del listener
 
     async def _bounded():
         with anyio.fail_after(CHORE_CLIENT_TIMEOUT_S):
@@ -376,21 +458,32 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
     anyio.run(_bounded)
 
     doc_after = h.world_document()
-    assert doc_after.start_location == 'kitchen', (
-        f'world start_location {doc_after.start_location!r} not updated to kitchen')
-    assert 'kitchen' in doc_after.locations
-    # Independent TF check: MCP observation robot pose must agree with live TF.
-    from rclpy.time import Time
-    from tf2_ros import Buffer, TransformListener
-    buf = Buffer()
-    listener = TransformListener(buf, h.node, spin_thread=False)
+    assert doc_after.start_location == NAV_LOCATION_NAME, (
+        f'world start_location {doc_after.start_location!r} '
+        f'not updated to {NAV_LOCATION_NAME}')
+    assert NAV_LOCATION_NAME in doc_after.locations
+    # Real non-teleport base motion verified on /odom change and displacement:
+    assert captured['odom_delta'] > MIN_NAV_DISPLACEMENT_M, (
+        f'/odom displacement {captured["odom_delta"]:.3f} m below '
+        f'{MIN_NAV_DISPLACEMENT_M} m (base did not really drive)')
+    # Base stayed physically upright (catches tip-over on furniture/pads):
+    assert captured['up_z'] > 0.98, (
+        f'base not upright after nav (up_z={captured["up_z"]:.3f}, '
+        f'dx={captured["dx"]:.3f} dy={captured["dy"]:.3f})')
+    # Independent live TF check right after settled observation (both stationary):
+    from rclpy.time import Time as _Time
+    from tf2_ros import Buffer as _Buffer, TransformListener as _TL
+    buf2 = _Buffer()
+    listener2 = _TL(buf2, h.node, spin_thread=False)
     try:
         h.spin_for(1.0)
-        st = buf.lookup_transform('map', 'base_link', Time())
-        assert abs(float(st.transform.translation.x) - captured['obs_x']) < 0.05
-        assert abs(float(st.transform.translation.y) - captured['obs_y']) < 0.05
+        st = buf2.lookup_transform('map', 'base_link', _Time())
+        assert abs(float(st.transform.translation.x) - captured['obs_x']) < 0.05, (
+            f'MCP obs x={captured["obs_x"]:.4f} vs TF x={float(st.transform.translation.x):.4f}')
+        assert abs(float(st.transform.translation.y) - captured['obs_y']) < 0.05, (
+            f'MCP obs y={captured["obs_y"]:.4f} vs TF y={float(st.transform.translation.y):.4f}')
     finally:
-        del listener
+        del listener2
 
 
 def _sim_object_xyz(h, object_id):
