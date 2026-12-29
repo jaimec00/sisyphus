@@ -17,6 +17,7 @@
     "robot_ros_backend": 39,
     "robot_safety": 186,
     "robot_skills": 105,
+    "robot_sts3215_hardware": 17,
     "robot_world": 68,
     "robot_world_ros": 11,
     "robot_world_ros_interfaces": 5
