@@ -797,6 +797,7 @@ class CartesianGoalNode(Node):
         self.declare_parameter('tf_wait_timeout_s', DEFAULT_TF_WAIT_TIMEOUT_S)
         self.declare_parameter('moveit_node_name', 'cartesian_goal_moveit')
         self.declare_parameter('goal_tolerance_m', DEFAULT_GOAL_TOLERANCE_M)
+        self.declare_parameter('local_seed_max_residual_m', DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M)
         self.declare_parameter('ik_samples_per_joint', DEFAULT_IK_SAMPLES)
         self.declare_parameter('ik_max_candidates', DEFAULT_IK_MAX_CANDIDATES)
         self.declare_parameter('ik_refine_iterations',
@@ -1727,8 +1728,12 @@ class CartesianGoalNode(Node):
                 # goal 60 mm away executed as a 0.3 mm move, with every stage
                 # "ok". The tolerance is the contract, so a short descent falls
                 # through to the global grid, which enforces it.
+                max_local_res = float(
+                    _parameter_or_none(self, 'local_seed_max_residual_m')
+                    or DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M)
                 if accept_seeded_candidate(
-                        best_distance, self._goal_tolerance_m, prefer_local):
+                        best_distance, self._goal_tolerance_m, prefer_local,
+                        max_local_residual_m=max_local_res):
                     if best_distance > self._goal_tolerance_m:
                         self.get_logger().info(
                             '%s seeded local step kept at residual %.4f m '
@@ -1771,8 +1776,7 @@ class CartesianGoalNode(Node):
                         ms_candidates.append((q_ms, d_ms))
                     chosen = select_local_branch_candidate(
                         ms_candidates, trial, self._goal_tolerance_m,
-                        DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M,
-                        MAX_LOCAL_FALLBACK_DQ_RAD)
+                        max_local_res, MAX_LOCAL_FALLBACK_DQ_RAD)
                     if chosen is not None:
                         q_pick, d_pick, dq_pick = chosen
                         self.get_logger().info(
@@ -1788,8 +1792,7 @@ class CartesianGoalNode(Node):
                         'candidate within %.2f rad excursion; refusing '
                         'global grid jump on held-object leg'
                         % (side, best_distance,
-                           DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M,
-                           MAX_LOCAL_FALLBACK_DQ_RAD))
+                           max_local_res, MAX_LOCAL_FALLBACK_DQ_RAD))
                     return None
                 self.get_logger().warn(
                     '%s: seeded joint goal stalled at residual %.4f m '

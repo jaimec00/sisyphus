@@ -1088,6 +1088,9 @@ def _lower_fake_seq(obj_pos, exc_to_raise=None, calls=None):
 
     seq._move_preserving_grip = _move
     seq._stage = types.MethodType(pp.PickAndPlaceSequencer._stage, seq)
+    seq.param_writes = []
+    seq._set_parameters = lambda node, values: seq.param_writes.append(
+        (node, dict(values)))
     return seq, made_calls
 
 
@@ -1158,6 +1161,9 @@ def _lower_xy_fake(state_pos, track_fraction=1.0, dx_fraction=1.0):
 
     seq._move_preserving_grip = _move
     seq._stage = types.MethodType(pp.PickAndPlaceSequencer._stage, seq)
+    seq.param_writes = []
+    seq._set_parameters = lambda node, values: seq.param_writes.append(
+        (node, dict(values)))
     return seq, pos, goals
 
 
@@ -1427,3 +1433,20 @@ def test_lower_uses_measured_prelift_rest_height_for_floor_when_available():
     assert pos[2] < 0.656
     assert pos[2] >= 0.65267 - 1e-6
     assert result.failures == []
+
+
+def test_lower_and_settle_tighten_inner_ik_residual_and_restore_default():
+    """Lower tightens inner goal residual to 0.010 and restores 0.02 default afterward."""
+    seq, _pos, _goals = _lower_xy_fake((0.150, -0.25578, 0.6537), track_fraction=1.0)
+    result = pp.PickAndPlaceResult()
+    seq._lower_to(result, (0.150, -0.25578), 0.66873, 0.64273)
+    # Collect goal_tolerance_m values written through real _set_parameters serializer:
+    tol_writes = []
+    for _node, vals in seq.param_writes:
+        if 'goal_tolerance_m' in vals:
+            tol_writes.append(vals['goal_tolerance_m'][1])
+    assert 0.010 in tol_writes and 0.008 in tol_writes
+    assert tol_writes[-1] == pytest.approx(0.02)
+    res_writes = [vals['local_seed_max_residual_m'][1]
+                  for _n, vals in seq.param_writes if 'local_seed_max_residual_m' in vals]
+    assert res_writes[-1] == pytest.approx(0.02)

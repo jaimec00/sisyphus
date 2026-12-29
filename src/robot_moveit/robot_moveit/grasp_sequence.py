@@ -109,6 +109,8 @@ from rclpy.node import Node
 from robot_moveit.cartesian_goal import (
     DEFAULT_ACCELERATION_SCALING,
     DEFAULT_AXIS_MIN_DOT,
+    DEFAULT_GOAL_TOLERANCE_M,
+    DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M,
     DEFAULT_VELOCITY_SCALING,
 )
 from robot_moveit_ros_interfaces.srv import CartesianGoal
@@ -1202,6 +1204,11 @@ class GraspSequencer:
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, False),
+            'goal_tolerance_m': (ParameterType.PARAMETER_DOUBLE,
+                                 DEFAULT_GOAL_TOLERANCE_M),
+            'local_seed_max_residual_m': (
+                ParameterType.PARAMETER_DOUBLE,
+                DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M),
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER, 0),
             'max_velocity_scaling_factor': (
                 ParameterType.PARAMETER_DOUBLE, DEFAULT_VELOCITY_SCALING),
