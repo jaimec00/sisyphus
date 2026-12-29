@@ -19,6 +19,8 @@ setup(
     license='MIT',
     extras_require={'test': ['pytest']},
     entry_points={
-        'console_scripts': [],
+        'console_scripts': [
+            'headless_rgbd_bridge = robot_perception.rgbd_bridge:main',
+        ],
     },
 )
