@@ -1393,3 +1393,10 @@ def test_carry_measurement_method_present_on_sequencer():
     assert hasattr(pp.PickAndPlaceSequencer, '_carry_measurement')
     assert pp.CARRY_STEP_M == pytest.approx(0.025)
     assert pp.CARRY_MICRO_STEP_M == pytest.approx(0.018)
+
+
+def test_pick_and_place_sequence_calls_align_with_flat_jaw_anchor_false(monkeypatch):
+    """Pin pick_and_place opting out of flat_jaw_anchor so lift-seed hold anchor is used."""
+    import inspect
+    src = inspect.getsource(pp.PickAndPlaceSequencer.pick_and_place)
+    assert 'flat_jaw_anchor=False' in src

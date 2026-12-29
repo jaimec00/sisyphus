@@ -460,19 +460,15 @@ CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 #: re-orient.
 GRIP_ORIENTATION_HOLD_RAD = math.radians(10.0)  # 10 deg from anchor
 
-#: Right-arm reference joint vector for local-6D orientation-hold anchor on
-#: align/lift/carry/lower/XY-settle. Derived via SLERP/exact URDF FK (PR #243 iter 13):
-#:   jaw_axis = (0.1966, 0.9640, -0.1793) -> total face skew 10.5 deg from remote's
-#:   horizontal thin axis (22% flatter than main's 13.35 deg jaw_z=-0.232 skew, so
-#:   parallel plates do not topple the 50 mm narrow-edge block at 21.8 deg angle);
-#:   axis_quality = 0.964 (> 0.95 gate); orientation is ~5 deg from PREF_Q on the
-#:   SAME PREFER_ORIENTATION wrist family -- crucial because its 10 deg hold cone
-#:   reaches BOTH grasp (0.253, -0.253) and placement target (0.150, -0.2558).
-#:   Previous iter 7-12 GRIP_REFERENCE_JOINTS (0.26, 1.025, ...) sat 22.7 deg from
-#:   PREF_Q on a retracted sl=1.03 branch whose 10 deg cone had ZERO solutions at
-#:   placement target (150, -255.8) (verified over 40-seed FK search) -> placement
-#:   XY stalled 25-28 mm off target y on every run.
-GRIP_REFERENCE_JOINTS = (0.1871, 1.2255, 2.1574, -1.009, -0.1808)
+#: Right-arm flat-jaw reference joint vector for ``grasp_and_carry``'s local-6D
+#: orientation anchor (PR #243 iter 7, default path ``flat_jaw_anchor=True``):
+#: FK jaw_axis = (0.2535, 0.9671, -0.0207) (only ~1.2 deg from horizontal ->
+#: measured CI align jaw_axis z ~ -0.05, < 3 deg plate roll skew, which stopped
+#: narrow-edge remote toppling and gave 8/8 full-tier grasp_holds pass across
+#: iters 8-12). ``pick_and_place`` opts out (``flat_jaw_anchor=False``) because
+#: placing at fixed target (0.150, -0.2558) requires the PREFER-family measured
+#: lift seed branch (first-lift achieved joints), not this branch.
+GRIP_REFERENCE_JOINTS = (0.26, 1.025, 1.727, -0.527, -0.021)
 
 #: How long the pinch settles before the arm moves (R2(b)).
 #: RULING M26 (a): 2.0 -> 0.3. The close walk ends with its own 0.12 s step
@@ -1692,7 +1688,7 @@ class GraspSequencer:
 
     def align_pads_to_object(self, base_goal, jaw_angle=None, *, object_id=None,
                              tolerance_m=None, max_iterations=None,
-                             settle_s=None):
+                             settle_s=None, flat_jaw_anchor=True):
         """Servo the pads onto the object's centre, measured from the sim (R5).
 
         A friction pinch needs the two 20 mm pads centred on a 50 mm part to a
@@ -1736,7 +1732,8 @@ class GraspSequencer:
         goal = tuple(float(v) for v in base_goal)
         history = []
         best = None
-        flat_jaw = (getattr(self, '_side', 'right') == 'right')
+        flat_jaw = (bool(flat_jaw_anchor)
+                    and getattr(self, '_side', 'right') == 'right')
         hold_joints = list(GRIP_REFERENCE_JOINTS) if flat_jaw else []
         if flat_jaw:
             seed0 = []

@@ -1384,3 +1384,20 @@ def test_carry_leg_once_non_ik_error_still_fails_stage_and_raises():
     with pytest.raises(gs.SequenceError):
         seq._carry_leg_once(result, 0, (0.18, -0.25, 0.72), -0.02)
     assert result.failures and result.stages[-1][0] == 'carry_0'
+
+
+def test_align_flat_jaw_anchor_false_opt_out_keeps_hold_ref_none():
+    """Opt-out runs original align and leaves _hold_ref_joints None for lift capture."""
+    seq, writes = _fake_flat_jaw_align_seq(side='right')
+    seq.set_goal_constraints = __import__('types').MethodType(
+        gs.GraspSequencer.set_goal_constraints, seq)
+    seq.set_goal_constraints()
+    assert seq._hold_ref_joints is None
+    writes.clear()
+    goal, history = seq.align_pads_to_object(gs.GRASP_TARGET, flat_jaw_anchor=False)
+    assert history and history[-1][1] <= gs.ALIGN_TOLERANCE_M
+    assert seq._hold_ref_joints is None
+    for _n, w in writes:
+        if 'orientation_hold_ref_joints' in w:
+            # Only refine_seed writes in loop; no flat-jaw hold ref batch set.
+            assert w['orientation_hold_ref_joints'][1] == []

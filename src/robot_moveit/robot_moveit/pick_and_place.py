@@ -668,8 +668,12 @@ class PickAndPlaceSequencer(GraspSequencer):
             self._stage(result, 'open_jaws', lambda: self.set_jaw(OPEN_ANGLE))
             self._stage(result, 'pre_close',
                         lambda: self.set_jaw(PRE_CLOSE_RAD))
+            # Use measured first-lift joints as transport/lower hold anchor
+            # (PREFER family reaches fixed placement target inside 10 deg cone;
+            # GRIP_REFERENCE_JOINTS branch is for direction-agnostic carry R6).
             base, result.alignment = self._stage(
-                result, 'align', lambda: self.align_pads_to_object(base))
+                result, 'align',
+                lambda: self.align_pads_to_object(base, flat_jaw_anchor=False))
             result.grip_geometry = self._stage(
                 result, 'measure_grip_geometry', self.grip_geometry)
             self._log('measured grip geometry: %s'
