@@ -807,13 +807,12 @@ class PickAndPlaceSequencer(GraspSequencer):
                 break
             pads = self.pad_midpoint_world()
             goal = (pads[0] + delta[0], pads[1] + delta[1], pads[2])
-            self._stage(
-                result, 'carry_%d' % index,
-                lambda goal=goal: self._move_preserving_grip(
-                    goal,
-                    velocity_scaling=LIFT_VELOCITY_SCALING,
-                    acceleration_scaling=LIFT_ACCELERATION_SCALING))
-            after = self.object_world_point()
+            staged = self._carry_leg_once(result, index, goal, delta[0])
+            if staged is None:
+                self._log('carry stopped cleanly at local IK ceiling before '
+                          'lowering; continuing to measured lower and place')
+                break
+            after = (float(staged[0]), float(staged[1]), float(staged[2]))
             self._carry_history.append(
                 (index, tuple(float(value) for value in after)))
             new_residual = math.hypot(after[0] - target_xy[0],

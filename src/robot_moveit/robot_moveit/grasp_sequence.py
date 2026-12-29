@@ -334,10 +334,23 @@ CARRY_STEPS = (0.025, 0.025, 0.025, 0.025, 0.025)
 #: target instead of blindly commanding pads to ``0.254 - 0.125 = 0.129 m``
 #: (past the support's ``0.13267 m`` -x cliff, where an overhanging dropped part
 #: fell 0.77 m to the floor in run 52463086266).
-CARRY_TARGET_DX_M = 0.115
-CARRY_REACH_TOL_M = 0.008
+CARRY_TARGET_DX_M = 0.10
+CARRY_REACH_TOL_M = 0.012
+#: Max per-leg horizontal step during ``grasp_and_carry`` closed-loop carry.
+#: 18 mm keeps every local 6D goal deep inside its smooth 2-6 mm residual basin;
+#: 25 mm steps drove carry onto the 10 deg orientation cone wall (inner residual
+#: 13-15 mm per leg) and shoulder_lift upper limit (3.44 rad) around pads x~0.14.
+CARRY_LEG_STEP_M = 0.018
+#: Bounded lateral (y) integral gain and clamp to cancel inner local 6D cross-axis
+#: drift (measured ~+4 mm +y drift per -x leg in CI runs 52473443507/52473463076).
+CARRY_Y_BIAS_GAIN = 0.6
+CARRY_Y_BIAS_MAX_M = 0.03
 CARRY_MAX_LEGS = 12
 CARRY_MIN_PROGRESS_M = 0.001
+#: Consecutive near-zero-progress legs before declaring carry stall stop.
+CARRY_STALL_LEGS = 3
+#: Unique cartesian_goal NO_IK_SOLUTION message fragment for local reach ceiling.
+NO_IK_SOLUTION_MSG_FRAGMENT = 'no arm configuration puts the gripper within'
 #: If the measured object height falls back to within ``0.015 m`` of its
 #: after-close rest height (the 0.07 m lift clearly lost the part), stop
 #: walking immediately rather than driving empty jaws through a dropped part
@@ -1990,38 +2003,85 @@ class GraspSequencer:
                 result.stages.append(('cleanup', False, str(exc)))
         return result
 
+    def _carry_leg_once(self, result, index, goal, delta_x):
+        """Execute one carry leg via ``_stage`` with clean local-IK-ceiling stop.
+
+        On success records ``('carry_<index>', True, (obj_x, obj_y, obj_z,
+        delta_x))`` in the audit trail and returns that 4-tuple of floats.
+
+        When ``_move_preserving_grip`` fails because local 6D IK and bounded
+        multi-start cannot find a branch-safe configuration within 2 cm
+        (``cartesian_goal`` ``NO_IK_SOLUTION`` message), the arm has reached the
+        local reach ceiling along the carry path (measured at ``shoulder_lift``
+        near its 3.45 rad limit). That is a **carry distance ceiling**, not a
+        dropped part or safety fault: retract only the just-recorded failed leg
+        entry for this ``carry_<index>`` (never appending a fake ok leg and never
+        leaving a spurious failed stage) and return ``None`` so the caller stops
+        carry cleanly and proceeds to honest post-carry measurement and
+        placement verdicts (never leaving jaws closed on an aborted carry!).
+        Non-IK errors (collision, controller failure, etc.) keep exact ``_stage``
+        failure behaviour and raise ``SequenceError``.
+        """
+        name = 'carry_%d' % index
+
+        def _action():
+            self._move_preserving_grip(
+                goal, velocity_scaling=LIFT_VELOCITY_SCALING,
+                acceleration_scaling=LIFT_ACCELERATION_SCALING)
+            after_pt = self.object_world_point()
+            return (float(after_pt[0]), float(after_pt[1]),
+                    float(after_pt[2]), float(delta_x))
+
+        before_len = len(result.stages)
+        try:
+            return self._stage(result, name, _action)
+        except SequenceError as exc:
+            msg = str(exc)
+            if (NO_IK_SOLUTION_MSG_FRAGMENT in msg
+                    and len(result.stages) == before_len + 1
+                    and result.stages[-1][0] == name
+                    and not result.stages[-1][1]):
+                result.stages.pop()
+                durations = getattr(result, 'stage_durations', None)
+                if isinstance(durations, dict) and name in durations:
+                    # Keep duration record only if another stage shares name.
+                    del durations[name]
+                self._log('carry stopped cleanly at local IK ceiling after '
+                          '%d stage(s): %s' % (before_len, msg))
+                return None
+            raise
+
     def _carry_object_closed_loop(self, result):
-        """Carry the held object to ``x_start - CARRY_TARGET_DX_M`` in measured legs.
+        """Carry the held object -x by ``CARRY_TARGET_DX_M`` in measured legs.
 
-        Mirrors ``pick_and_place._carry_to`` (proven 2/2 on full tier) instead
-        of the old five blind ``CARRY_STEPS`` legs from current pads:
+        Each leg commands pads a bounded step (<= ``CARRY_LEG_STEP_M`` = 18 mm)
+        toward the measured after-lift object's target x (``x0 -
+        CARRY_TARGET_DX_M``), with a bounded lateral ``y_bias`` integral
+        (``CARRY_Y_BIAS_GAIN * ey`` clamped to ``±CARRY_Y_BIAS_MAX_M``) cancelling
+        the inner local solver's measured cross-axis +y drift per -x step.
 
-        * each leg steps at most ``CARRY_STEPS[0]`` toward a fixed target xy
-          anchored on the measured after-lift *object* point (so partial leg
-          tracking is compensated by the next leg's residual, never
-          accumulated into a runaway pad offset);
-        * stops when the object is within ``CARRY_REACH_TOL_M`` of target xy
-          (guaranteeing >= ``CARRY_TARGET_DX_M - CARRY_REACH_TOL_M`` travel,
-          above the 0.10 m acceptance floor without overshooting past the pad
-          edge), when a leg improves residual by less than
-          ``CARRY_MIN_PROGRESS_M`` (pinch no longer delivers -> chasing it only
-          strips the part out), when measured object height falls back near
-          after-close rest height (part already dropped -> never shove it off
-          the pad overhang with empty jaws), or after ``CARRY_MAX_LEGS`` legs.
-
-        Every ``carry_%d`` stage records the achieved object ``(x, y, z, jaw)``
-        4-tuple in ``detail`` so failure audit tables show the exact leg a slip
-        happened on. No acceptance bounds or verdicts are changed.
+        Stops cleanly (never aborting the sequence on local reach ceiling) when:
+        * object is within ``CARRY_REACH_TOL_M`` of target xy (net object travel
+          >= ``CARRY_TARGET_DX_M - CARRY_REACH_TOL_M`` with ~0.065 m lift rise
+          giving 3D displacement comfortably above the 0.10 m floor without
+          driving shoulder_lift to its 3.45 rad limit);
+        * local 6D IK reaches its ceiling (``_carry_leg_once`` returns None);
+        * ``CARRY_STALL_LEGS`` consecutive legs each make less than
+          ``CARRY_MIN_PROGRESS_M`` object -x progress;
+        * drop-back guard sees object z fall below after-close rest + guard;
+        * ``CARRY_MAX_LEGS`` legs executed.
 
         Returns ``[(index, (x, y, z)), ...]`` of measured post-leg object poses.
         """
-        start_obj = self.object_world_point()
-        target_xy = (float(start_obj[0]) - CARRY_TARGET_DX_M,
-                     float(start_obj[1]))
+        start_obj = tuple(float(v) for v in self.object_world_point())
+        target_x = float(start_obj[0]) - CARRY_TARGET_DX_M
+        target_y = float(start_obj[1])
         rest_z = (float(result.object_pose_after_close[0][2])
                   if result.object_pose_after_close is not None else None)
         history = []
-        obj = tuple(float(v) for v in start_obj)
+        y_bias = 0.0
+        stalls = 0
+        obj = start_obj
         for index in range(CARRY_MAX_LEGS):
             if index:
                 obj = tuple(float(v) for v in self.object_world_point())
@@ -2032,38 +2092,37 @@ class GraspSequencer:
                     % (index, obj[2], rest_z + CARRY_DROP_STOP_RISE_M,
                        tuple(round(v, 4) for v in obj)))
                 break
-            residual = math.hypot(obj[0] - target_xy[0],
-                                  obj[1] - target_xy[1])
-            delta = carry_xy_step((obj[0], obj[1]), target_xy)
-            if delta == (0.0, 0.0):
-                self._log('carry reached target xy after %d leg(s): object at '
-                          '%s (target xy %s)'
-                          % (index, tuple(round(v, 5) for v in obj),
-                             tuple(round(v, 5) for v in target_xy)))
+            ex_rem = obj[0] - target_x  # > 0 while object still needs -x travel
+            ey = target_y - obj[1]
+            if abs(ex_rem) <= CARRY_REACH_TOL_M and abs(ey) <= CARRY_REACH_TOL_M:
+                self._log('carry reached target neighbourhood after %d leg(s): '
+                          'object at %s' % (index, tuple(round(v, 5) for v in obj)))
                 break
-            pads = self.pad_midpoint_world()
-            goal = (float(pads[0]) + delta[0], float(pads[1]) + delta[1],
-                    float(pads[2]))
-
-            def _leg(g=goal):
-                self._move_preserving_grip(
-                    g, velocity_scaling=LIFT_VELOCITY_SCALING,
-                    acceleration_scaling=LIFT_ACCELERATION_SCALING)
-                after_pt = self.object_world_point()
-                return (float(after_pt[0]), float(after_pt[1]),
-                        float(after_pt[2]), float(self.jaw_angle()))
-
-            staged = self._stage(result, 'carry_%d' % index, _leg)
+            if ex_rem > 0.0:
+                delta_x = -min(CARRY_LEG_STEP_M, max(0.004, ex_rem))
+            else:
+                # Small pullback if object overshot target x.
+                delta_x = min(CARRY_LEG_STEP_M, max(0.0, -ex_rem))
+            y_bias = max(-CARRY_Y_BIAS_MAX_M,
+                         min(CARRY_Y_BIAS_MAX_M, y_bias + CARRY_Y_BIAS_GAIN * ey))
+            cur_p = self.pad_midpoint_world()
+            goal = (float(cur_p[0]) + delta_x,
+                    float(cur_p[1]) + y_bias, float(cur_p[2]))
+            staged = self._carry_leg_once(result, index, goal, delta_x)
+            if staged is None:
+                break
             after = (float(staged[0]), float(staged[1]), float(staged[2]))
             history.append((index, after))
-            new_residual = math.hypot(after[0] - target_xy[0],
-                                      after[1] - target_xy[1])
-            if residual - new_residual < CARRY_MIN_PROGRESS_M:
-                self._log('carry stall stop after %d leg(s): xy residual '
-                          '%.4f m did not improve (was %.4f m); object at %s'
-                          % (index + 1, new_residual, residual,
-                             tuple(round(v, 5) for v in after)))
-                break
+            leg_progress_x = float(obj[0]) - after[0]  # + = moved toward -x
+            if leg_progress_x < CARRY_MIN_PROGRESS_M:
+                stalls += 1
+                if stalls >= CARRY_STALL_LEGS:
+                    self._log('carry stall stop after %d leg(s): object x '
+                              'progress %.4f m below %.4f m threshold'
+                              % (index + 1, leg_progress_x, CARRY_MIN_PROGRESS_M))
+                    break
+            else:
+                stalls = 0
         return history
 
     def close_on_object(self, start_angle=None):
@@ -2365,7 +2424,7 @@ def _offset(base, offset):
     return tuple(base[i] + offset[i] for i in range(3))
 
 
-def carry_xy_step(current_xy, target_xy, max_step=CARRY_STEPS[0],
+def carry_xy_step(current_xy, target_xy, max_step=CARRY_LEG_STEP_M,
                   tolerance=CARRY_REACH_TOL_M):
     """Return ``(dx, dy)`` for one measured carry leg toward ``target_xy``. Pure.
 

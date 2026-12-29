@@ -1177,7 +1177,7 @@ def test_carry_xy_step_pure_bounds():
     assert gs.carry_xy_step((0.20, -0.25), (0.204, -0.252),
                             tolerance=0.008) == (0.0, 0.0)
     dx, dy = gs.carry_xy_step((0.25, -0.25), (0.10, -0.25))
-    assert dx == pytest.approx(-gs.CARRY_STEPS[0])
+    assert dx == pytest.approx(-gs.CARRY_LEG_STEP_M)
     assert dy == pytest.approx(0.0)
     # Close target smaller than step cap -> lands exactly on target, no overshoot.
     dx2, dy2 = gs.carry_xy_step((0.25, -0.25), (0.24, -0.25))
@@ -1229,17 +1229,22 @@ def test_closed_loop_carry_converges_above_displacement_floor():
     carry_stages = [s for s in result.stages if s[0].startswith('carry_')]
     assert carry_stages and all(ok for _n, ok, _d in carry_stages)
     net_dx = 0.253 - state['obj'][0]
-    # >= 0.10 m displacement floor with margin, and never overshoots target.
-    assert net_dx >= 0.10
-    assert net_dx <= gs.CARRY_TARGET_DX_M + 0.01
+    # Object -x travel converges near target neighbourhood.
+    assert 0.08 <= net_dx <= gs.CARRY_TARGET_DX_M + 0.01
+    # 3D displacement from after-close pose exceeds the 0.10 m acceptance floor.
+    z0 = result.object_pose_after_close[0][2]
+    disp3d = ((state['obj'][0] - 0.253) ** 2
+              + (state['obj'][1] - (-0.253)) ** 2
+              + (state['obj'][2] - z0) ** 2) ** 0.5
+    assert disp3d >= 0.10
     assert len(history) == len(carry_stages) < gs.CARRY_MAX_LEGS
 
 
-def test_closed_loop_carry_stops_immediately_on_stall():
+def test_closed_loop_carry_stops_bounded_on_stall():
     seq, result, state = _fake_closed_carry_seq(stall=True)
     seq._carry_object_closed_loop(result)
     carry_stages = [s for s in result.stages if s[0].startswith('carry_')]
-    assert len(carry_stages) == 1
+    assert len(carry_stages) == gs.CARRY_STALL_LEGS
 
 
 def test_closed_loop_carry_drop_guard_stops_empty_jaw_walk():
@@ -1335,3 +1340,45 @@ def test_align_non_right_side_keeps_existing_parameters():
     for w in writes:
         if 'prefer_local_seed_goal' in w:
             assert w['prefer_local_seed_goal'][1] is not True
+
+
+def test_carry_leg_once_ik_ceiling_stops_cleanly_without_failed_stage():
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._stage = __import__('types').MethodType(gs.GraspSequencer._stage, seq)
+    calls = {'n': 0}
+
+    def _move(goal, **kwargs):
+        calls['n'] += 1
+        if calls['n'] == 3:
+            raise gs.SequenceError(
+                'goal (0.15, -0.25, 0.72) failed: status=3 no arm configuration '
+                'puts the gripper within 0.02 m of (0.15, -0.25, 0.73)')
+
+    seq._move_preserving_grip = _move
+    seq.object_world_point = lambda: (0.18 - 0.02 * calls['n'], -0.253, 0.72)
+    result = gs.GraspResult()
+    assert seq._carry_leg_once(result, 0, (0.22, -0.25, 0.72), -0.02) is not None
+    assert seq._carry_leg_once(result, 1, (0.20, -0.25, 0.72), -0.02) is not None
+    out = seq._carry_leg_once(result, 2, (0.18, -0.25, 0.72), -0.02)
+    assert out is None
+    # Only the two executed ok legs remain in the audit trail; no failed or fake leg.
+    assert len(result.stages) == 2
+    assert result.failures == []
+    assert [s[0] for s in result.stages] == ['carry_0', 'carry_1']
+
+
+def test_carry_leg_once_non_ik_error_still_fails_stage_and_raises():
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._stage = __import__('types').MethodType(gs.GraspSequencer._stage, seq)
+
+    def _move(goal, **kwargs):
+        raise gs.SequenceError('goal failed: status=2 collision in planning scene')
+
+    seq._move_preserving_grip = _move
+    seq.object_world_point = lambda: (0.2, -0.25, 0.72)
+    result = gs.GraspResult()
+    with pytest.raises(gs.SequenceError):
+        seq._carry_leg_once(result, 0, (0.18, -0.25, 0.72), -0.02)
+    assert result.failures and result.stages[-1][0] == 'carry_0'

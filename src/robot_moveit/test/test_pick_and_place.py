@@ -1226,3 +1226,34 @@ def test_lower_xy_settle_collision_window_stops_cleanly_or_fails_closed():
     with pytest.raises(gs.SequenceError):
         seq2._settle_lower_xy(r2, target_xy, rest_z)
     assert r2.failures
+
+
+def test_carry_to_ik_ceiling_stops_cleanly_to_allow_lower_and_place():
+    """NO_IK_SOLUTION carry ceiling stops carry without aborting or failing stages."""
+    from types import MethodType
+
+    seq = object.__new__(pp.PickAndPlaceSequencer)
+    seq._log = lambda *args, **kwargs: None
+    seq._carry_history = []
+    state = {'x': 0.25, 'y': -0.25, 'calls': 0}
+
+    seq.pad_midpoint_world = lambda: (state['x'], state['y'], 0.72)
+    seq.object_world_point = lambda: (state['x'], state['y'], 0.72)
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+
+    def _move(goal, **kwargs):
+        state['calls'] += 1
+        if state['calls'] >= 3:
+            raise gs.SequenceError(
+                'goal (0.15, -0.25, 0.72) failed: status=3 no arm configuration '
+                'puts the gripper within 0.02 m of (0.15, -0.25, 0.73)')
+        state['x'] = goal[0]
+        return 'ok'
+
+    seq._move_preserving_grip = _move
+    result = pp.PickAndPlaceResult()
+    seq._carry_to(result, (0.15, -0.25))
+    assert state['calls'] == 3  # third call hit ceiling and broke cleanly
+    assert result.failures == []
+    assert [s[0] for s in result.stages] == ['carry_0', 'carry_1']
+    assert len(seq._carry_history) == 2
