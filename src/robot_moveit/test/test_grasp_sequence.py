@@ -266,9 +266,14 @@ def _grasp_log_evidence(observation):
     tokens = ('grip-preserving', 'seeded joint goal', 'local multi-start',
               'local branch', 'jaw close', 'alignment ', 'trace ', 'verdict ',
               'in collision', 'colliding', 'Invalid', 'aborted')
-    lines = [line for line in stack.logs.splitlines()
-             if any(token in line for token in tokens)]
-    return '[i155-grasp] filtered stack log tail:\n' + '\n'.join(lines[-70:])
+    crash_tokens = ('process has died', 'exit code', 'ERROR', 'FATAL',
+                    'bad_alloc', 'Traceback', 'terminate called', 'Killed')
+    all_lines = stack.logs.splitlines()
+    crash_lines = [line for line in all_lines
+                   if any(tok in line for tok in crash_tokens)]
+    lines = [line for line in all_lines if any(token in line for token in tokens)]
+    body = crash_lines[-20:] + lines[-45:]
+    return '[i155-grasp] filtered stack log tail:\n' + '\n'.join(body)
 
 
 @pytest.mark.nightly
@@ -1420,3 +1425,200 @@ def test_align_custom_hold_ref_joints_override_and_default_preserved():
     assert seq2._hold_ref_joints == list(gs.GRIP_REFERENCE_JOINTS)
     b2 = [w for _n, w in writes2 if 'orientation_hold_ref_joints' in w]
     assert b2[0]['orientation_hold_ref_joints'][1] == list(gs.GRIP_REFERENCE_JOINTS)
+
+
+def test_closed_loop_carry_retries_small_pure_x_on_single_ik_ceiling():
+    """One local IK ceiling miss retries smaller pure -x leg, not immediate stop."""
+    seq, result, state = _fake_closed_carry_seq(move_frac=1.0)
+    real_move = seq._move_preserving_grip
+    seen_goals = []
+    failures_left = {'n': 1}
+
+    def _move_with_one_ik_miss(goal, **kwargs):
+        seen_goals.append(tuple(goal))
+        if failures_left['n'] > 0 and len(seen_goals) >= 2:
+            failures_left['n'] -= 1
+            raise gs.SequenceError(
+                'goal failed: status=3 no arm configuration puts the gripper '
+                'within 0.02 m of target')
+        return real_move(goal, **kwargs)
+
+    seq._move_preserving_grip = _move_with_one_ik_miss
+    history = seq._carry_object_closed_loop(result)
+    # Carry continued after the single NO_IK ceiling leg instead of breaking:
+    assert failures_left['n'] == 0
+    assert len(history) >= 2
+    # Retry leg (immediately after first NO_IK attempt) was pure -x (dy == 0)
+    # and smaller step cap:
+    # seen_goals[0] normal leg 0, seen_goals[1] failed 18mm attempt,
+    # seen_goals[2] pure -x retry:
+    assert len(seen_goals) >= 3
+    # Carry stage names and history indices stay contiguous from 0:
+    carry_names = [s[0] for s in result.stages if s[0].startswith('carry_')]
+    assert carry_names == [f'carry_{i}' for i in range(len(carry_names))]
+    assert [h[0] for h in history] == list(range(len(history)))
+    assert all(ok for _n, ok, _d in result.stages)
+
+
+def test_closed_loop_carry_stops_after_bounded_consecutive_ik_ceilings():
+    """Persistent consecutive NO_IK ceilings stop cleanly within small budget."""
+    seq, result, _state = _fake_closed_carry_seq(move_frac=1.0)
+    calls = {'n': 0}
+
+    def _always_no_ik(goal, **kwargs):
+        calls['n'] += 1
+        raise gs.SequenceError(
+            'goal failed: status=3 no arm configuration puts the gripper within')
+
+    seq._move_preserving_grip = _always_no_ik
+    history = seq._carry_object_closed_loop(result)
+    # Exactly CARRY_IK_CEILING_STALL_LEGS failed attempts (retracted stages),
+    # zero failed stages left, no infinite loop:
+    assert calls['n'] == gs.CARRY_IK_CEILING_STALL_LEGS
+    assert history == []
+    assert result.stages == []
+    assert result.failures == []
+
+
+def test_closed_loop_carry_no_lateral_shear_on_natural_inward_arc():
+    """Rigid carry drifting +y with pads gets ~zero lateral goal correction."""
+    seq, result, state = _fake_closed_carry_seq(move_frac=1.0)
+    real_move = seq._move_preserving_grip
+    dy_cmds = []
+
+    def _move_with_inward_arc(goal, **kwargs):
+        py = state['pads'][1]
+        dy_cmds.append(goal[1] - py)
+        # Simulate arm's natural inward arc: object moves WITH pads +4 mm y/leg:
+        state['pads'][1] += 0.004
+        state['obj'][1] += 0.004
+        return real_move(goal, **kwargs)
+
+    seq._move_preserving_grip = _move_with_inward_arc
+    seq._carry_object_closed_loop(result)
+    ref = result.object_pose_after_close[0]
+    disp = math.dist(state['obj'], ref)
+    assert disp >= gs.MIN_PART_DISPLACEMENT_M, disp
+    # Relative obj-pads y offset never changed -> no y_bias shear commanded.
+    assert max(abs(dy) for dy in dy_cmds) < 1e-6, dy_cmds
+
+
+def test_closed_loop_carry_stops_on_first_ik_ceiling_once_floor_met():
+    """Once 3D displacement >= 0.10 m, first NO_IK stops without wall grinding."""
+    seq, result, state = _fake_closed_carry_seq(move_frac=1.0)
+    calls = {'n': 0, 'no_ik': 0}
+
+    def _move_to_wall_then_no_ik(goal, **kwargs):
+        calls['n'] += 1
+        if calls['n'] > 4:
+            calls['no_ik'] += 1
+            raise gs.SequenceError(
+                'goal failed: status=3 no arm configuration puts the gripper '
+                'within 0.02 m of target')
+        # 4 legs of 18 mm -x -> dx = 72 mm, dz from after-close = 70 mm ->
+        # 3D displacement sqrt(0.072^2 + 0.07^2) = 0.10045 m (>=0.10, <0.101 aim).
+        real = state['pads'][:]
+        state['pads'][0] = real[0] - 0.018
+        state['obj'][0] -= 0.018
+        return 'moved'
+
+    seq._move_preserving_grip = _move_to_wall_then_no_ik
+    seq._carry_object_closed_loop(result)
+    ref = result.object_pose_after_close[0]
+    disp = math.dist(state['obj'], ref)
+    assert disp >= gs.MIN_PART_DISPLACEMENT_M, disp
+    assert disp < gs.CARRY_DISP_AIM_M  # stopped on ceiling rule, not aim rule
+    assert calls['no_ik'] == 1, calls  # NO grinding retries once floor met
+    assert result.failures == []
+
+
+def test_close_slipped_past_contact_and_thin_axis_overtravel_window():
+    """Jaw closing past contact detects slip; overtravel keeps lift force."""
+    # Run 52613385022 squeeze-out: contact -0.0789 -> jaw closed to -0.0522.
+    assert gs._close_slipped_past_contact(-0.0789, -0.0522) is True
+    # Healthy press blocked by the part: held stays ~1 mrad near contact.
+    assert gs._close_slipped_past_contact(-0.0789, -0.0780) is False
+    # Closed on air is not a slip event.
+    assert gs._close_slipped_past_contact(None, 0.0) is False
+    # Proven lift-force overtravel must stay >= 0.04 rad (0.02 rad on head
+    # af3a30b failed lift in both nightlies 52619002181 / 52619010606).
+    assert gs.CLOSE_OVERTRAVEL_RAD >= 0.04
+    assert gs.CLOSE_SLIP_ESCAPE_RAD < gs.CLOSE_OVERTRAVEL_RAD
+
+
+def test_lift_slip_detected_on_jaw_closure_and_low_rise():
+    """Post-lift slip trigger fires on jaw past contact or low object rise."""
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    result = gs.GraspResult()
+    result.object_pose_after_close = (
+        (0.253, -0.253, 0.6527), (0.0, 0.0, 0.0, 1.0))
+
+    # Run 52623683571: jaw closed to -0.0583 vs contact -0.0785 during lift.
+    seq.contact_angle = -0.0785
+    seq.jaw_angle = lambda: -0.0583
+    seq.object_world_point = lambda: [0.253, -0.253, 0.715]
+    assert seq._lift_slip_detected(result) is True
+
+    # Healthy press: jaw stays near contact and object rose ~60 mm.
+    seq.contact_angle = -0.0813
+    seq.jaw_angle = lambda: -0.0769
+    seq.object_world_point = lambda: [0.253, -0.253, 0.713]
+    assert seq._lift_slip_detected(result) is False
+
+    # Part never rose (pads closed on air / slipped back to support).
+    seq.jaw_angle = lambda: -0.080
+    seq.object_world_point = lambda: [0.253, -0.253, 0.6527]
+    assert seq._lift_slip_detected(result) is True
+
+
+def test_recover_lift_slip_lowers_opens_realigns_and_recloses():
+    """Lift-slip recovery lowers to grasp height, opens, aligns, re-closes."""
+    from types import MethodType
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+    seq._spin = lambda s: None
+    state = {'pads_z': 0.735, 'jaws': [], 'align_calls': 0,
+             'closed': []}
+    seq.pad_midpoint_world = lambda: [0.253, -0.253, state['pads_z']]
+    seq.object_world_point = lambda: [0.253, -0.253, 0.700]
+    seq.set_jaw = lambda angle, repeat_s=0.0: state['jaws'].append(angle)
+    seq.grip_geometry = lambda: 'geom'
+
+    def _move(goal, **kwargs):
+        state['pads_z'] += goal[2] - state['pads_z']
+
+    seq._move_preserving_grip = _move
+
+    def _align(base_goal, flat_jaw_anchor=True):
+        state['align_calls'] += 1
+        return (0.252, -0.253, 0.667), [(0, 0.0)]
+
+    seq.align_pads_to_object = _align
+
+    def _measure_close():
+        state['closed'].append(True)
+        seq.contact_angle = -0.079
+        seq.contact_detected = True
+        seq.object_pose_after_close = (
+            (0.253, -0.253, 0.6527), (0.0, 0.0, 0.0, 1.0))
+        seq.relative_pose_after_close = None
+        return (0.165, 179.8)
+
+    seq._measure_close = _measure_close
+    result = gs.GraspResult()
+    result.object_pose_after_close = (
+        (0.253, -0.253, 0.6527), (0.0, 0.0, 0.0, 1.0))
+    base, origin = seq._recover_lift_slip(
+        result, (0.253, -0.253, 0.667), gs.GRASP_TARGET)
+    assert base == (0.252, -0.253, 0.667)
+    assert abs(origin[2] - 0.667) < 1e-6, origin
+    assert state['jaws'] == [gs.PRE_CLOSE_RAD]
+    assert state['align_calls'] == 1
+    assert state['closed'] == [True]
+    assert result.close == (-0.079, True)
+    names = [s[0] for s in result.stages]
+    assert 'lift_retry_lower_0' in names
+    assert 'lift_retry_align' in names
+    assert all(ok for _n, ok, _d in result.stages)

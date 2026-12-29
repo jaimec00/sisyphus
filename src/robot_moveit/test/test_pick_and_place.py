@@ -409,12 +409,19 @@ def observation(stack):
                            'close step', 'alignment ', 'settle'))]
         print('[i149-prc] stack log (filtered tail):\n'
               + '\n'.join(interesting[-200:]))
-    record['trace_lines'] = [
+    crash_lines = [
+        line.split('] ', 1)[-1].strip()[:170]
+        for line in lines
+        if any(tok in line for tok in (
+            'process has died', 'exit code', 'ERROR', 'FATAL', 'bad_alloc'))
+    ][-8:]
+    trace_rows = [
         line.split('] ', 1)[-1].strip()[:170]
         for line in lines
         if any(tok in line for tok in (
             'trace after_', 'jaw close:', 'measured grip geometry',
             'lower stop', 'pre-release object'))][-10:]
+    record['trace_lines'] = crash_lines + trace_rows
     return record
 
 

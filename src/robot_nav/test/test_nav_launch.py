@@ -160,3 +160,16 @@ def test_nav2_params_file_targets_the_holonomic_base():
             ['global_frame']) == 'map'
     assert (cfg['local_costmap']['local_costmap']['ros__parameters']
             ['global_frame']) == 'odom'
+
+
+def test_nav2_yaml_bt_action_timeouts_tolerate_cpu_stalls():
+    """bt_navigator default server/cancel ack timeouts exceed 20ms default."""
+    import yaml
+
+    path = os.path.join(
+        _install_share('robot_nav'), 'params', 'nav2.yaml')
+    with open(path, encoding='utf-8') as handle:
+        data = yaml.safe_load(handle)
+    bt = data['bt_navigator']['ros__parameters']
+    assert int(bt['default_server_timeout']) >= 1000
+    assert int(bt['default_cancel_timeout']) >= 1000

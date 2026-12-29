@@ -744,6 +744,31 @@ class PickAndPlaceSequencer(GraspSequencer):
                 acceleration_scaling=LIFT_ACCELERATION_SCALING)
             self._stage(result, 'trace_after_lift',
                         lambda: self._trace('after_lift'))
+            if self._lift_slip_detected(result):
+                self._log('lift slip detected on attempt 1; recovering once')
+                _, lift_origin = self._recover_lift_slip(
+                    result, lift_origin, GRASP_TARGET, flat_jaw_anchor=True)
+                self._verdict(
+                    result, 'jaws_stalled_on_part',
+                    lambda: (self.contact_angle, self.contact_detected),
+                    lambda value: (
+                        value[1] is not None,
+                        'jaw stalled at %.4f' % value[0]
+                        if value[1] is not None else
+                        'the jaw reached the commanded angle without stalling '
+                        '-- it closed on air (retry)'))
+                result.pad_bearing = self._verdict(
+                    result, 'pad_bearing',
+                    lambda: self.pad_bearing(result.grip_geometry),
+                    lambda value: (value[0], _describe(value)))
+                self._stage(result, 'settle', lambda: self._spin(
+                    PRE_LIFT_SETTLE_S))
+                self._lift_pads_by_height(
+                    result, LIFT_TARGET_RISE_M, lift_origin,
+                    velocity_scaling=LIFT_VELOCITY_SCALING,
+                    acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                self._stage(result, 'trace_after_lift',
+                            lambda: self._trace('after_lift'))
             self._carry_to(result, target_position[:2])
             self._stage(result, 'trace_after_carry',
                         lambda: self._trace('after_carry'))
