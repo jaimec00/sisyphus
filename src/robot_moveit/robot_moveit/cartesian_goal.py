@@ -317,6 +317,12 @@ DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD = 0.16
 #: solver (two-cone trade-off needs a few extra backtracks near cone boundary).
 DLS_LOCAL_6D_STALL_PATIENCE = 24
 
+#: Inner joint-bound margin (rad) for the local 6D solver. Exact URDF limits are
+#: forbidden: clamping local goals to exact min/max parks joints on the limit,
+#: sim settling droops epsilon past it, and MoveIt rejects the next leg's plan
+#: with START_STATE_INVALID (-26, contacts=0) -- measured #162 iter 9 lower_1.
+DLS_LOCAL_BOUND_MARGIN_RAD = 0.01
+
 #: Axis quality (worst requested axis cosine) a *seed* may have before it is
 #: refused. 0.85 is ~32 deg. A seed is the robot's real configuration -- read
 #: from ``/joint_states`` -- and the sim's position servos settle a few degrees
@@ -1228,8 +1234,13 @@ class CartesianGoalNode(Node):
                     else float(orientation_hold))
             w = float(weight_m_per_rad)
             count = len(names)
+            margin = float(DLS_LOCAL_BOUND_MARGIN_RAD)
+            eff_bounds = []
+            for low, high in bounds:
+                inset = min(margin, max(0.0, (high - low)) * 0.05)
+                eff_bounds.append((low + inset, high - inset))
             q = [min(max(float(value), low), high)
-                 for value, (low, high) in zip(seed, bounds)]
+                 for value, (low, high) in zip(seed, eff_bounds)]
             point, rot0 = _offset_point(q)
             seed_quaternion = _matrix_to_quaternion(rot0)
             ref_quat = (hold_reference_quaternion
@@ -1274,7 +1285,7 @@ class CartesianGoalNode(Node):
                     break
                 jacobian = np.zeros((aug_dim, count))
                 for column in range(count):
-                    low, high = bounds[column]
+                    low, high = eff_bounds[column]
                     delta = DLS_STEP_EPS_RAD
                     trial = list(q)
                     trial[column] += delta
@@ -1295,7 +1306,7 @@ class CartesianGoalNode(Node):
                     scale = 0.5 ** attempt
                     candidate = [min(max(q[i] + scale * float(step[i]), low),
                                      high)
-                                 for i, (low, high) in enumerate(bounds)]
+                                 for i, (low, high) in enumerate(eff_bounds)]
                     moved, rotation = _offset_point(candidate)
                     cand_aug = _aug(candidate)
                     cand_aug_norm = float(

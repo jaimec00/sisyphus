@@ -410,8 +410,10 @@ def test_quaternion_to_axis_angle_and_local_defaults_are_pure_and_tight():
         DEFAULT_GOAL_TOLERANCE_M,
         DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD,
         DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M,
+        DLS_LOCAL_BOUND_MARGIN_RAD,
         quaternion_to_axis_angle,
     )
+    assert 0.0 < DLS_LOCAL_BOUND_MARGIN_RAD < 0.05
     assert DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M == DEFAULT_GOAL_TOLERANCE_M
     assert DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M == pytest.approx(0.02)
     assert DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD > 0.0
