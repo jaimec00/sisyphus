@@ -972,12 +972,26 @@ class PickAndPlaceSequencer(GraspSequencer):
             dx, dy = xy_step(
                 (obj[0], obj[1]), target_xy, LOWER_XY_SETTLE_STEP_M, 0.0)
             goal = (pads[0] + dx, pads[1] + dy, pads[2])  # dz == 0.0 exact
-            self._stage(
-                result, 'lower_xy_%d' % settle_index,
-                lambda goal=goal: self._move_preserving_grip(
-                    goal,
-                    velocity_scaling=LIFT_VELOCITY_SCALING,
-                    acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            nudge_stopped = []
+
+            def _nudge(goal=goal, xy_err=xy_err, nudge_stopped=nudge_stopped):
+                try:
+                    return self._move_preserving_grip(
+                        goal,
+                        velocity_scaling=LIFT_VELOCITY_SCALING,
+                        acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                except SequenceError as exc:
+                    if 'start state in collision' not in str(exc) or xy_err > 0.020:
+                        raise
+                    nudge_stopped.append(xy_err)
+                    return None
+
+            self._stage(result, 'lower_xy_%d' % settle_index, _nudge)
+            if nudge_stopped:
+                self._log(
+                    'lower XY settle stopped at support collision margin '
+                    '(xy_err=%.4f m within 20 mm window)' % nudge_stopped[0])
+                break
             after = self.object_world_point()
             new_xy_err = math.hypot(
                 after[0] - target_xy[0], after[1] - target_xy[1])

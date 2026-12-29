@@ -172,6 +172,7 @@
       <axis xyz="0 -1 0"/>
       <limit lower="-2.1" upper="2.1"
              effort="${arm_joint_effort}" velocity="${arm_joint_velocity}"/>
+      <dynamics damping="${arm_shoulder_pan_damping}"/>
     </joint>
 
     <link name="${name}_shoulder_pitch_link">
@@ -197,6 +198,7 @@
       <axis xyz="-1 0 0"/>
       <limit lower="-0.1" upper="3.45"
              effort="${arm_joint_effort}" velocity="${arm_joint_velocity}"/>
+      <dynamics damping="${arm_shoulder_lift_damping}"/>
     </joint>
 
     <link name="${name}_upper_arm_link">
@@ -222,6 +224,7 @@
       <axis xyz="1 0 0"/>
       <limit lower="-0.2" upper="3.14159"
              effort="${arm_joint_effort}" velocity="${arm_joint_velocity}"/>
+      <dynamics damping="${arm_elbow_flex_damping}"/>
     </joint>
 
     <link name="${name}_lower_arm_link">
@@ -247,6 +250,7 @@
       <axis xyz="1 0 0"/>
       <limit lower="-1.8" upper="1.8"
              effort="${arm_joint_effort}" velocity="${arm_joint_velocity}"/>
+      <dynamics damping="${arm_wrist_flex_damping}"/>
     </joint>
 
     <link name="${name}_wrist_link">
@@ -274,6 +278,7 @@
       <axis xyz="0 -1 0"/>
       <limit lower="-3.14159" upper="3.14159"
              effort="${arm_joint_effort}" velocity="${arm_joint_velocity}"/>
+      <dynamics damping="${arm_wrist_roll_damping}"/>
     </joint>
 
     <link name="${name}_wrist_roll_link">
@@ -305,6 +310,21 @@
        ================================================================== -->
   <xacro:property name="arm_joint_effort" value="3.0"/>
   <xacro:property name="arm_joint_velocity" value="3.5"/>
+  <!-- Joint-level viscous damping (dof_damping) for the 5 arm revolute joints,
+       same mechanism and rationale as #156's gripper_joint_damping (R-M1):
+       arm joints run on pure P <position kp="100"> actuators with biasprm[2]==0
+       (no dampratio allowed or dfki reclassifies away from POSITION) and had
+       damping=0 -> undamped ~5-16 Hz oscillators under trajectory commands.
+       Undamped ringing vibrates a friction-pinched part out of the jaws (#162
+       measured lift drops and ~15.8 deg part tilt variance across runs).
+       Values sized near zeta ~0.4-0.7 at kp=100 including downstream link,
+       gripper and payload inertia, sized to damp oscillation without sluggish
+       tracking lag. -->
+  <xacro:property name="arm_shoulder_pan_damping" value="2.5"/>
+  <xacro:property name="arm_shoulder_lift_damping" value="2.5"/>
+  <xacro:property name="arm_elbow_flex_damping" value="1.5"/>
+  <xacro:property name="arm_wrist_flex_damping" value="0.8"/>
+  <xacro:property name="arm_wrist_roll_damping" value="0.5"/>
 
   <!-- ==================================================================
        Instantiations. Left at +shoulder_offset_y, right at -shoulder_offset_y,

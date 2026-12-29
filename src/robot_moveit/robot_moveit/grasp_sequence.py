@@ -2039,6 +2039,9 @@ class GraspSequencer:
                      _yaw_deg(base[1]),
                      jaw, _jaw_gap(jaw),
                      tuple(round(float(v), 4) for v in geometry.jaw_axis)))
+        summary = (round(float(offset[0]), 4), round(float(offset[1]), 4),
+                   round(float(offset[2]), 4), round(float(jaw), 4))
+        return summary
 
     def _measure_close(self):
         """Close the jaws, let the pinch settle, then measure (steps 4-5).

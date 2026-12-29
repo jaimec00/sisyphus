@@ -1199,3 +1199,30 @@ def test_lower_xy_settle_stall_and_height_guards_are_bounded():
     seq_h._move_preserving_grip = lambda goal, **kw: goals_h.append(tuple(goal))
     pp.PickAndPlaceSequencer._lower_to(seq_h, r_h, target_xy, floor_z, 0.64273)
     assert not any(s[0].startswith('lower_xy_') for s in r_h.stages)
+
+
+def test_lower_xy_settle_collision_window_stops_cleanly_or_fails_closed():
+    """Near-target support margin on settle stops cleanly; far one fails closed."""
+    target_xy = (0.150, -0.25578)
+    rest_z = 0.66773
+    exc = gs.SequenceError(
+        'goal (0.14, -0.25, 0.68) failed: status=2 plan rejected: '
+        'start state in collision (error_code=-10, contacts=0)')
+
+    seq1, _p1, _g1 = _lower_xy_fake((0.135, -0.255, rest_z))
+
+    def _raise_near(goal, **kw):
+        raise exc
+
+    seq1._move_preserving_grip = _raise_near
+    r1 = pp.PickAndPlaceResult()
+    seq1._settle_lower_xy(r1, target_xy, rest_z)
+    assert len(r1.stages) == 1 and r1.stages[0][0] == 'lower_xy_0'
+    assert r1.failures == []
+
+    seq2, _p2, _g2 = _lower_xy_fake((0.175, -0.255, rest_z))
+    seq2._move_preserving_grip = _raise_near
+    r2 = pp.PickAndPlaceResult()
+    with pytest.raises(gs.SequenceError):
+        seq2._settle_lower_xy(r2, target_xy, rest_z)
+    assert r2.failures

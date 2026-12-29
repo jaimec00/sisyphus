@@ -412,3 +412,29 @@ def test_gripper_pad_boxes_carry_explicit_rubber_contact():
                 model.geom_friction[shells[0]], (1.0, 0.4, 0.02), atol=1e-12)
             np.testing.assert_allclose(
                 model.geom_solref[shells[0]], (0.01, 1.0), atol=1e-12)
+
+
+def test_arm_joints_carry_joint_damping_in_derived_mjcf():
+    """Derived MJCF puts arm <dynamics damping> into dof_damping (#162).
+
+    Also asserts the actuator contract stays untouched: arm joints remain
+    POSITION actuators with biasprm[2] == 0 (no velocity bias / dampratio).
+    """
+    import pytest
+
+    model = load_mjcf_model()
+    expected = {
+        'shoulder_pan': 2.5,
+        'shoulder_lift': 2.5,
+        'elbow_flex': 1.5,
+        'wrist_flex': 0.8,
+        'wrist_roll': 0.5,
+    }
+    for suffix, want in expected.items():
+        for side in ('left', 'right'):
+            name = f'{side}_{suffix}'
+            dof = model.joint(name).dofadr[0]
+            assert model.dof_damping[dof] == pytest.approx(want, abs=1e-9)
+            actuator = model.actuator(name)
+            assert actuator.biasprm[2] == 0.0, (
+                f'{name} has velocity bias term (dampratio not allowed)')
