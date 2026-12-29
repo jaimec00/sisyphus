@@ -244,6 +244,7 @@ LOWER_XY_CORRECTION_M = 0.02
 #: further down around a supported part (measured: that slides the pads off the
 #: part and shoves it off the support pad).
 LOWER_MIN_PROGRESS_M = 0.0005
+LOWER_STALL_LEGS = 2
 
 #: Pre-release XY convergence band and bounds for the post-lower horizontal
 #: settle loop (#162 placement stability). Target x=0.150 lies only 17 mm inside
@@ -895,19 +896,34 @@ class PickAndPlaceSequencer(GraspSequencer):
         (6 mm) at constant pad height (zero downward push) so the part is never
         released perched on the support cliff edge; ``<1 mm`` gain stall stops it.
         """
-        rest_z = float(floor_z) - float(PLACE_CLEARANCE_M)
+        nominal_rest_z = float(floor_z) - float(PLACE_CLEARANCE_M)
+        # Physical rest centre measured pre-lift (object resting on real pad after
+        # close): TARGET_POSITION[2] sits ~15 mm above real pad rest centre
+        # (0.66773 vs measured 0.65267), so targeting nominal floor_z releases
+        # narrow-edge part from 16-30 mm hover and it topples 90 deg on impact.
+        # Lower down to measured pre-lift rest height + unchanged
+        # PLACE_CLEARANCE_M (0.001 m) instead. Fallback for tests/None unchanged.
+        rest_z = nominal_rest_z
+        obj_after_close = getattr(result, 'object_pose_after_close', None)
+        if obj_after_close is not None:
+            cand_rest = float(obj_after_close[0][2])
+            if math.isfinite(cand_rest) and 0.5 * nominal_rest_z < cand_rest <= nominal_rest_z:
+                rest_z = cand_rest
+        effective_floor_z = rest_z + float(PLACE_CLEARANCE_M)
+        lower_top = rest_z - float(REST_HALF_HEIGHT_M)
+        stalls = 0
         for index in range(LOWER_MAX_LEGS):
             obj = self.object_world_point()
             lowest = min(low for _, low in self._pad_lowest_corners())
-            delta = lower_step(obj[2], floor_z, LOWER_STEP_M,
+            delta = lower_step(obj[2], effective_floor_z, LOWER_STEP_M,
                                lowest_corner_z=lowest,
-                               support_top=support_top)
+                               support_top=lower_top)
             if delta <= 0.0:
-                early = (obj[2] - floor_z) > LOWER_MIN_STEP_M
+                early = (obj[2] - effective_floor_z) > LOWER_MIN_STEP_M
                 self._log('lower stop after %d leg(s): object z=%.5f (floor z '
                           '%.5f), fingertip lowest corner %.5f, support top '
                           '%.5f%s'
-                          % (index, obj[2], floor_z, lowest, support_top,
+                          % (index, obj[2], effective_floor_z, lowest, lower_top,
                              ' -- stopped early on fingertip clearance'
                              if early else ''))
                 break
@@ -966,12 +982,15 @@ class PickAndPlaceSequencer(GraspSequencer):
                 (index, tuple(float(value) for value in after), goal))
             progress = obj[2] - after[2]
             if progress < LOWER_MIN_PROGRESS_M:
-                self._log('lower stop after %d leg(s): object z=%.5f did not '
-                          'descend (was %.5f) -- it has reached the support; '
-                          'fingertip lowest corner %.5f, support top %.5f'
-                          % (index + 1, after[2], obj[2], lowest,
-                             support_top))
-                break
+                stalls += 1
+                if stalls >= LOWER_STALL_LEGS:
+                    self._log('lower stop after %d leg(s): object z=%.5f did '
+                              'not descend on %d consecutive legs -- treating '
+                              'as support contact (was %.5f)'
+                              % (index + 1, after[2], stalls, obj[2]))
+                    break
+            else:
+                stalls = 0
         else:
             self._log('lower stopped at %d legs' % LOWER_MAX_LEGS)
 

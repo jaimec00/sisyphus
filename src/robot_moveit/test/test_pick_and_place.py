@@ -1400,3 +1400,30 @@ def test_pick_and_place_sequence_calls_align_with_flat_jaw_anchor_false(monkeypa
     import inspect
     src = inspect.getsource(pp.PickAndPlaceSequencer.pick_and_place)
     assert 'flat_jaw_anchor=False' in src
+
+
+def test_lower_uses_measured_prelift_rest_height_for_floor_when_available():
+    """When object_pose_after_close is recorded, lower floor uses real rest + PLACE_CLEARANCE."""
+    seq, pos, goals = _lower_xy_fake((0.150, -0.25578, 0.66), track_fraction=1.0)
+
+    def _move_z_track(goal, **kw):
+        goals.append(tuple(goal))
+        pos[2] = goal[2] - (pos[2] + 0.03) + 0.0  # track vertical leg cleanly
+        # Keep pos[2] descending to commanded goal minus pad offset:
+        pos[2] = goal[2] - 0.03
+        pos[0] = goal[0]
+        pos[1] = goal[1]
+        return 'moved'
+    seq._move_preserving_grip = _move_z_track
+    result = pp.PickAndPlaceResult()
+    # Pre-lift measured physical rest centre on real pad = 0.65267:
+    result.object_pose_after_close = ((0.150, -0.25578, 0.65267), (0.0, 0.0, 0.0, 1.0))
+    target_xy = (0.150, -0.25578)
+    nominal_floor = 0.66773 + pp.PLACE_CLEARANCE_M
+    seq._lower_to(result, target_xy, nominal_floor, 0.64273)
+
+    # Effective target floor = 0.65267 + 0.001 = 0.65367 -> object lowered below 0.656 m
+    # (i.e. to ~1 mm above physical rest, NOT stopping high at nominal 0.66773!).
+    assert pos[2] < 0.656
+    assert pos[2] >= 0.65267 - 1e-6
+    assert result.failures == []
