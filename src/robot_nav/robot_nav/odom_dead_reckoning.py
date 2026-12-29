@@ -78,6 +78,8 @@ class DeadReckoner:
         self.y = 0.0
         self.yaw = 0.0
         self.total_distance = 0.0
+        #: Non-initial re-anchor count (diagnostic only; never changes math).
+        self.reanchor_count = 0
         self._prev_q = None
         self._prev_stamp = None
 
@@ -130,6 +132,7 @@ class DeadReckoner:
         dq = q - self._prev_q
         if (dt <= 0.0 or dt > self._max_dt_s
                 or np.any(np.abs(dq) > self._max_wheel_dq_rad)):
+            self.reanchor_count += 1
             self._prev_q, self._prev_stamp = q.copy(), stamp
             return (self.x, self.y, self.yaw)
 
