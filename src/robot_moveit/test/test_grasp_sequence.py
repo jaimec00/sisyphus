@@ -1533,17 +1533,14 @@ def test_closed_loop_carry_stops_on_first_ik_ceiling_once_floor_met():
 
 
 def test_close_slipped_past_contact_and_thin_axis_overtravel_window():
-    """Thin-axis press overtravel stays modest; jaw past contact detects slip."""
+    """Jaw closing past contact detects slip; overtravel keeps lift force."""
     # Run 52613385022 squeeze-out: contact -0.0789 -> jaw closed to -0.0522.
     assert gs._close_slipped_past_contact(-0.0789, -0.0522) is True
     # Healthy press blocked by the part: held stays ~1 mrad near contact.
     assert gs._close_slipped_past_contact(-0.0789, -0.0780) is False
     # Closed on air is not a slip event.
     assert gs._close_slipped_past_contact(None, 0.0) is False
-    # Overtravel on the 20 mm thin axis must stay a modest fraction of
-    # thickness (0.05 rad was ~10 mm inside a 20 mm remote = 50%).
-    gap_contact = gs._jaw_gap(-0.0789)
-    gap_target = gs._jaw_gap(
-        min(-0.0789 + gs.CLOSE_OVERTRAVEL_RAD, gs.CLOSE_MAX_CLOSE_RAD))
-    interference = gap_contact - gap_target
-    assert 0.001 < interference < 0.008, interference
+    # Proven lift-force overtravel must stay >= 0.04 rad (0.02 rad on head
+    # af3a30b failed lift in both nightlies 52619002181 / 52619010606).
+    assert gs.CLOSE_OVERTRAVEL_RAD >= 0.04
+    assert gs.CLOSE_SLIP_ESCAPE_RAD < gs.CLOSE_OVERTRAVEL_RAD

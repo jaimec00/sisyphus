@@ -442,16 +442,16 @@ CLOSE_TRACK_ERROR_RAD = 0.006
 #: sideways. That opposition is the signature of the soft pad/part contact the
 #: derived MJCF gives (``<default><geom solref="0.01 1.0">``): the pads answer
 #: extra jaw travel with penetration, not with squeezing, so the hold force
-#: cannot be set by the jaw angle. That 0.05 rad measurement was on the OLD
-#: 0.05 m face pinch. On the current 0.02 m thin-axis pinch (contact ~-0.079
-#: rad, ~19.5 mm pad gap), +0.05 rad commands the pads ~10 mm INSIDE the 20 mm
-#: remote (50% of its thickness): run 52613385022 showed the standing remote
-#: tilting/escaping during the press ramp (contact -0.0789, actual jaw closed
-#: to -0.0522 before lift, pads then rose empty). 0.02 rad commands ~4 mm
-#: interference (~20% of thickness, same relative severity as the old 50 mm
-#: grip) and ~20 N per pad (kp=100 N*m/rad over 0.0962 m lever -> ~1 kN/rad),
-#: below the 3 N*m actuator saturation (~31 N) and still >10x remote weight.
-CLOSE_OVERTRAVEL_RAD = 0.02
+#: cannot be set by the jaw angle. 0.05 rad is kept as the least-bad setting.
+#: Verified again on the current 0.02 m thin-axis pinch: reducing it to 0.02
+#: rad on PR #249 (head af3a30b) made BOTH nightlies 52619002181 and
+#: 52619010606 fail lift in every grasp module (remote never rose: rise
+#: -0.0002/-0.0004 m, displacement 0.005-0.007 m, pads slid up and closed to
+#: target) -- 0.05 rad is the minimum overtravel that carries the 20 mm
+#: remote's weight against the soft pad contact. Escapes DURING the press
+#: ramp are instead detected (see :func:`_close_slipped_past_contact`) and
+#: retried with one clean reopen + walk-in.
+CLOSE_OVERTRAVEL_RAD = 0.05
 
 #: Actual jaw closing further than ``contact + CLOSE_SLIP_ESCAPE_RAD`` during
 #: the press means the part tilted/escaped past the pads (2.4 mm geometric).
@@ -2326,6 +2326,8 @@ class GraspSequencer:
                 self._spin(CLOSE_STEP_SETTLE_S)
                 if self.jaw_angle() <= PRE_CLOSE_RAD + 0.03:
                     break
+            # Let the released remote settle upright/cool before re-closing.
+            self._spin(DWELL_S)
             angle_start = float(self.jaw_angle())
         self._trace('close')
         return target, contact, contact is not None
