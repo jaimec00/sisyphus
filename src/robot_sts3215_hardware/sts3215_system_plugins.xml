@@ -1,0 +1,12 @@
+<library path="sts3215_system_plugins">
+  <class
+      name="robot_sts3215_hardware/St3215System"
+      type="robot_sts3215_hardware::St3215System"
+      base_class_type="hardware_interface::SystemInterface">
+    <description>
+      Feetech STS3215 multi-bus ros2_control SystemInterface (#196): position,
+      velocity and STEP modes, state-only mimic mirrors (16 physical servos),
+      soft-limit clamping, monotonic watchdog and safe hold on activate/trip.
+    </description>
+  </class>
+</library>
