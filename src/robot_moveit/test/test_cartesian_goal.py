@@ -429,3 +429,72 @@ def test_quaternion_to_axis_angle_and_local_defaults_are_pure_and_tight():
     assert got_neg == pytest.approx(got, abs=1e-12)
     # Zero quaternion safe -> zero vector.
     assert quaternion_to_axis_angle((0.0, 0.0, 0.0, 0.0)) == (0.0, 0.0, 0.0)
+
+
+def test_select_local_branch_candidate_picks_smallest_excursion_not_grid_jump():
+    """Smallest-dq valid local step wins over larger-dq tighter-residual step."""
+    from robot_moveit.cartesian_goal import select_local_branch_candidate
+
+    seed = [0.0, 1.0, 1.5, -0.5, 0.2]
+    c1 = [0.05, 1.0, 1.5, -0.5, 0.2]      # dq 0.05, residual 0.018
+    c2 = [0.0, 1.0, 1.5, -0.5, 0.35]     # dq 0.15, residual 0.010
+    c3 = [0.0, 1.0, 1.5, -0.5, 1.5]      # dq 1.3 (> cap 0.8) -> ineligible
+    picked = select_local_branch_candidate(
+        [(c2, 0.010), (c3, 0.005), (c1, 0.018)],
+        seed, 0.02, 0.02, 0.8)
+    assert picked is not None
+    q_pick, d_pick, dq_pick = picked
+    assert q_pick == c1 and d_pick == 0.018
+    assert abs(dq_pick - 0.05) < 1e-12
+
+
+def test_select_local_branch_candidate_enforces_residual_and_excursion_caps():
+    """No candidate within caps returns None (never falls back to far grid)."""
+    from robot_moveit.cartesian_goal import select_local_branch_candidate
+
+    seed = [0.1, 1.0, 1.5, -0.5, 0.2]
+    # All residuals > 0.02 cap (0.021, 0.03) -> refused.
+    assert select_local_branch_candidate(
+        [([0.11, 1.0, 1.5, -0.5, 0.2], 0.021),
+         ([0.1, 1.0, 1.5, -0.5, 0.2], 0.03)],
+        seed, 0.02, 0.02, 0.8) is None
+    # Residual ok but excursion 0.81 > 0.8 cap -> refused.
+    assert select_local_branch_candidate(
+        [([0.91, 1.0, 1.5, -0.5, 0.2], 0.01)], seed, 0.02, 0.02, 0.8) is None
+    # Non-finite residuals refused.
+    assert select_local_branch_candidate(
+        [([0.1, 1.0, 1.5, -0.5, 0.2], float('nan')),
+         ([0.1, 1.0, 1.5, -0.5, 0.2], float('inf'))],
+        seed, 0.02, 0.02, 0.8) is None
+    # None-cap sanity constants stay as pinned:
+    from robot_moveit.cartesian_goal import (
+        DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M, MAX_LOCAL_FALLBACK_DQ_RAD)
+    assert DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M == pytest.approx(0.02)
+    assert MAX_LOCAL_FALLBACK_DQ_RAD == pytest.approx(0.8)
+
+
+def test_orientation_hold_float_epsilon_tiny_not_loosening_cone():
+    """Boundary tolerance absorbs float noise (<1e-9 rad) only."""
+    import math
+    from robot_moveit.cartesian_goal import (
+        DLS_HOLD_EPS_RAD, _within_orientation_hold)
+
+    assert 0.0 < DLS_HOLD_EPS_RAD < 1e-7
+
+    def z_rot(rad):
+        c, s = math.cos(rad), math.sin(rad)
+        return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+
+    hold = math.radians(5.0)
+    ref_q = (0.0, 0.0, 0.0, 1.0)
+    assert _within_orientation_hold(z_rot(hold), ref_q, hold, ref_q)
+    assert not _within_orientation_hold(
+        z_rot(hold + 1e-6), ref_q, hold, ref_q)
+
+
+def test_multi_start_dls_iteration_budget_bounded():
+    """Multi-start inner DLS iteration budget is bounded well below single-start."""
+    from robot_moveit.cartesian_goal import (
+        DLS_ITERATIONS, DLS_MULTI_START_ITERATIONS)
+    assert 10 <= DLS_MULTI_START_ITERATIONS <= 60
+    assert DLS_MULTI_START_ITERATIONS < DLS_ITERATIONS

@@ -179,7 +179,7 @@ def observation(stack):
     """
     sequencer = gs.GraspSequencer(stack._node, stack.spin_for, log=print)
     record = {'sequencer': sequencer, 'fixture': fixture_document(),
-              'world_path': stack._world_path}
+              'world_path': stack._world_path, 'stack': stack}
     ids_before = sequencer.wait_for_scene_object(gs.OBJECT_ID)
     assert ids_before is not None, (
         'the planning scene never received %r from the fixture; the world '
@@ -258,6 +258,19 @@ def test_sim_body_state_service_is_available(observation):
         % gs.SIM_GET_BODY_STATE)
 
 
+def _grasp_log_evidence(observation):
+    """Return filtered stack log tail for failure messages only (lazy)."""
+    stack = observation.get('stack')
+    if stack is None:
+        return '(stack logs unavailable)'
+    tokens = ('grip-preserving', 'seeded joint goal', 'local multi-start',
+              'local branch', 'jaw close', 'alignment ', 'trace ', 'verdict ',
+              'in collision', 'colliding', 'Invalid', 'aborted')
+    lines = [line for line in stack.logs.splitlines()
+             if any(token in line for token in tokens)]
+    return '[i155-grasp] filtered stack log tail:\n' + '\n'.join(lines[-70:])
+
+
 @pytest.mark.nightly
 def test_grasp_holds_through_lift_and_carry(observation):
     """Acceptance 1 + 2: the pinch holds and the object travels with the gripper.
@@ -280,7 +293,8 @@ def test_grasp_holds_through_lift_and_carry(observation):
     """
     result = observation['result']
     assert result.success, (
-        'the grasp sequence did not complete:\n%s' % _stage_report(result))
+        'the grasp sequence did not complete:\n%s\n%s'
+        % (_stage_report(result), _grasp_log_evidence(observation)))
 
     # The jaws must have *stalled on the object*: a close that never stalls
     # means the pads shut on air, and every later "the object tracked the
@@ -774,7 +788,7 @@ def test_clear_goal_constraints_restores_every_parameter_the_sequence_sets():
 
     ``set_goal_constraints`` tightens the axis gate and
     ``_move_preserving_grip``
-    raises the velocity/acceleration scaling to 1.0 (and sets the orientation
+    sets loaded-transport velocity/acceleration scaling (and sets the orientation
     hold and refine seed). ``clear_goal_constraints`` must put back *all* of
     them, including ``axis_min_dot`` and both scaling factors -- previously it
     left the next caller with the 0.95 gate and 1.0 scaling. The restored
@@ -1098,3 +1112,292 @@ def test_set_jaw_default_keeps_three_sample_spaced_publish():
 
     seq.set_jaw(-0.2)
     assert len(sent) == 3 and spins == [0.1, 0.1, 0.1]
+
+
+def test_loaded_transport_scaling_gentler_than_unloaded_default():
+    """Loaded transport scaling stays below the node's unloaded 0.5 defaults."""
+    assert 0.0 < gs.LIFT_VELOCITY_SCALING < gs.DEFAULT_VELOCITY_SCALING
+    assert 0.0 < gs.LIFT_ACCELERATION_SCALING < gs.DEFAULT_ACCELERATION_SCALING
+
+
+def test_move_preserving_grip_disables_uncompensated_base_retry():
+    """Loaded grip-preserving legs never ask for uncompensated base retry."""
+    from types import SimpleNamespace
+
+    seq = object.__new__(gs.GraspSequencer)
+    seq._hold_ref_joints = None
+    seq.achieved_arm_joints = lambda: [0.1, 1.0, 1.5, -0.5, 0.2]
+    seq._set_parameters = lambda *a, **k: None
+    seq._log = lambda *a, **k: None
+    calls = []
+
+    def _m2w(point, **kwargs):
+        calls.append((point, kwargs))
+        return SimpleNamespace(message='ok')
+
+    seq.move_to_world = _m2w
+    seq._move_preserving_grip((0.2, -0.25, 0.7))
+    assert len(calls) == 1
+    assert calls[0][1].get('allow_nominal_fallback') is False
+    assert seq._hold_ref_joints == [0.1, 1.0, 1.5, -0.5, 0.2]
+
+
+def test_move_to_world_nominal_retry_switch_exact():
+    """Disabled switch raises first failure without retry; default still retries."""
+    from types import SimpleNamespace
+
+    for allow, expect_ok in ((False, False), (True, True)):
+        seq = object.__new__(gs.GraspSequencer)
+        seq._log = lambda *a, **k: None
+        seq._goal_point = lambda wp: (float(wp[0]) + 0.05, float(wp[1]), float(wp[2]))
+        calls = []
+
+        def _move_to(pt, **kwargs):
+            calls.append(tuple(pt))
+            if len(calls) == 1:
+                raise gs.SequenceError('local branch miss')
+            return SimpleNamespace(message='ok-retry')
+
+        seq.move_to = _move_to
+        if allow:
+            out = seq.move_to_world(
+                (0.2, -0.2, 0.7), allow_nominal_fallback=allow)
+            assert out.message == 'ok-retry' and len(calls) == 2
+            assert calls[0] == (0.25, -0.2, 0.7)
+            assert calls[1] == (0.2, -0.2, 0.7)
+        else:
+            with pytest.raises(gs.SequenceError, match='local branch miss'):
+                seq.move_to_world(
+                    (0.2, -0.2, 0.7), allow_nominal_fallback=allow)
+            assert len(calls) == 1 and calls[0] == (0.25, -0.2, 0.7)
+
+
+def test_carry_xy_step_pure_bounds():
+    """carry_xy_step stops within tolerance, caps step and never overshoots."""
+    assert gs.carry_xy_step((0.20, -0.25), (0.204, -0.252),
+                            tolerance=0.008) == (0.0, 0.0)
+    dx, dy = gs.carry_xy_step((0.25, -0.25), (0.10, -0.25))
+    assert dx == pytest.approx(-gs.CARRY_LEG_STEP_M)
+    assert dy == pytest.approx(0.0)
+    # Within default tolerance band (0.01 m <= 0.012 m) helper stops at zero.
+    assert gs.carry_xy_step((0.25, -0.25), (0.24, -0.25)) == (0.0, 0.0)
+    # With explicit tighter tolerance and target smaller than step cap -> exact landing.
+    dx2, dy2 = gs.carry_xy_step((0.25, -0.25), (0.24, -0.25), tolerance=0.002)
+    assert (0.25 + dx2) == pytest.approx(0.24)
+    assert dy2 == pytest.approx(0.0)
+
+
+def _fake_closed_carry_seq(move_frac=1.0, drop_at_leg=None, stall=False,
+                           start=(0.253, -0.253, 0.722)):
+    from types import MethodType
+
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+    state = {'pads': list(start), 'obj': list(start),
+             'legs': 0, 'jaw': -0.080}
+    obj0 = list(start)
+
+    seq.pad_midpoint_world = lambda: list(state['pads'])
+    seq.object_world_point = lambda: list(state['obj'])
+    seq.jaw_angle = lambda: float(state['jaw'])
+
+    def _move(goal, **kwargs):
+        state['legs'] += 1
+        px, py, pz = state['pads']
+        if not stall:
+            nx = px + move_frac * (goal[0] - px)
+            ny = py + move_frac * (goal[1] - py)
+            nz = pz + move_frac * (goal[2] - pz)
+            ox = state['obj'][0] + (nx - px)
+            oy = state['obj'][1] + (ny - py)
+            oz = state['obj'][2] + (nz - pz)
+            state['pads'] = [nx, ny, nz]
+            state['obj'] = [ox, oy, oz]
+        if drop_at_leg is not None and state['legs'] == drop_at_leg:
+            state['obj'][2] = obj0[2] - 0.070  # back on support
+            state['jaw'] = -0.030
+
+    seq._move_preserving_grip = _move
+    result = gs.GraspResult()
+    result.object_pose_after_close = (
+        (0.253, -0.253, start[2] - 0.070), (0.0, 0.0, 0.0, 1.0))
+    return seq, result, state
+
+
+def test_closed_loop_carry_converges_above_displacement_floor():
+    seq, result, state = _fake_closed_carry_seq(move_frac=0.65)
+    history = seq._carry_object_closed_loop(result)
+    carry_stages = [s for s in result.stages if s[0].startswith('carry_')]
+    assert carry_stages and all(ok for _n, ok, _d in carry_stages)
+    net_dx = 0.253 - state['obj'][0]
+    # Object -x travel converges near target neighbourhood.
+    assert 0.08 <= net_dx <= gs.CARRY_TARGET_DX_M + 0.01
+    # 3D displacement from after-close pose exceeds the 0.10 m acceptance floor.
+    z0 = result.object_pose_after_close[0][2]
+    disp3d = ((state['obj'][0] - 0.253) ** 2
+              + (state['obj'][1] - (-0.253)) ** 2
+              + (state['obj'][2] - z0) ** 2) ** 0.5
+    assert disp3d >= 0.10
+    assert len(history) == len(carry_stages) < gs.CARRY_MAX_LEGS
+
+
+def test_closed_loop_carry_stops_bounded_on_stall():
+    seq, result, state = _fake_closed_carry_seq(stall=True)
+    seq._carry_object_closed_loop(result)
+    carry_stages = [s for s in result.stages if s[0].startswith('carry_')]
+    assert len(carry_stages) == gs.CARRY_STALL_LEGS
+
+
+def test_closed_loop_carry_drop_guard_stops_empty_jaw_walk():
+    seq, result, state = _fake_closed_carry_seq(move_frac=0.9, drop_at_leg=2)
+    seq._carry_object_closed_loop(result)
+    carry_stages = [s for s in result.stages if s[0].startswith('carry_')]
+    # Executed leg 0 and leg 1 (drop on leg 2 counting from 1); next iteration
+    # sees dropped object height and breaks BEFORE running another arm leg.
+    assert len(carry_stages) == 2
+    assert state['legs'] == 2
+    # Honest audit: sequence itself still leaves verdict judgement to
+    # _record_grasp_checks, which must fail this dropped carry.
+    result.object_pose_after_carry = (
+        tuple(state['obj']), (0.0, 0.0, 0.0, 1.0))
+    seq._record_grasp_checks(result)
+    verdicts = [s for s in result.stages if s[0] == 'part_followed']
+    assert verdicts and verdicts[-1][1] is False
+
+
+def _fake_flat_jaw_align_seq(side='right'):
+    from types import MethodType
+
+    seq = object.__new__(gs.GraspSequencer)
+    seq._side = side
+    seq._object_id = gs.OBJECT_ID
+    seq._log = lambda *a, **k: None
+    seq._hold_ref_joints = None
+    seq._spin = lambda s: None
+    seq._set_parameters = lambda node, values: seq_param_writes.append(
+        (node, dict(values)))
+    seq.set_refine_seed = MethodType(gs.GraspSequencer.set_refine_seed, seq)
+    seq._move_preserving_grip = MethodType(
+        gs.GraspSequencer._move_preserving_grip, seq)
+
+    state = {'pads': [0.260, -0.248, 0.668]}
+    target_obj = (0.253, -0.255, 0.6527)
+
+    def _move_to_world(pt, **kwargs):
+        from types import SimpleNamespace
+        # Simulate realistic local arm tracking toward the base-compensated goal.
+        for k in range(3):
+            state['pads'][k] += 0.85 * (pt[k] - state['pads'][k])
+        return SimpleNamespace(success=True, message='ok')
+
+    seq.move_to_world = _move_to_world
+    seq.pad_midpoint_world = lambda aim=None: list(state['pads'])
+    seq._sim_body_pose = lambda name: (
+        target_obj, (0.0, 0.0, 0.0, 1.0))
+    seq.base_world_pose = lambda: ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    seq.achieved_arm_joints = lambda: [0.2, 1.1, 2.0, -1.0, -0.02]
+    seq_param_writes = []
+    return seq, seq_param_writes
+
+
+def test_align_right_arm_uses_local_6d_flat_jaw_and_restores_params():
+    seq, writes = _fake_flat_jaw_align_seq(side='right')
+    goal, history = seq.align_pads_to_object(gs.GRASP_TARGET)
+    assert history and history[-1][1] <= gs.ALIGN_TOLERANCE_M
+    assert len(history) < gs.ALIGN_MAX_ITERATIONS
+    # Clean flat-jaw anchor retained for lift/carry _move_preserving_grip.
+    assert seq._hold_ref_joints == list(gs.GRIP_REFERENCE_JOINTS)
+
+    arm_writes = [w for n, w in writes if n == gs.CARTESIAN_GOAL_NODE]
+    first = arm_writes[0]
+    assert first['prefer_local_seed_goal'][1] is True
+    assert first['orientation_hold_rad'][1] == pytest.approx(
+        gs.GRIP_ORIENTATION_HOLD_RAD)
+    assert first['orientation_hold_ref_joints'][1] == list(
+        gs.GRIP_REFERENCE_JOINTS)
+    # Restored in finally after align completes (no leaked align-only hold).
+    last = arm_writes[-1]
+    assert last['prefer_local_seed_goal'][1] is False
+    assert last['orientation_hold_rad'][1] == 0.0
+    assert last['orientation_hold_ref_joints'][1] == []
+
+    # Subsequent _move_preserving_grip leg keeps the clean flat-jaw anchor.
+    seq._move_preserving_grip((0.23, -0.253, 0.70))
+    mpg_write = [w for n, w in writes if 'prefer_local_seed_goal' in w][-1]
+    assert mpg_write['prefer_local_seed_goal'][1] is True
+    assert mpg_write['orientation_hold_ref_joints'][1] == list(
+        gs.GRIP_REFERENCE_JOINTS)
+
+
+def test_align_non_right_side_keeps_existing_parameters():
+    from types import MethodType
+    seq, writes = _fake_flat_jaw_align_seq(side='left')
+    seq.set_goal_constraints = MethodType(gs.GraspSequencer.set_goal_constraints, seq)
+    seq.set_goal_constraints()
+    writes.clear()
+    seq.align_pads_to_object(gs.GRASP_TARGET)
+    # No align-start batch setting orientation_hold_ref_joints on non-right.
+    assert seq._hold_ref_joints is None
+    for w in writes:
+        if 'prefer_local_seed_goal' in w:
+            assert w['prefer_local_seed_goal'][1] is not True
+
+
+def test_carry_leg_once_ik_ceiling_stops_cleanly_without_failed_stage():
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._stage = __import__('types').MethodType(gs.GraspSequencer._stage, seq)
+    calls = {'n': 0}
+
+    def _move(goal, **kwargs):
+        calls['n'] += 1
+        if calls['n'] == 3:
+            raise gs.SequenceError(
+                'goal (0.15, -0.25, 0.72) failed: status=3 no arm configuration '
+                'puts the gripper within 0.02 m of (0.15, -0.25, 0.73)')
+
+    seq._move_preserving_grip = _move
+    seq.object_world_point = lambda: (0.18 - 0.02 * calls['n'], -0.253, 0.72)
+    result = gs.GraspResult()
+    assert seq._carry_leg_once(result, 0, (0.22, -0.25, 0.72), -0.02) is not None
+    assert seq._carry_leg_once(result, 1, (0.20, -0.25, 0.72), -0.02) is not None
+    out = seq._carry_leg_once(result, 2, (0.18, -0.25, 0.72), -0.02)
+    assert out is None
+    # Only the two executed ok legs remain in the audit trail; no failed or fake leg.
+    assert len(result.stages) == 2
+    assert result.failures == []
+    assert [s[0] for s in result.stages] == ['carry_0', 'carry_1']
+
+
+def test_carry_leg_once_non_ik_error_still_fails_stage_and_raises():
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._stage = __import__('types').MethodType(gs.GraspSequencer._stage, seq)
+
+    def _move(goal, **kwargs):
+        raise gs.SequenceError('goal failed: status=2 collision in planning scene')
+
+    seq._move_preserving_grip = _move
+    seq.object_world_point = lambda: (0.2, -0.25, 0.72)
+    result = gs.GraspResult()
+    with pytest.raises(gs.SequenceError):
+        seq._carry_leg_once(result, 0, (0.18, -0.25, 0.72), -0.02)
+    assert result.failures and result.stages[-1][0] == 'carry_0'
+
+
+def test_align_flat_jaw_anchor_false_opt_out_keeps_hold_ref_none():
+    """Opt-out runs original align and leaves _hold_ref_joints None for lift capture."""
+    seq, writes = _fake_flat_jaw_align_seq(side='right')
+    seq.set_goal_constraints = __import__('types').MethodType(
+        gs.GraspSequencer.set_goal_constraints, seq)
+    seq.set_goal_constraints()
+    assert seq._hold_ref_joints is None
+    writes.clear()
+    goal, history = seq.align_pads_to_object(gs.GRASP_TARGET, flat_jaw_anchor=False)
+    assert history and history[-1][1] <= gs.ALIGN_TOLERANCE_M
+    assert seq._hold_ref_joints is None
+    for _n, w in writes:
+        if 'orientation_hold_ref_joints' in w:
+            # Only refine_seed writes in loop; no flat-jaw hold ref batch set.
+            assert w['orientation_hold_ref_joints'][1] == []
