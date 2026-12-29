@@ -52,7 +52,7 @@ def test_mujoco_launch_declares_localization_arg_and_choices():
     choices_node = kw.get('choices')
     assert isinstance(choices_node, (ast.List, ast.Tuple))
     choices = [e.value for e in choices_node.elts if isinstance(e, ast.Constant)]
-    assert set(choices) == {'ground_truth', 'wheel_odom'}
+    assert set(choices) == {'ground_truth', 'wheel_odom', 'wheel_odom_ekf'}
 
 
 def test_mujoco_launch_forwards_localization_to_nav_include():
@@ -124,3 +124,27 @@ def test_wheel_odom_profile_propagates_to_nav_node_conditions():
                 in ('ground_truth_odom', 'wheel_odom')):
             states[action.node_executable] = bool(action.condition.evaluate(ctx))
     assert states == {'ground_truth_odom': False, 'wheel_odom': True}
+
+
+def test_wheel_odom_ekf_profile_propagates_to_nav_node_conditions():
+    from launch.launch_context import LaunchContext
+    from launch_ros.actions import Node
+    nav_path = _launch_path('robot_nav', 'nav.launch.py')
+    spec = importlib.util.spec_from_file_location('mujoco_nav_ekf_check', nav_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    desc = module.generate_launch_description()
+
+    ctx = LaunchContext()
+    ctx.launch_configurations['localization'] = 'wheel_odom_ekf'
+    states = {}
+    ekf_on = None
+    for action in desc.entities:
+        if (isinstance(action, Node) and action.node_executable
+                in ('ground_truth_odom', 'wheel_odom')):
+            states[action.node_executable] = bool(action.condition.evaluate(ctx))
+        if (isinstance(action, Node) and action.node_package == 'robot_localization'
+                and action.node_executable == 'ekf_node'):
+            ekf_on = bool(action.condition.evaluate(ctx))
+    assert states == {'ground_truth_odom': False, 'wheel_odom': True}
+    assert ekf_on is True

@@ -53,7 +53,8 @@ def test_localization_argument_declared_with_default_and_choices():
     assert len(args) == 1
     default_txt = ''.join(getattr(s, 'text', str(s)) for s in args[0].default_value)
     assert default_txt == 'ground_truth'
-    assert set(args[0].choices) == {'ground_truth', 'wheel_odom'}
+    assert set(args[0].choices) == {
+        'ground_truth', 'wheel_odom', 'wheel_odom_ekf'}
 
 
 def test_both_odometry_nodes_declared_with_exclusive_conditions():
@@ -68,6 +69,10 @@ def test_both_odometry_nodes_declared_with_exclusive_conditions():
     ctx_wheel = _context_with_localization('wheel_odom')
     assert bool(nodes['ground_truth_odom'].condition.evaluate(ctx_wheel)) is False
     assert bool(nodes['wheel_odom'].condition.evaluate(ctx_wheel)) is True
+
+    ctx_ekf = _context_with_localization('wheel_odom_ekf')
+    assert bool(nodes['ground_truth_odom'].condition.evaluate(ctx_ekf)) is False
+    assert bool(nodes['wheel_odom'].condition.evaluate(ctx_ekf)) is True
 
 
 def test_wheel_odom_node_declared_with_wheel_odom_name_and_executable():

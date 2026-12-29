@@ -21,6 +21,11 @@ Localization (PR1 / issue #121, #195 profile arg ``localization``):
   ``localization:=wheel_odom`` (#195). Integrates real wheel slip and never
   reads ground-truth body pose; ``ground_truth_odom`` is disabled in that
   profile so ``odom -> base_link`` has exactly one broadcaster.
+* ``ekf_filter_node`` (``robot_localization`` ``ekf_node``) -- selected by
+  ``localization:=wheel_odom_ekf``: ``wheel_odom`` runs with ``publish_tf``
+  false on ``/wheel_odom`` and EKF fuses planar wheel velocities (``vx``,
+  ``vy``, ``vyaw``) as the SOLE ``odom -> base_link`` TF owner and ``/odom``
+  publisher (remapped from ``odometry/filtered``). IMU-ready seam for E3.
 * ``map_node`` -- the lifecycle node that queries ``/world_query/get_world``,
   derives the grid, and publishes ``/map`` + the identity ``map -> odom``.
 * a **real Nav2 lifecycle node**, ``nav2_map_server``, brought ACTIVE by
@@ -64,6 +69,7 @@ from launch_ros.actions import LifecycleNode as RosLifecycleNode
 from launch_ros.actions import Node
 from launch_ros.event_handlers import OnStateTransition
 from launch_ros.events.lifecycle import ChangeState
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 from lifecycle_msgs.msg import Transition
 
@@ -178,20 +184,40 @@ def generate_launch_description():
             "'", localization, "' == 'ground_truth'"])),
         parameters=[nav_params, {'use_sim_time': use_sim_time}],
     )
+    # wheel_odom runs in BOTH wheel_odom (owns odom->base_link TF, publishes
+    # /odom directly) and wheel_odom_ekf (publish_tf=False, raw /wheel_odom feed
+    # into EKF; EKF alone owns odom->base_link TF and remapped /odom output).
+    # ground_truth_odom is disabled in both so odom->base_link always has
+    # exactly one broadcaster on the live graph.
     wheel_odom_node = Node(
         package='robot_nav',
         executable='wheel_odom',
         name='wheel_odom',
         output='screen',
         condition=IfCondition(PythonExpression([
-            "'", localization, "' == 'wheel_odom'"])),
+            "'", localization, "' == 'wheel_odom' or '",
+            localization, "' == 'wheel_odom_ekf'"])),
         parameters=[nav_params, {
             'use_sim_time': use_sim_time,
             'odom_frame': 'odom',
             'base_frame': 'base_link',
             'joint_state_topic': '/joint_states',
-            'odom_topic': '/odom',
+            'odom_topic': ParameterValue(PythonExpression([
+                "'/wheel_odom' if '", localization,
+                "' == 'wheel_odom_ekf' else '/odom'"]), value_type=str),
+            'publish_tf': ParameterValue(PythonExpression([
+                "'", localization, "' == 'wheel_odom'"]), value_type=bool),
         }],
+    )
+    ekf_node = Node(
+        package='robot_localization',
+        executable='ekf_node',
+        name='ekf_filter_node',
+        output='screen',
+        condition=IfCondition(PythonExpression([
+            "'", localization, "' == 'wheel_odom_ekf'"])),
+        parameters=[nav_params, {'use_sim_time': use_sim_time}],
+        remappings=[('/odometry/filtered', '/odom')],
     )
 
     map_node = RosLifecycleNode(
@@ -277,11 +303,12 @@ def generate_launch_description():
             description='Run against /clock (the sim bringup sets true).'),
         DeclareLaunchArgument(
             'localization', default_value='ground_truth',
-            choices=['ground_truth', 'wheel_odom'],
+            choices=['ground_truth', 'wheel_odom', 'wheel_odom_ekf'],
             description=(
                 'Odometry -> base_link source (#195): "ground_truth" (default, '
-                'sim ground truth, D36) or "wheel_odom" (non-ground-truth wheel '
-                'encoder dead reckoning from /joint_states).')),
+                'sim ground truth, D36), "wheel_odom" (non-ground-truth wheel '
+                'encoder dead reckoning from /joint_states) or "wheel_odom_ekf" '
+                '(robot_localization EKF on wheel_odom planar velocities).')),
         DeclareLaunchArgument(
             'world_service', default_value='/world_query/get_world',
             description='World query service the map is derived from.'),
@@ -290,6 +317,7 @@ def generate_launch_description():
             description='Live world-state file the demo PGM is rendered from.'),
         odom_node,
         wheel_odom_node,
+        ekf_node,
         map_node,
         omni_base_controller,
         semantic_nav,
