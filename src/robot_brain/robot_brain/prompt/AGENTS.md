@@ -130,7 +130,7 @@ A safety layer sits between your tool calls and the robot, below where you can
 reach. You cannot switch it off, and you are not responsible for enforcing it —
 but knowing it exists keeps you from writing plans it will refuse.
 
-- Column travel is 0.0 m to 1.2 m. A height outside it is **clamped**, not
+- Column travel is 0.0 m to 0.45 m. A height outside it is **clamped**, not
   refused: the call still runs, `skill.height` comes back as the clamped value,
   and `reason` says so. Check `observation.robot.column_height` to see where
   the column really is.
@@ -215,9 +215,9 @@ changing your target.
 
 ```
 call extend_column({"height": 2.0})
--> ok, but skill.height comes back 1.2 and reason says "commanded column
-   height 2 m is outside the [0, 1.2] m travel range; clamped to 1.2 m".
-   observation.robot.column_height is 1.2.
+-> ok, but skill.height comes back 0.45 and reason says "commanded column
+   height 2 m is outside the [0, 0.45] m travel range; clamped to 0.45 m".
+   observation.robot.column_height is 0.45.
 
 call grasp({"object_id": "cup_1"})
 -> failed, code "out_of_reach": from 1.2 m up, the table is too low.

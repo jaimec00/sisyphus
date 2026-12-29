@@ -182,9 +182,9 @@ async def test_an_in_range_command_passes_through_byte_identically(backend, refe
     invented, no field is touched, nothing is reworded.
     """
     async with connected(backend) as client:
-        result = payload(await client.call_tool('extend_column', {'height': 0.6}))
+        result = payload(await client.call_tool('extend_column', {'height': 0.3}))
 
-    assert result == reference.execute(ExtendColumn(0.6)).to_dict()
+    assert result == reference.execute(ExtendColumn(0.3)).to_dict()
     assert result['reason'] is None
 
 
@@ -211,7 +211,7 @@ async def test_a_clamped_command_the_backend_still_refuses_keeps_both_stories():
     world = MockWorld(
         locations={'dock': Pose.from_xyz(0.0, 0.0, 0.0)},
         start_location='dock',
-        robot=RobotModel(max_column_height=0.5),
+        robot=RobotModel(max_column_height=0.3),
     )
 
     async with connected(MockBackend(world)) as client:

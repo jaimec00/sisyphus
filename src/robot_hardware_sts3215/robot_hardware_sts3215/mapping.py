@@ -509,7 +509,7 @@ def default_robot_mapping() -> tuple[JointBusSpec, ...]:
                      hard_min=-10.0, hard_max=10.0, soft_min=-6.0, soft_max=6.0),
         JointBusSpec('column_lift', 'base_column', 34,
                      OperatingMode.STEP, 'prismatic',
-                     hard_min=0.0, hard_max=1.2, soft_min=0.005, soft_max=1.195),
+                     hard_min=0.0, hard_max=0.45, soft_min=0.005, soft_max=0.445),
     ]
     for side, bus, base_id in (('left', 'left_arm', 11), ('right', 'right_arm', 21)):
         for suffix, offset, lower, upper in _ARM_JOINT_TABLE:

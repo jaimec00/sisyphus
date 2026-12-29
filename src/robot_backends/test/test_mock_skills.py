@@ -231,12 +231,12 @@ def test_extend_column_sets_the_height_and_lifts_the_arms(backend):
     before = backend.get_observation()
     gripper_before = before.robot.gripper(Side.LEFT)
 
-    result = backend.execute(ExtendColumn(0.9))
+    result = backend.execute(ExtendColumn(0.4))
 
     assert result.status is SkillStatus.OK
     robot = result.observation.robot
-    assert robot.column_height == 0.9
-    rise = 0.9 - before.robot.column_height
+    assert robot.column_height == 0.4
+    rise = 0.4 - before.robot.column_height
     assert robot.gripper(Side.LEFT).pose.position.z == pytest.approx(
         gripper_before.pose.position.z + rise)
     assert result.observation.find_object('mug_1').pose == robot.gripper(Side.LEFT).pose
@@ -342,7 +342,7 @@ def test_every_result_carries_the_skill_and_a_fresh_observation(backend):
     """Closed loop: no skill result ever needs a follow-up query."""
     skills = (
         NavigateTo('kitchen'),
-        ExtendColumn(0.5),
+        ExtendColumn(0.3),
         Grasp('mug_1'),
         CloseGripper(Side.RIGHT),
         OpenGripper(Side.RIGHT),

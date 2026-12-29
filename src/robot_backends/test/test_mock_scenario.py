@@ -96,7 +96,7 @@ def test_scenario_survives_a_json_round_trip_at_every_step(backend):
 def test_reset_restores_the_seed_world(backend):
     """reset() undoes an arbitrary amount of history, exactly."""
     initial = snapshot(backend)
-    for skill in (*SCENARIO, ExtendColumn(1.1)):
+    for skill in (*SCENARIO, ExtendColumn(0.4)):
         backend.execute(skill)
     assert snapshot(backend) != initial
 
@@ -109,7 +109,7 @@ def test_reset_restores_the_seed_world(backend):
 def test_two_backends_are_bit_identical_given_the_same_skills():
     """Determinism: no clock, no RNG, so runs are reproducible."""
     first, second = MockBackend(), MockBackend()
-    for skill in (*SCENARIO, ExtendColumn(0.8), Grasp('book_1')):
+    for skill in (*SCENARIO, ExtendColumn(0.35), Grasp('book_1')):
         result_a = first.execute(skill)
         result_b = second.execute(skill)
         assert result_a.to_dict() == result_b.to_dict()

@@ -54,7 +54,7 @@ EXAMPLE_SKILLS: Mapping[str, Skill] = MappingProxyType({
     MoveGripper.name: MoveGripper(Side.LEFT, Pose.from_xyz(0.4, 0.2, 0.9)),
     Grasp.name: Grasp('mug_1'),
     Place.name: Place(Pose.from_xyz(0.4, 0.2, 0.9)),
-    ExtendColumn.name: ExtendColumn(0.5),
+    ExtendColumn.name: ExtendColumn(0.3),
     OpenGripper.name: OpenGripper(Side.RIGHT),
     CloseGripper.name: CloseGripper(Side.RIGHT),
 })

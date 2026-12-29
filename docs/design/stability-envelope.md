@@ -9,6 +9,12 @@ pre-existing flaky `pick_and_place` failures on unmodified `main` grasp code,
 tracked in #162). Nothing on this page replaces physical bench
 verification before hardware purchase.
 
+> **Travel reconciliation note (#185):** sweep tables below were originally
+> measured with model travel `0.0–1.20 m` (column literals `0.3/0.6/1.2`).
+> Issue #185 reconciles model travel to `0.00–0.45 m` on the BOM 600 mm rail
+> and updates the test column tuples to span `0.0–0.45 m` with identical
+> bounds; run IDs above cite the pre-reconciliation green runs.
+
 ## What CI asserts (hard pass/fail bounds, not report-only)
 
 Every tested cell runs on the in-process MuJoCo model with a static floor

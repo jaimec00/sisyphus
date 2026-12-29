@@ -158,10 +158,10 @@ def test_column_servo_holds_seed_height_across_steps(backend, document):
         document.start_column_height, abs=_POSE_TOLERANCE)
 
     # An in-range extend re-commits the servo to the new height (same guard).
-    result = backend.execute(ExtendColumn(0.9))
+    result = backend.execute(ExtendColumn(0.4))
     assert result.status is SkillStatus.OK
-    assert result.observation.robot.column_height == pytest.approx(0.9)
-    assert backend._data.ctrl[backend._column_ctrl] == pytest.approx(0.9)
+    assert result.observation.robot.column_height == pytest.approx(0.4)
+    assert backend._data.ctrl[backend._column_ctrl] == pytest.approx(0.4)
 
 
 def test_gripper_shape_matches_mock_reset(backend):
@@ -298,7 +298,7 @@ def test_navigate_to_back_home_then_extend_is_clean(backend, document):
 @pytest.mark.parametrize('height,expected', [
     (0.3, 0.3),
     (0.0, 0.0),  # min
-    (1.2, 1.2),  # max
+    (0.45, 0.45),  # max
 ])
 def test_extend_column_in_range_is_ok(backend, height, expected):
     """In-range heights extend the column and read back the set value (R2)."""
@@ -314,14 +314,14 @@ def test_extend_column_in_range_is_ok(backend, height, expected):
         expected)
 
 
-@pytest.mark.parametrize('height', [2.0, -0.5, 1.21, -0.001])
+@pytest.mark.parametrize('height', [2.0, -0.5, 0.451, -0.001])
 def test_extend_column_out_of_range_is_refused(backend, height):
     """Out-of-range heights are refused (never clamped): sim left unchanged (R2).
 
-    The safety layer clamped a command to <=1.2 before the backend sees it; the
-    backend's OUT_OF_RANGE is defense-in-depth.  Crucially this validates the
-    /reading/ of the column from the model agrees with reachable travel, so a
-    future column that cannot actually reach 1.2 does not silently pretend to.
+    The safety layer clamped a command to <=0.45 before the backend sees it;
+    the backend's OUT_OF_RANGE is defense-in-depth. Crucially this validates
+    the reading of the column from the model agrees with reachable travel, so
+    a future column that cannot actually reach 0.45 does not pretend to.
     """
     backend.reset()
     before = backend.get_observation()
@@ -347,9 +347,9 @@ def test_extend_column_low_then_high(backend, document):
     low = backend.execute(ExtendColumn(0.0))
     assert low.status is SkillStatus.OK
     assert low.observation.robot.column_height == pytest.approx(0.0)
-    high = backend.execute(ExtendColumn(1.2))
+    high = backend.execute(ExtendColumn(0.45))
     assert high.status is SkillStatus.OK
-    assert high.observation.robot.column_height == pytest.approx(1.2)
+    assert high.observation.robot.column_height == pytest.approx(0.45)
     assert_pose_close(low.observation.robot.pose,
                       document.locations['table'], tolerance=_POSE_TOLERANCE)
 
