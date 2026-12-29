@@ -58,6 +58,10 @@ STATUS_SUCCEEDED = 4
 #: Exact joint order of arm_gripper_position_controller in controllers.yaml.
 GRIPPER_GROUP_JOINTS = ('column_lift', 'left_gripper', 'right_gripper')
 
+#: Measured jaw angle at or below which an open command is verified (rad).
+#: Open target is -1.5 rad; -1.2 matches placement acceptance ('need <= -1.20').
+JAW_OPEN_VERIFIED_RAD = -1.2
+
 
 def to_ros_pose(pose) -> RosPose:
     """Convert ``robot_skills.Pose`` (or 7-tuple) to ``geometry_msgs/Pose``."""
@@ -90,7 +94,8 @@ class Ros2Gateway:
                  world_service: str = '/world_query/get_world',
                  gripper_command_topic: str = '/arm_gripper_position_controller/commands',
                  cmd_vel_topic: str = '/cmd_vel',
-                 server_wait_s: float = 10.0) -> None:
+                 server_wait_s: float = 10.0,
+                 jaw_open_threshold_rad: float = -0.8) -> None:
         """Create cached service/action clients and command publishers."""
         self._node = node
         self._joints = joint_states_provider
@@ -98,6 +103,9 @@ class Ros2Gateway:
         self._sleep = sleep_fn
         self._mono = monotonic
         self._server_wait_s = float(server_wait_s)
+        if not math.isfinite(float(jaw_open_threshold_rad)):
+            raise ValueError('jaw_open_threshold_rad must be finite')
+        self._jaw_open_threshold_rad = float(jaw_open_threshold_rad)
 
         self._nav_client = action_client_factory(NavigateToLocation, navigate_action)
         self._cart_client = client_factory(CartesianGoal, cartesian_service)
@@ -251,23 +259,53 @@ class Ros2Gateway:
             self._grip_pub.publish(msg)
 
     def set_gripper(self, side_value: str, open_bool: bool, timeout_s: float):
-        """Command one gripper open/closed while holding column and other jaw.
+        """Command gripper and poll ``/joint_states`` until verified or timeout.
 
-        Holds ``column_lift`` and the untouched gripper at their **measured**
-        positions read from ``/joint_states``. Open target is `-1.5` rad and
-        close target is `0.0` rad (matching URDF gripper range and grasp_stack
-        `OPEN_ANGLE`/closed convention).
+        Holds ``column_lift`` and the other jaw at their initial measured
+        positions on every publish (constant command triple, never ratcheting
+        setpoints to sagging telemetry) and repeats the non-latched publish
+        each poll step. Reports ``ok=True`` only when the measured jaw angle
+        satisfies the matching ``client_core`` state rule:
+        - open: ``jaw <= -1.2`` rad (strictly open, also inside open state);
+        - closed: ``jaw > jaw_open_threshold_rad`` (default ``-0.8`` rad, the
+          exact threshold ``client_core`` uses to classify ``GripperState``).
+
+        Never returns success from a fixed sleep alone.
         """
+        if side_value not in ('left', 'right'):
+            return False, f'unknown gripper side {side_value!r}'
         col, left_j, right_j = self._measured_column_and_jaws()
         target = -1.5 if open_bool else 0.0
+        jkey = 'left_gripper' if side_value == 'left' else 'right_gripper'
         if side_value == 'left':
-            self._publish_grip_group(col, target, right_j)
-        elif side_value == 'right':
-            self._publish_grip_group(col, left_j, target)
+            cmd = (col, target, right_j)
         else:
-            return False, f'unknown gripper side {side_value!r}'
-        self._sleep(min(0.1, max(0.0, float(timeout_s))))
-        return True, f'{side_value} gripper commanded {"open" if open_bool else "closed"}'
+            cmd = (col, left_j, target)
+
+        deadline = self._mono() + max(0.0, float(timeout_s))
+        last_jaw = None
+        while True:
+            self._publish_grip_group(cmd[0], cmd[1], cmd[2])
+            joints = dict(self._joints())
+            jaw = joints.get(jkey)
+            if jaw is not None and math.isfinite(float(jaw)):
+                last_jaw = float(jaw)
+                reached = (last_jaw <= JAW_OPEN_VERIFIED_RAD if open_bool
+                           else last_jaw > self._jaw_open_threshold_rad)
+                if reached:
+                    return True, (
+                        f'{side_value} gripper verified '
+                        f'{"open" if open_bool else "closed"} at {last_jaw:.4f} rad')
+            remaining = deadline - self._mono()
+            if remaining <= 0.0:
+                break
+            self._spin_for(min(0.1, remaining))
+
+        seen = f'{last_jaw:.4f}' if last_jaw is not None else 'unavailable'
+        return False, (
+            f'{side_value} gripper not verified '
+            f'{"open" if open_bool else "closed"} within {float(timeout_s):.2f}s '
+            f'(measured {jkey}={seen} rad)')
 
     def extend_column(self, height_m: float, timeout_s: float):
         """Command `column_lift` position and poll `/joint_states` until reached.

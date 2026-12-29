@@ -8,6 +8,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 from robot_moveit_ros_interfaces.action import PickAndPlace
 from robot_moveit_ros_interfaces.srv import CartesianGoal
 from robot_nav_interfaces.action import NavigateToLocation
@@ -260,17 +261,39 @@ def test_cartesian_service_timeout_cancels_future_and_returns_false():
 
 def test_set_gripper_preserves_measured_column_and_other_jaw_order():
     gw, env = _build_env()
+    # Simulate jaw tracking the last published command triple at 2 rad/s.
+
+    def _track_jaws(sec):
+        pub = env['pubs']['/arm_gripper_position_controller/commands']
+        if pub.published:
+            _c, lt, rt = pub.published[-1].data
+            for key, tgt in (('left_gripper', lt), ('right_gripper', rt)):
+                cur = env['joints'][key]
+                delta = tgt - cur
+                step = max(-2.0 * sec, min(2.0 * sec, delta))
+                env['joints'][key] = cur + step
+        env['clock'].sleep(sec)
+
+    gw._spin_once = _track_jaws
     ok, _ = gw.set_gripper('right', True, 1.0)
     assert ok is True
     pub = env['pubs']['/arm_gripper_position_controller/commands']
-    assert len(pub.published) == 3  # repeated publish for non-latched group ctrl
-    msg = pub.published[-1]
-    assert isinstance(msg, Float64MultiArray)
+    assert len(pub.published) > 3  # repeated publish while polling for arrival
+    first = pub.published[0]
+    assert isinstance(first, Float64MultiArray)
     # controllers.yaml order: [column_lift, left_gripper, right_gripper]
-    assert list(msg.data) == [0.30, -1.4, -1.5]
+    assert list(first.data) == [0.30, -1.4, -1.5]
+    assert all(list(m.data) == [0.30, -1.4, -1.5] for m in pub.published)
 
-    gw.set_gripper('left', False, 1.0)
-    assert list(pub.published[-1].data) == [0.30, 0.0, -0.3]
+    n_before = len(pub.published)
+    ok2, msg2 = gw.set_gripper('left', False, 1.0)
+    assert ok2 is True and 'verified closed' in msg2
+    # Right jaw is now measured at its open angle (~-1.5); column & target exact.
+    assert all(m.data[0] == 0.30 and m.data[1] == 0.0
+               for m in pub.published[n_before:])
+    right_measured = env['joints']['right_gripper']
+    assert all(m.data[2] == pytest.approx(right_measured, abs=1e-6)
+               for m in pub.published[n_before:])
 
 
 def test_set_gripper_unknown_side_refused_without_publish():
@@ -278,6 +301,47 @@ def test_set_gripper_unknown_side_refused_without_publish():
     ok, reason = gw.set_gripper('middle', True, 1.0)
     assert ok is False and 'middle' in reason
     assert env['pubs']['/arm_gripper_position_controller/commands'].published == []
+
+
+def test_set_gripper_open_times_out_when_jaw_never_moves():
+    gw, env = _build_env()  # default spin only advances virtual clock; jaw static
+    t0 = env['clock'].mono()
+    ok, reason = gw.set_gripper('right', True, 2.0)
+    assert ok is False
+    assert 'not verified open' in reason and 'right_gripper' in reason
+    # Ran full 2.0 s budget (did NOT return fake success at 0.1 s sleep).
+    assert env['clock'].mono() - t0 == pytest.approx(2.0, abs=1e-6)
+    pub = env['pubs']['/arm_gripper_position_controller/commands']
+    assert all(list(m.data) == [0.30, -1.4, -1.5] for m in pub.published)
+
+
+def test_set_gripper_close_verifies_measured_threshold_and_immediate_when_already():
+    gw, env = _build_env()
+    env['joints']['left_gripper'] = -1.4
+
+    def _close_step(sec):
+        env['joints']['left_gripper'] = min(0.0, env['joints']['left_gripper'] + 0.5 * sec)
+        env['clock'].sleep(sec)
+
+    gw._spin_once = _close_step
+    ok, reason = gw.set_gripper('left', False, 10.0)
+    assert ok is True and 'verified closed at' in reason
+    assert env['joints']['left_gripper'] > -0.8
+    assert env['clock'].mono() < 1.0  # done quickly, far before 10 s timeout
+
+    # Already-open left jaw (-1.45) short-circuits on first check with zero spins.
+    env['joints']['left_gripper'] = -1.45
+    t_before = env['clock'].mono()
+    ok_open, reason_open = gw.set_gripper('left', True, 15.0)
+    assert ok_open is True and 'verified open' in reason_open
+    assert env['clock'].mono() == t_before
+
+
+def test_set_gripper_zero_timeout_checks_once_and_never_hangs():
+    gw, env = _build_env()
+    t0 = env['clock'].mono()
+    ok, _ = gw.set_gripper('right', True, 0.0)
+    assert ok is False and env['clock'].mono() == t0
 
 
 def test_extend_column_success_only_on_measured_reach_and_holds_jaws():
