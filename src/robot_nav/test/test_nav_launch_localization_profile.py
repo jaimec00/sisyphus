@@ -70,10 +70,25 @@ def test_both_odometry_nodes_declared_with_exclusive_conditions():
     assert bool(nodes['wheel_odom'].condition.evaluate(ctx_wheel)) is True
 
 
-def test_wheel_odom_node_name_matches_node_name_and_wheel_only_executable():
+def test_wheel_odom_node_declared_with_wheel_odom_name_and_executable():
+    # Note: launch_ros Node.node_name raises RuntimeError before action
+    # execution; read the literal name= kw from the installed launch AST.
+    import ast
+    path = os.path.join(
+        get_package_share_directory('robot_nav'), 'launch', 'nav.launch.py')
+    tree = ast.parse(open(path, encoding='utf-8').read())
+    names = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, 'id', None) == 'Node':
+            kw = {k.arg: k.value for k in node.keywords if k.arg is not None}
+            exe = kw.get('executable')
+            nm = kw.get('name')
+            if isinstance(exe, ast.Constant) and exe.value == 'wheel_odom':
+                assert isinstance(nm, ast.Constant) and nm.value == 'wheel_odom'
+                names.append(nm.value)
+    assert names == ['wheel_odom']
     nodes = _odom_nodes_by_executable(_load_nav_launch())
     wheel = nodes['wheel_odom']
-    assert getattr(wheel, 'node_name', 'wheel_odom') == 'wheel_odom'
     assert wheel.node_package == 'robot_nav' and wheel.node_executable == 'wheel_odom'
 
 
