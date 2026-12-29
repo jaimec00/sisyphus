@@ -24,6 +24,7 @@ one yields ``None``, and the refusal names every location (mirroring the store's
 wording).
 """
 
+import threading
 from types import SimpleNamespace
 
 from builtin_interfaces.msg import Time as RosTime
@@ -319,6 +320,7 @@ def test_execute_internal_exception_returns_nonempty_reason():
         succeed=lambda: calls.append('succeed'),
     )
     node = SimpleNamespace(
+        _goal_lock=threading.Lock(),
         _execute_inner=lambda gh, res: (_ for _ in ()).throw(
             RuntimeError('boom inside bridge')),
         get_logger=lambda: SimpleNamespace(error=lambda msg: logs.append(msg)),
@@ -343,8 +345,6 @@ def _nav_goal_handle(location='kitchen'):
 
 
 def test_semantic_nav_rejects_second_goal_as_busy_without_calling_nav():
-    import threading
-
     lock = threading.Lock()
     lock.acquire()
     try:
