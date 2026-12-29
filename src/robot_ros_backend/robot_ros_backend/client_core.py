@@ -172,7 +172,7 @@ class RosRobotBackend(RobotBackend):
             held_for_side[side] = held_id
             gp = grip_poses.get(sv, base_pose)
             state_enum = (GripperState.OPEN
-                          if jaw_angle >= self._jaw_open_threshold_rad
+                          if jaw_angle <= self._jaw_open_threshold_rad
                           else GripperState.CLOSED)
             grippers.append(GripperObservation(
                 side=side, state=state_enum, pose=_pose_from_xyz_quat(gp),
