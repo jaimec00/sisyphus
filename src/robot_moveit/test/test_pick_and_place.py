@@ -1428,6 +1428,9 @@ def test_yaw_rotated_anchor_joints_pure_closed_form():
     assert out[0] == pytest.approx(gs.GRIP_REFERENCE_JOINTS[0] - psi)
     assert out[1:] == pytest.approx(gs.GRIP_REFERENCE_JOINTS[1:])
     assert all(isinstance(v, float) for v in out)
+    custom = pp.yaw_rotated_anchor_joints(0.0, base_joints=(0.5, 1.0, 1.5, -0.4, 0.1))
+    assert custom == (0.5, 1.0, 1.5, -0.4, 0.1)
+    assert custom[0] != pytest.approx(out[0])
 
 
 def test_lower_uses_measured_prelift_rest_height_for_floor_when_available():
