@@ -6,9 +6,12 @@
 
 #include "robot_sts3215_hardware/sts3215_safety.hpp"
 #include "robot_sts3215_hardware/sts_protocol.hpp"
+#include "robot_sts3215_hardware/column_safety.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <new>
+#include <string>
 #include <vector>
 
 namespace
@@ -183,6 +186,189 @@ int sts_wd_reset_hold(void * ptr, long long cmd_seq_at_reset, int * out_state)
   auto * wd = static_cast<robot_sts3215_hardware::CommandWatchdog *>(ptr);
   return pack_decision(
     wd->reset_to_hold(static_cast<std::int64_t>(cmd_seq_at_reset)), out_state);
+}
+
+int sts_unwrap_delta(
+  int prev_raw, int curr_raw, int resolution, int * delta_out, int * wrapped_out)
+{
+  if (delta_out == nullptr || wrapped_out == nullptr)
+  {
+    return -1;
+  }
+  int delta = 0;
+  bool wrapped = false;
+  if (!robot_sts3215_hardware::unwrap_single_turn_delta(
+      prev_raw, curr_raw, resolution, delta, wrapped))
+  {
+    return -1;
+  }
+  *delta_out = delta;
+  *wrapped_out = wrapped ? 1 : 0;
+  return 1;
+}
+
+void * sts_mt_tracker_create(int resolution, double direction)
+{
+  auto * t = new (std::nothrow) robot_sts3215_hardware::MultiTurnTracker(
+    resolution, direction);
+  if (t != nullptr && !t->valid())
+  {
+    delete t;
+    return nullptr;
+  }
+  return t;
+}
+
+void sts_mt_tracker_free(void * ptr)
+{
+  delete static_cast<robot_sts3215_hardware::MultiTurnTracker *>(ptr);
+}
+
+int sts_mt_tracker_update(void * ptr, int raw_pos, long long * total_out)
+{
+  if (ptr == nullptr || total_out == nullptr)
+  {
+    return 0;
+  }
+  std::int64_t total = 0;
+  if (!static_cast<robot_sts3215_hardware::MultiTurnTracker *>(ptr)->update(
+      raw_pos, total))
+  {
+    return 0;
+  }
+  *total_out = static_cast<long long>(total);
+  return 1;
+}
+
+int sts_mt_tracker_reanchor(void * ptr, int raw_pos)
+{
+  if (ptr == nullptr)
+  {
+    return 0;
+  }
+  return static_cast<robot_sts3215_hardware::MultiTurnTracker *>(ptr)->reanchor(
+    raw_pos) ? 1 : 0;
+}
+
+int sts_endstop_clamp_pos(
+  double req, double meas, int lower_sw, int upper_sw,
+  double soft_lo, double soft_hi, double * out)
+{
+  if (out == nullptr)
+  {
+    return 0;
+  }
+  return robot_sts3215_hardware::endstop_clamp_position_m(
+    req, meas, lower_sw != 0, upper_sw != 0, soft_lo, soft_hi, *out) ? 1 : 0;
+}
+
+int sts_endstop_clamp_vel(
+  double req, int lower_sw, int upper_sw, double * out)
+{
+  if (out == nullptr)
+  {
+    return 0;
+  }
+  return robot_sts3215_hardware::endstop_clamp_velocity_mps(
+    req, lower_sw != 0, upper_sw != 0, *out) ? 1 : 0;
+}
+
+void * sts_homing_create(
+  double switch_dir, double fast_mps, double slow_mps, double backoff_m,
+  double phase_timeout_s, double total_timeout_s, double max_travel_m)
+{
+  auto * h = new (std::nothrow) robot_sts3215_hardware::ColumnHomingMachine(
+    switch_dir, fast_mps, slow_mps, backoff_m, phase_timeout_s,
+    total_timeout_s, max_travel_m);
+  if (h != nullptr && !h->valid())
+  {
+    delete h;
+    return nullptr;
+  }
+  return h;
+}
+
+void sts_homing_free(void * ptr)
+{
+  delete static_cast<robot_sts3215_hardware::ColumnHomingMachine *>(ptr);
+}
+
+int sts_homing_start(
+  void * ptr, double now_s, double meas_m, int sw_pressed, double * vel_out)
+{
+  if (ptr == nullptr || vel_out == nullptr)
+  {
+    return 0;
+  }
+  double v = 0.0;
+  static_cast<robot_sts3215_hardware::ColumnHomingMachine *>(ptr)->start(
+    now_s, meas_m, sw_pressed != 0, v);
+  *vel_out = v;
+  return 1;
+}
+
+int sts_homing_update(
+  void * ptr, double now_s, double meas_m, int sw_pressed, double * vel_out)
+{
+  if (ptr == nullptr || vel_out == nullptr)
+  {
+    return 0;
+  }
+  double v = 0.0;
+  static_cast<robot_sts3215_hardware::ColumnHomingMachine *>(ptr)->update(
+    now_s, meas_m, sw_pressed != 0, v);
+  *vel_out = v;
+  return 1;
+}
+
+int sts_homing_state(void * ptr)
+{
+  if (ptr == nullptr)
+  {
+    return -1;
+  }
+  return static_cast<robot_sts3215_hardware::ColumnHomingMachine *>(ptr)->state();
+}
+
+int sts_homing_is_homed(void * ptr)
+{
+  if (ptr == nullptr)
+  {
+    return 0;
+  }
+  return static_cast<robot_sts3215_hardware::ColumnHomingMachine *>(ptr)->is_homed()
+         ? 1 : 0;
+}
+
+int sts_homing_homed_m(void * ptr, double * out_m)
+{
+  if (ptr == nullptr || out_m == nullptr)
+  {
+    return 0;
+  }
+  double m = 0.0;
+  if (!static_cast<robot_sts3215_hardware::ColumnHomingMachine *>(ptr)->homed_position_m(
+      m))
+  {
+    return 0;
+  }
+  *out_m = m;
+  return 1;
+}
+
+int sts_homing_fault_reason(void * ptr, char * buf, int cap)
+{
+  if (ptr == nullptr || buf == nullptr || cap <= 0)
+  {
+    return -1;
+  }
+  const std::string reason =
+    static_cast<robot_sts3215_hardware::ColumnHomingMachine *>(ptr)->fault_reason();
+  const std::size_t n = reason.size() < static_cast<std::size_t>(cap - 1) ?
+    reason.size() : static_cast<std::size_t>(cap - 1);
+  std::memcpy(buf, reason.data(), n);
+  buf[n] = '\0';
+  return static_cast<int>(n);
 }
 
 }  // extern "C"
