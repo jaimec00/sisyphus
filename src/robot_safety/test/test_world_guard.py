@@ -209,7 +209,9 @@ def test_non_furniture_graspable_objects_are_not_kept_out():
 
 def test_invalid_dimensions_or_bounds_raise_at_construction():
     with pytest.raises(ValueError):
-        _guard([_obj('bad', 'counter', (0.0, 0.0, 0.4), False)])
+        WorldFurnitureGuard.from_world_objects(
+            [_obj('bad_1', 'custom_bad', (0.0, 0.0, 0.4), False)],
+            {'custom_bad': ('box', (-0.5, 0.4, 0.2))})
     with pytest.raises(ValueError):
         WorldFurnitureGuard([], base_radius_m=-0.1)
     with pytest.raises(ValueError):
