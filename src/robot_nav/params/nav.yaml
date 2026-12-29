@@ -39,7 +39,9 @@ wheel_odom:
 ekf_filter_node:
   ros__parameters:
     frequency: 30.0
-    sensor_timeout: 0.2
+    # CPU-stall tolerant sensor timeout (s): 0.2 s tripped staleness on brief
+    # full-tier executor pauses, dropping velocity fusion during turns.
+    sensor_timeout: 1.0
     two_d_mode: true
     publish_tf: true
     publish_acceleration: false
@@ -48,7 +50,10 @@ ekf_filter_node:
     base_link_frame: base_link
     world_frame: odom
     odom0: /wheel_odom
-    odom0_queue_size: 10
+    # Subscriber buffer for /wheel_odom burst catch-up (10 msgs = 0.2 s at
+    # 50 Hz overflowed during CPU stalls and dropped vyaw velocity samples,
+    # losing ~43 deg of turn yaw on wheel_odom_ekf runs).
+    odom0_queue_size: 200
     odom0_differential: false
     odom0_relative: false
     # Order: x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az.

@@ -266,9 +266,14 @@ def _grasp_log_evidence(observation):
     tokens = ('grip-preserving', 'seeded joint goal', 'local multi-start',
               'local branch', 'jaw close', 'alignment ', 'trace ', 'verdict ',
               'in collision', 'colliding', 'Invalid', 'aborted')
-    lines = [line for line in stack.logs.splitlines()
-             if any(token in line for token in tokens)]
-    return '[i155-grasp] filtered stack log tail:\n' + '\n'.join(lines[-70:])
+    crash_tokens = ('process has died', 'exit code', 'ERROR', 'FATAL',
+                    'bad_alloc', 'Traceback', 'terminate called', 'Killed')
+    all_lines = stack.logs.splitlines()
+    crash_lines = [line for line in all_lines
+                   if any(tok in line for tok in crash_tokens)]
+    lines = [line for line in all_lines if any(token in line for token in tokens)]
+    body = crash_lines[-20:] + lines[-45:]
+    return '[i155-grasp] filtered stack log tail:\n' + '\n'.join(body)
 
 
 @pytest.mark.nightly
