@@ -390,8 +390,7 @@ def test_the_real_skeleton_packages_are_still_read_as_skeletons():
     modules = guard.implementation_map(
         source_dir, guard.find_source_packages(source_dir))
 
-    for name in ('robot_bringup', 'robot_perception'):
-        assert modules.get(name) == (), f'{name} is no longer a skeleton'
+    assert modules.get('robot_bringup') == (), 'robot_bringup is no longer a skeleton'
     assert modules['robot_skills'], 'robot_skills holds implementation code'
     assert modules['robot_backends'], 'robot_backends holds implementation'
     assert modules['robot_safety'], 'robot_safety holds the clamp layer'
@@ -399,6 +398,9 @@ def test_the_real_skeleton_packages_are_still_read_as_skeletons():
     # operator prompt: it now holds loader code and owes -- and has -- real
     # tests, which is exactly what this guard is for.
     assert modules['robot_brain'], 'robot_brain holds the brain assets and loaders'
+    # robot_perception left the skeleton list with the headless RGB-D
+    # bridge (#193): it now holds bridge/render code and owes real tests.
+    assert modules['robot_perception'], 'robot_perception holds RGB-D code'
     # robot_description left the skeleton list with PR6: it now hosts the
     # RobotModel loader that reads the shipped URDF, and owes the loader test
     # in test/test_robot_model.py -- which is exactly what this guard is for.

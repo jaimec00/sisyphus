@@ -67,6 +67,7 @@ at a time, so serialising *them* is correct.
 """
 
 import json
+import threading
 import time
 import traceback
 
@@ -256,6 +257,7 @@ class SemanticNavNode(Node):
         self._navigate_action = self._string_param('navigate_action')
         self._use_sim_time = self.get_parameter(
             'use_sim_time').get_parameter_value().bool_value
+        self._goal_lock = threading.Lock()
 
         # The action clients are created last and left disconnected until a
         # goal arrives: the servers come up alongside this node in the bringup,
@@ -403,6 +405,12 @@ class SemanticNavNode(Node):
         way to reason about what failed.
         """
         result = NavigateToLocation.Result()
+        if not self._goal_lock.acquire(blocking=False):
+            result.success = False
+            result.error = (
+                'busy: a navigate_to_location goal is already running')
+            goal_handle.abort()
+            return result
         try:
             return self._execute_inner(goal_handle, result)
         except Exception as exc:  # noqa: BLE001 - report reason, keep server up
@@ -416,6 +424,8 @@ class SemanticNavNode(Node):
             except Exception:  # noqa: BLE001 - goal may already be terminal
                 pass
             return result
+        finally:
+            self._goal_lock.release()
 
     def _execute_inner(self, goal_handle, result):
         """Inner goal body (caller handles unexpected exceptions)."""
