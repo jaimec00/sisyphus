@@ -239,6 +239,21 @@ LOWER_XY_CORRECTION_M = 0.02
 #: part and shoves it off the support pad).
 LOWER_MIN_PROGRESS_M = 0.0005
 
+#: Pre-release XY convergence band and bounds for the post-lower horizontal
+#: settle loop (#162 placement stability). Target x=0.150 lies only 17 mm inside
+#: the derived pad edge x=0.13267 while the 0.18 m part length overhangs that
+#: edge in -x: releasing with residual XY off by 10-20 mm (vertical progress
+#: stops first at support contact) can place CoM on/over the pad cliff so the
+#: part topples flat during release (measured run 52450734222: upright 90.1 deg,
+#: position error 0.0384 m after 0.3/0.2 transport scaling held lift+carry).
+#: Settling horizontal-only (dz=0 at current pad height, never pressing down)
+#: to <= 6 mm XY keeps CoM >= ~11 mm inside the pad cliff with PLACE_TOLERANCE_M
+#: (0.030 m), upright (15 deg) and orientation (45 deg) bounds unchanged.
+LOWER_XY_STOP_TOL_M = 0.006
+LOWER_XY_SETTLE_MAX_LEGS = 6
+LOWER_XY_SETTLE_STEP_M = 0.012
+LOWER_XY_SETTLE_MIN_GAIN_M = 0.001
+
 #: The upright ``remote`` stands on its 0.18 x 0.02 m edge, so its centre is
 #: half its 0.05 m face height (local +y) above the support it rests on
 #: (``REMOTE_DIMS[1] / 2`` = 0.025 m; the fixture document's z is 15 mm low and
@@ -577,6 +592,7 @@ class PickAndPlaceSequencer(GraspSequencer):
         self._feedback = feedback or (lambda stage, detail: None)
         self._carry_history = []
         self._lower_history = []
+        self._pre_release_xyz = None
 
     def set_object_id(self, object_id):
         """Point the sequencer at ``object_id`` (the action node reuses it)."""
@@ -697,6 +713,11 @@ class PickAndPlaceSequencer(GraspSequencer):
                 (result.carry_drift_m, result.carry_drift_deg) = measurement[2]
                 result.part_world_rotation_deg = measurement[3]
             self._lower_to(result, target_position[:2], floor_z, support_top)
+            self._pre_release_xyz = tuple(
+                float(v) for v in self.object_world_point())
+            self._log('pre-release object xyz=%s target_xyz=%s'
+                      % (tuple(round(v, 5) for v in self._pre_release_xyz),
+                         tuple(round(float(v), 5) for v in target_position)))
             self._stage(result, 'trace_after_lower',
                         lambda: self._trace('after_lower'))
             self._stage(result, 'partial_release',
@@ -852,6 +873,11 @@ class PickAndPlaceSequencer(GraspSequencer):
         XY <= 20 mm / |dZ| <= 15 mm window (3D <= 25 mm < 30 mm acceptance bound),
         stop descending cleanly and proceed to staged gentle release; any
         collision further from target or any other stage error re-raises.
+
+        After vertical legs finish (or rest on support), a bounded horizontal-
+        only settle loop closes residual object XY error to ``LOWER_XY_STOP_TOL_M``
+        (6 mm) at constant pad height (zero downward push) so the part is never
+        released perched on the support cliff edge; ``<1 mm`` gain stall stops it.
         """
         rest_z = float(floor_z) - float(PLACE_CLEARANCE_M)
         for index in range(LOWER_MAX_LEGS):
@@ -903,7 +929,7 @@ class PickAndPlaceSequencer(GraspSequencer):
                     'margin and object already near target (xy_err=%.4f m, '
                     'dz=%.4f m) -- proceeding to gentle release'
                     % (index, xy_err, z_err))
-                break
+                return None
             after = self.object_world_point()
             self._lower_history.append(
                 (index, tuple(float(value) for value in after), goal))
@@ -917,6 +943,50 @@ class PickAndPlaceSequencer(GraspSequencer):
                 break
         else:
             self._log('lower stopped at %d legs' % LOWER_MAX_LEGS)
+
+        self._settle_lower_xy(result, target_xy, rest_z)
+
+    def _settle_lower_xy(self, result, target_xy, rest_z):
+        """Close residual lower XY error horizontally at constant pad height.
+
+        Only runs when the measured object is already within 15 mm of its rest
+        height ``rest_z`` (never slides an object still hanging high above the
+        support). Uses ``dz=0`` goals relative to current measured pad Z and
+        stops on ``LOWER_XY_STOP_TOL_M`` (6 mm), ``<1 mm`` gain stall, or the
+        bounded ``LOWER_XY_SETTLE_MAX_LEGS`` budget.
+        """
+        for settle_index in range(LOWER_XY_SETTLE_MAX_LEGS):
+            obj = self.object_world_point()
+            if abs(obj[2] - rest_z) > 0.015:
+                self._log(
+                    'lower XY settle skipped: object z=%.5f not near rest z=%.5f'
+                    % (obj[2], rest_z))
+                break
+            xy_err = math.hypot(obj[0] - target_xy[0], obj[1] - target_xy[1])
+            if xy_err <= LOWER_XY_STOP_TOL_M:
+                self._log(
+                    'lower XY settle reached: xy_err=%.4f m after %d nudge leg(s)'
+                    % (xy_err, settle_index))
+                break
+            pads = self.pad_midpoint_world()
+            dx, dy = xy_step(
+                (obj[0], obj[1]), target_xy, LOWER_XY_SETTLE_STEP_M, 0.0)
+            goal = (pads[0] + dx, pads[1] + dy, pads[2])  # dz == 0.0 exact
+            self._stage(
+                result, 'lower_xy_%d' % settle_index,
+                lambda goal=goal: self._move_preserving_grip(
+                    goal,
+                    velocity_scaling=LIFT_VELOCITY_SCALING,
+                    acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            after = self.object_world_point()
+            new_xy_err = math.hypot(
+                after[0] - target_xy[0], after[1] - target_xy[1])
+            self._log(
+                'lower XY settle leg %d: xy_err %.4f -> %.4f m'
+                % (settle_index, xy_err, new_xy_err))
+            if xy_err - new_xy_err < LOWER_XY_SETTLE_MIN_GAIN_M:
+                self._log('lower XY settle stopped on stall (<1 mm gain)')
+                break
 
     def sync_object_pose_to_world(self):
         """Write the sim's measured object pose into ``robot_world`` via service.

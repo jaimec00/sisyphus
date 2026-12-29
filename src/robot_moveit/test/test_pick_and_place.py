@@ -1131,3 +1131,71 @@ def test_lower_start_collision_far_or_non_collision_error_fails_closed():
     with pytest.raises(gs.SequenceError):
         pp.PickAndPlaceSequencer._lower_to(seq2, r2, target_xy, floor_z, sup)
     assert len(calls2) == 1 and r2.failures
+
+
+def _lower_xy_fake(state_pos, track_fraction=1.0, dx_fraction=1.0):
+    """Stateful fake sequencer for lower + XY-settle unit tests (pure Python)."""
+    import types
+    seq = object.__new__(pp.PickAndPlaceSequencer)
+    seq._lower_history = []
+    seq._log = lambda *a, **k: None
+    seq._feedback = lambda *a, **k: None
+    pos = list(state_pos)
+    seq.object_world_point = lambda: tuple(pos)
+    seq.pad_midpoint_world = lambda: (pos[0], pos[1], pos[2] + 0.03)
+    seq._pad_lowest_corners = lambda: [(0.0, 0.66)] * 2
+    goals = []
+
+    def _move(goal, **kw):
+        goals.append(tuple(goal))
+        px, py, pz = pos[0], pos[1], pos[2] + 0.03
+        pos[0] = px + (float(goal[0]) - px) * dx_fraction
+        pos[1] = py + (float(goal[1]) - py) * dx_fraction
+        pos[2] = pz + (float(goal[2]) - pz) * track_fraction - 0.03
+        return 'moved'
+
+    seq._move_preserving_grip = _move
+    seq._stage = types.MethodType(pp.PickAndPlaceSequencer._stage, seq)
+    return seq, pos, goals
+
+
+def test_lower_xy_settle_closes_xy_at_constant_pad_z():
+    """Residual 10 mm XY at rest height closes to <= 6 mm without downward push."""
+    target_xy = (0.150, -0.25578)
+    rest_z = 0.66773
+    seq, pos, goals = _lower_xy_fake((0.140, -0.252, rest_z))
+    result = pp.PickAndPlaceResult()
+
+    seq._settle_lower_xy(result, target_xy, rest_z)
+
+    xy_err = math.hypot(pos[0] - target_xy[0], pos[1] - target_xy[1])
+    assert xy_err <= pp.LOWER_XY_STOP_TOL_M + 1e-12
+    assert goals, 'settle leg must run when initial xy_err ~ 10 mm'
+    for g in goals:
+        assert math.isclose(g[2], rest_z + 0.03, abs_tol=1e-12)  # dz == 0 exact
+    xy_stages = [s for s in result.stages if s[0].startswith('lower_xy_')]
+    assert xy_stages and all(ok for _n, ok, _d in xy_stages)
+    assert result.failures == []
+    assert xy_stages[-1][0].startswith('lower_')  # keep lower_ stage prefix
+
+
+def test_lower_xy_settle_stall_and_height_guards_are_bounded():
+    """Stall stops after one nudge; object high above support never nudges XY."""
+    target_xy = (0.150, -0.25578)
+    rest_z = 0.66773
+    floor_z = rest_z + pp.PLACE_CLEARANCE_M
+
+    # 1) dx_fraction=0: no horizontal response -> stops on <1 mm gain guard.
+    seq_s, pos_s, goals_s = _lower_xy_fake((0.135, -0.255, rest_z), dx_fraction=0.0)
+    r_s = pp.PickAndPlaceResult()
+    seq_s._settle_lower_xy(r_s, target_xy, rest_z)
+    assert len(goals_s) == 1  # bounded single stall-check leg, no grinding loop
+    assert r_s.failures == []
+
+    # 2) Object still 5 cm above rest height -> full _lower_to never XY-nudges air.
+    seq_h, _pos_h, goals_h = _lower_xy_fake((0.135, -0.255, rest_z + 0.05))
+    r_h = pp.PickAndPlaceResult()
+    # Simulate support stall in air so vertical loop stops fast without progress.
+    seq_h._move_preserving_grip = lambda goal, **kw: goals_h.append(tuple(goal))
+    pp.PickAndPlaceSequencer._lower_to(seq_h, r_h, target_xy, floor_z, 0.64273)
+    assert not any(s[0].startswith('lower_xy_') for s in r_h.stages)
