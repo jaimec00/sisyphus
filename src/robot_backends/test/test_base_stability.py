@@ -235,7 +235,8 @@ def _configure_servo_holds_for_envelope(model):
     model.actuator_biasprm[col_act][2] = -1000.0
 
 
-def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
+def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0, *,
+                        accel_dir=(1.0, 0.0), yaw_accel_rps2=0.0):
     """Simulate one envelope cell; return measured tilt & margin summary dict."""
     model = load_mjcf_model_with_scene(FLOOR_BODIES)
     model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_AUTORESET)
@@ -314,9 +315,18 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
         _sample()
     settle_tilt = _base_tilt_deg(data, base_id)
 
-    if accel_mps2 > 0.0 and not blowup:
+    if (accel_mps2 > 0.0 or yaw_accel_rps2 > 0.0) and not blowup:
         _, _, total_mass = _whole_body_com_xy(model, data)
-        force_max = (total_mass + max(0.0, float(payload_kg))) * accel_mps2
+        eff_mass = total_mass + max(0.0, float(payload_kg))
+        force_max = eff_mass * float(accel_mps2)
+        dx, dy = float(accel_dir[0]), float(accel_dir[1])
+        dnorm = math.hypot(dx, dy)
+        if accel_mps2 > 0.0 and dnorm <= 0.0:
+            raise ValueError('accel_dir must be nonzero when accel_mps2 > 0')
+        ux = dx / dnorm if dnorm > 0.0 else 1.0
+        uy = dy / dnorm if dnorm > 0.0 else 0.0
+        # Representative effective yaw inertia I_eff = 0.08 * M (kg*m^2 per kg).
+        torque_max = eff_mass * 0.08 * float(yaw_accel_rps2)
         for seg_idx, seg_dur in enumerate((0.2, 0.2, 0.2)):
             n_steps = int(round(seg_dur / dt))
             for step_i in range(n_steps):
@@ -327,7 +337,9 @@ def _run_stability_cell(column_m, mode, payload_kg, accel_mps2=0.0):
                     scale = 1.0
                 else:
                     scale = 1.0 - frac
-                data.xfrc_applied[base_id, 0] = force_max * scale
+                data.xfrc_applied[base_id, 0] = force_max * ux * scale
+                data.xfrc_applied[base_id, 1] = force_max * uy * scale
+                data.xfrc_applied[base_id, 5] = torque_max * scale
                 _step_checked()
                 _sample()
                 if blowup:
@@ -427,3 +439,40 @@ def test_stability_envelope_forward_base_accel_stays_upright():
         'cells tipped or left support polygon during accel (full table):\n'
         + _format_envelope_table(rows)
         + '\nFailing row traces: ' + repr(traces[:6]))
+
+
+def test_stability_envelope_yaw_lateral_braking_and_corners_upright():
+    """Remaining #186 corners: column 0.0 static, yaw, lateral, braking, 0.5 kg dyn."""
+    rows = []
+    for mode in ('both_zero', 'both_reach', 'left_reach'):
+        for payload in (0.0, 0.5):
+            rows.append(_run_stability_cell(0.0, mode, payload, 0.0))
+    for column in (0.3, 1.2):
+        for mode in ('both_zero', 'both_reach'):
+            for payload in (0.0, 0.25):
+                rows.append(_run_stability_cell(
+                    column, mode, payload, 0.0, yaw_accel_rps2=2.0))
+    for column in (0.3, 0.6, 1.2):
+        for mode in ('both_reach', 'left_reach'):
+            for payload in (0.0, 0.25):
+                rows.append(_run_stability_cell(
+                    column, mode, payload, 1.0, accel_dir=(0.0, 1.0)))
+    for column in (0.3, 1.2):
+        rows.append(_run_stability_cell(
+            column, 'both_reach', 0.25, 1.0, accel_dir=(-1.0, 0.0)))
+    for column in (0.6, 1.2):
+        for mode in ('both_zero', 'both_reach'):
+            rows.append(_run_stability_cell(
+                column, mode, 0.5, 1.0, accel_dir=(1.0, 0.0)))
+    print('\n[stability-envelope] yaw/lateral/braking/0-col corners:\n'
+          + _format_envelope_table(rows), flush=True)
+    bad = [r for r in rows
+           if r['blowup'] or r['warnings']
+           or r['max_tilt'] >= MAX_TILT_DEG
+           or r['min_margin_m'] < MIN_SUPPORT_MARGIN_M
+           or abs(r['col_end'] - r['column']) > 0.02]
+    traces = [{k: r[k] for k in _TRACE_KEYS} for r in bad]
+    assert not bad, (
+        'yaw/lateral/braking/0.5kg-dynamic cells outside envelope:\n'
+        + _format_envelope_table(rows)
+        + '\nFailing row traces: ' + repr(traces[:8]))
