@@ -442,8 +442,21 @@ CLOSE_TRACK_ERROR_RAD = 0.006
 #: sideways. That opposition is the signature of the soft pad/part contact the
 #: derived MJCF gives (``<default><geom solref="0.01 1.0">``): the pads answer
 #: extra jaw travel with penetration, not with squeezing, so the hold force
-#: cannot be set by the jaw angle. 0.05 rad is kept as the least-bad setting.
-CLOSE_OVERTRAVEL_RAD = 0.05
+#: cannot be set by the jaw angle. That 0.05 rad measurement was on the OLD
+#: 0.05 m face pinch. On the current 0.02 m thin-axis pinch (contact ~-0.079
+#: rad, ~19.5 mm pad gap), +0.05 rad commands the pads ~10 mm INSIDE the 20 mm
+#: remote (50% of its thickness): run 52613385022 showed the standing remote
+#: tilting/escaping during the press ramp (contact -0.0789, actual jaw closed
+#: to -0.0522 before lift, pads then rose empty). 0.02 rad commands ~4 mm
+#: interference (~20% of thickness, same relative severity as the old 50 mm
+#: grip) and ~20 N per pad (kp=100 N*m/rad over 0.0962 m lever -> ~1 kN/rad),
+#: below the 3 N*m actuator saturation (~31 N) and still >10x remote weight.
+CLOSE_OVERTRAVEL_RAD = 0.02
+
+#: Actual jaw closing further than ``contact + CLOSE_SLIP_ESCAPE_RAD`` during
+#: the press means the part tilted/escaped past the pads (2.4 mm geometric).
+#: Only then does ``close_on_object`` reopen and walk in for one clean retry.
+CLOSE_SLIP_ESCAPE_RAD = 0.012
 
 #: Never command the jaw further closed than this. ``_jaw_gap`` at -0.025 rad
 #: is ~0.0088 m (M27: the M20 pad rotation is cleared by moving the pads 4 mm
@@ -729,6 +742,20 @@ def _jaw_gap(jaw_angle):
     return (2.0 * (PAD_PIVOT_Z - PAD_REACH_LOCAL * math.sin(jaw_angle)
                    - PAD_PIVOT_Z * math.cos(jaw_angle))
             + 2.0 * PAD_CLEARANCE_OFFSET)
+
+
+def _close_slipped_past_contact(contact, held):
+    """Return True when the jaw closed past contact (part escaped/tilted).
+
+    ``contact`` is the jaw angle where the pads first stalled on the part
+    (negative radii, open = -1.5, closed = 0). A healthy press leaves the jaw
+    near ``contact`` (blocked by the part); if ``held`` is more closed than
+    ``contact + CLOSE_SLIP_ESCAPE_RAD`` (2.4 mm geometric) the part slipped or
+    tilted out during the press ramp (run 52613385022: contact -0.0789, held
+    -0.0522). ``contact is None`` (closed on air) is not a slip event.
+    """
+    return (contact is not None
+            and (float(held) - float(contact)) > CLOSE_SLIP_ESCAPE_RAD)
 
 
 def _rotate_local_y(offset, angle):
@@ -2233,48 +2260,73 @@ class GraspSequencer:
         Both jaws are driven (the lower is a ``-1`` mimic), so the pinch is
         symmetric.
 
+        If the standing remote tilts/escapes past the pads during the press
+        ramp (:func:`_close_slipped_past_contact`), reopen to
+        :data:`PRE_CLOSE_RAD`, wait for the jaws to clear, and make one clean
+        walk-in + press at the same aligned pose. This is real contact retry,
+        not a relaxed bound: every acceptance limit is unchanged.
+
         Returns ``(commanded, contact_angle, detected)``: the angle last
         commanded, the angle the jaw stalled at (``None`` when it never did,
         i.e. the pads closed on air).
         """
-        angle = (self.jaw_angle() if start_angle is None
-                 else float(start_angle))
+        angle_start = (self.jaw_angle() if start_angle is None
+                       else float(start_angle))
+        target = angle_start
         contact = None
-        fine_mode = False
-        for step, limit in ((CLOSE_COARSE_STEP_RAD, CLOSE_PRECONTACT_RAD),
-                            (CLOSE_FINE_STEP_RAD, 0.0)):
-            if contact is not None or angle >= limit:
-                continue
-            fine_mode = (step == CLOSE_FINE_STEP_RAD)
-            n_step = 0
-            while angle < limit:
-                angle = min(limit, angle + step)
-                n_step += 1
-                self.set_jaw(angle, repeat_s=0.0 if fine_mode else 0.1)
+        for attempt in (1, 2):
+            angle = angle_start
+            contact = None
+            fine_mode = False
+            for step, limit in ((CLOSE_COARSE_STEP_RAD, CLOSE_PRECONTACT_RAD),
+                                (CLOSE_FINE_STEP_RAD, 0.0)):
+                if contact is not None or angle >= limit:
+                    continue
+                fine_mode = (step == CLOSE_FINE_STEP_RAD)
+                n_step = 0
+                while angle < limit:
+                    angle = min(limit, angle + step)
+                    n_step += 1
+                    self.set_jaw(angle, repeat_s=0.0 if fine_mode else 0.1)
+                    self._spin(CLOSE_STEP_SETTLE_S)
+                    actual = self.jaw_angle()
+                    if (not fine_mode or n_step % 3 == 0
+                            or angle - actual >= CLOSE_TRACK_ERROR_RAD):
+                        self._close_step(angle, actual)
+                    if angle - actual >= CLOSE_TRACK_ERROR_RAD:
+                        contact = actual
+                        break
+            if contact is None:
+                target = angle
+            else:
+                # Press *past* first contact: hold a standing position error
+                # so the pads bear on the part with a sustained normal force.
+                target = min(contact + CLOSE_OVERTRAVEL_RAD,
+                             CLOSE_MAX_CLOSE_RAD)
+                for fraction in CLOSE_OVERTRAVEL_RAMP:
+                    press = contact + (target - contact) * fraction
+                    self.set_jaw(press, repeat_s=0.0)
+                    self._spin(CLOSE_STEP_SETTLE_S)
+                    self._close_step(press, self.jaw_angle())
+            self._spin(DWELL_S)
+            held = self.jaw_angle()
+            slipped = _close_slipped_past_contact(contact, held)
+            self._log(
+                'jaw close: try %d commanded %s, contact %s, held %.4f -> '
+                '%.4f%s'
+                % (attempt, round(angle, 4),
+                   None if contact is None else round(contact, 4),
+                   target, held, ' (slipped)' if slipped else ''))
+            if not slipped or attempt == 2:
+                break
+            self._log('jaw close slipped past contact on try 1; reopening '
+                      'and walking in once more')
+            self.set_jaw(PRE_CLOSE_RAD, repeat_s=0.0)
+            for _ in range(10):
                 self._spin(CLOSE_STEP_SETTLE_S)
-                actual = self.jaw_angle()
-                if (not fine_mode or n_step % 3 == 0
-                        or angle - actual >= CLOSE_TRACK_ERROR_RAD):
-                    self._close_step(angle, actual)
-                if angle - actual >= CLOSE_TRACK_ERROR_RAD:
-                    contact = actual
+                if self.jaw_angle() <= PRE_CLOSE_RAD + 0.03:
                     break
-        if contact is None:
-            target = angle
-        else:
-            # Press *past* first contact: hold a standing position error so the
-            # pads bear on the part with a sustained normal force.
-            target = min(contact + CLOSE_OVERTRAVEL_RAD, CLOSE_MAX_CLOSE_RAD)
-            for fraction in CLOSE_OVERTRAVEL_RAMP:
-                press = contact + (target - contact) * fraction
-                self.set_jaw(press, repeat_s=0.0)
-                self._spin(CLOSE_STEP_SETTLE_S)
-                self._close_step(press, self.jaw_angle())
-        self._spin(DWELL_S)
-        self._log('jaw close: commanded %s, contact %s, held %.4f -> %.4f'
-                  % (round(angle, 4),
-                     None if contact is None else round(contact, 4),
-                     target, self.jaw_angle()))
+            angle_start = float(self.jaw_angle())
         self._trace('close')
         return target, contact, contact is not None
 
