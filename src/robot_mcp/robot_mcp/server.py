@@ -521,7 +521,7 @@ def _make_ros_backend_and_runtime():
     column = default_safety_layer().limits.column
     return make_ros_backend(
         column_limits=(column.min_height, column.max_height),
-        grasp_place_enabled=True)
+        grasp_place_enabled=False)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

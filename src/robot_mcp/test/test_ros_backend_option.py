@@ -169,7 +169,7 @@ def test_main_mock_keeps_allow_reset_true_and_never_touches_ros_runtime(monkeypa
     assert captured[0].keywords == {'allow_reset': True}
 
 
-def test_ros_factory_passes_safety_column_limits_and_enables_pick_place(monkeypatch):
+def test_ros_factory_passes_safety_column_limits_and_keeps_grasp_bridge_off(monkeypatch):
     import sys
     import types
 
@@ -187,4 +187,6 @@ def test_ros_factory_passes_safety_column_limits_and_enables_pick_place(monkeypa
     srv._make_ros_backend_and_runtime()
     col = SafetyLimits.defaults().column
     assert calls['limits'] == (col.min_height, col.max_height)
-    assert calls['gpp'] is True
+    # Standalone Grasp lacks a place target and Place lacks object_id; PickAndPlace
+    # is one atomic chore, so standalone grasp/place must NOT call it blindly.
+    assert calls['gpp'] is False

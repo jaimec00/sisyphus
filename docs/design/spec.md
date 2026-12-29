@@ -54,10 +54,14 @@ against Mock first. `robot_mcp` can host Mock, MuJoCo (`--backend mock|mujoco`)
 or a live ROS-graph backend (`--backend ros`, `RosRobotBackend` in
 `robot_ros_backend` over `Ros2Gateway`). On `--backend ros`, `navigate_to`
 calls `NavigateToLocation` (`semantic_nav` -> Nav2), `move_gripper` calls
-`cartesian_goal`, and `grasp`/`place` call the `PickAndPlace` action
-(`grasp_place_enabled=True`); `side=None` resolves deterministically to `right`
-and `side='left'` is refused with `unsupported_skill` until left-arm
-`pick_and_place` parity lands (#192). Reset is disabled at the MCP router
+`cartesian_goal`, and gripper/column skills write the group position controller
+holding non-target joints at measured positions; `side=None` on side-bearing
+skills resolves deterministically to `right` and `side='left'` is refused with
+`unsupported_skill` until left-arm parity lands (#192). Standalone `grasp`/`place`
+do NOT call `PickAndPlace` blindly (`grasp_place_enabled=False`): `PickAndPlace`
+is one atomic `object_id`+target chore while `Grasp` carries no target and
+`Place` carries no `object_id` (the part is already held); an explicit atomic
+pick-and-place bridge is tracked separately under #190. Reset is disabled at the MCP router
 (`allow_reset=False`, `reset_disabled`) and the backend's own reset is only
 zero-velocity + measured-position hold, never a seed teleport. `--backend ros`
 imports its runtime lazily, so `mock`/`mujoco` and default startup stay
