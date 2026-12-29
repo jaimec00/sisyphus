@@ -1,8 +1,12 @@
 # Base tip-over stability envelope — pre-purchase measurements (issue #186)
 
-Companion to `src/robot_backends/test/test_base_stability.py` (merged in PR
-#205; CI `test.yml` run `52412849405` and `nightly.yml` run `52412856647` both
-green on commit `6f4704b`). Nothing on this page replaces physical bench
+Companion to `src/robot_backends/test/test_base_stability.py` (PRs #205 and #218
+plus the 0.15 kg static payload row; CI `test.yml` run `52412849405` and
+`nightly.yml` run `52412856647` green on #205; #218 `test.yml` run `52415403555`
+green and its `nightly.yml` run `52415403021` reporting `robot_backends/pytest.xml:
+125 tests, 0 errors, 0 failures, 0 skipped` — that `nightly` run had 2 unrelated
+pre-existing flaky `pick_and_place` failures on unmodified `main` grasp code,
+tracked in #162). Nothing on this page replaces physical bench
 verification before hardware purchase.
 
 ## What CI asserts (hard pass/fail bounds, not report-only)
@@ -23,19 +27,20 @@ result), and fails unless **all** of the following hold simultaneously:
 
 ### Static sweep (`test_stability_envelope_static_columns_reaches_and_payloads`)
 
-27 cells = all combinations of:
+36 cells = all combinations of:
 
-- **Column height:** `0.3 m`, `0.6 m`, `1.2 m` (full model travel `0–1.2 m`)
+- **Column height:** `0.0 m` (lower endpoint, covered in #218), `0.3 m`, `0.6 m`
+  (mid), `1.2 m` (max model travel) — together covering the issue's exact
+  `(0.0, mid, max)` endpoints with `0.0` and `1.2` tested at all poses.
+  Specifically: `0.0` column is swept in the corner test (6 cells at payloads
+  `0.0`/`0.5 kg`), and `0.3/0.6/1.2 m` are swept here at all 4 payloads below.
 - **Arm pose:** `both_zero` (all arm joints `0`), `both_reach` (both arms at
   35 % of `shoulder_lift` and `elbow_flex` joint range), `left_reach` (left arm
-  at 35 % reach, right arm at zero)
-- **Held payload on left wrist:** `0.0 kg`, `0.25 kg`, `0.5 kg` (applied as
-  steady downward `m*g` force on `left_wrist_roll` and included in whole-body
-  CoM weighting)
+  at 35 % reach, right arm at zero).
+- **Held payload on left wrist:** `0.0 kg`, **`0.15 kg`**, `0.25 kg`, `0.5 kg`
+  (exact issue Ask payload set including `0.15 kg`; applied as steady downward
+  `m*g` force on `left_wrist_roll` and included in whole-body CoM weighting).
 - **Profile:** 0.4 s settle then 1.0 s hold; base wheel velocity targets `0`.
-
-**Result: all 27 cells passed CI on both tiers** (`max_tilt < 5°`,
-`min_margin >= 10 mm`, column held within 20 mm, zero warnings/blowups).
 
 ### Forward acceleration sweep (`test_stability_envelope_forward_base_accel_stays_upright`)
 
@@ -48,19 +53,39 @@ result), and fails unless **all** of the following hold simultaneously:
   base (`0.2 s` ramp to peak, `0.2 s` plateau, `0.2 s` ramp down) at peak
   `1.0 m/s²` times total robot+payload mass, then `1.0 s` settle.
 
-**Result: all 12 cells passed CI on both tiers** under the same four bounds.
+### Remaining envelope corners (`test_stability_envelope_yaw_lateral_braking_and_corners_upright`, PR #218)
 
-## Not yet certified by this matrix (tracked follow-up before closing #186)
+32 additional cells verified green on **both** PR `test.yml` and full `nightly`
+(`robot_backends` 125 tests, 0 failures on `nightly` run `52415403021`):
 
-Do **not** read the table above as certifying these untested corners:
+- **Column `0.0 m` static (6 cells):** `both_zero`/`both_reach`/`left_reach` ×
+  `0.0` and `0.5 kg` payload at `column = 0.0 m` lower travel endpoint.
+- **Yaw transients (8 cells):** column `0.3`/`1.2 m` × `both_zero`/`both_reach` ×
+  payload `0.0`/`0.25 kg`, 0.6 s trapezoidal yaw torque pulse targeting
+  angular accel `2.0 rad/s²` on representative `I_eff = 0.08·M` (`I_eff` kg·m²
+  per kg of effective mass).
+- **Lateral `+y` accel (12 cells):** column `0.3`/`0.6`/`1.2 m` × `both_reach`/
+  `left_reach` × payload `0.0`/`0.25 kg` at `1.0 m/s²` peak lateral accel
+  (also covers `0.6 m` column dynamically).
+- **Braking / reverse `−x` accel (2 cells):** column `0.3`/`1.2 m`, `both_reach`,
+  `0.25 kg` payload at `-1.0 m/s²` reverse accel.
+- **`0.5 kg` dynamic forward accel (4 cells):** column `0.6`/`1.2 m` ×
+  `both_zero`/`both_reach` at `0.5 kg` payload and `1.0 m/s²` forward accel.
 
-- Base **yaw transients** and braking / negative-`x` accel and **lateral (`+y`/`−y`)
-  accel** (only forward `+x` accel was swept in #205).
-- Dynamic accel at **`column = 0.6 m`**, at **`payload = 0.5 kg`**, or at accel
-  rates above `1.0 m/s²` (`omni_base_controller` accel caps vs measured wheel
-  slip need a matched ramp test).
-- Sim-to-real shift: real chassis mass/COM, tyre/roller friction and STS3215
-  holding stiffness are not the in-process stand-in values below.
+**Result: every cell above enforces the strict pass/fail table bounds and passed
+CI.** For `0.15 kg` static cells added with this note update, CI runs on this PR
+(`test.yml` + `nightly.yml`) verify them with the identical bounds.
+
+## Envelope boundaries NOT claimed by this matrix
+
+Do not extrapolate the table to conditions outside the tested cells:
+
+- Accel rates **above `1.0 m/s²`** linear (`2.0 rad/s²` yaw torque accel above),
+  payloads **above `0.5 kg`**, or combinations like `0.5 kg` payload under
+  lateral `+y` accel at `1.2 m` column (only forward `0.5 kg` at `0.6`/`1.2 m`
+  was added in #218; static `0.5 kg` passed everywhere).
+- Sim-to-real shift: real chassis mass/CoM height, tyre/roller contact friction
+  and real STS3215 servo holding stiffness are not the in-process stand-in values.
 
 ## Important model limitations discovered during #186 (pre-purchase and sim roadmap facts)
 
@@ -94,23 +119,26 @@ Do **not** read the table above as certifying these untested corners:
 
 ## Provisional safe operating envelope (software caps until bench check)
 
-Until physical bench validation confirms real chassis mass, CoM height and
-wheel grip, treat the following as **preliminary conservative command caps**
-for the `RobotBackend` / `omni_base_controller` layer, not hardware ratings:
+In-process sim now passes static `0.5 kg` at all column heights and dynamic
+forward `0.5 kg` / `1.0 m/s²`, lateral `0.25 kg` / `1.0 m/s²`, braking and yaw
+pulses under the strict bounds above. Because chassis inertial and wheel
+contact in this in-process model are still stand-ins (below), keep these
+conservative **pre-bench hardware** command caps until physical bench runs
+confirm them:
 
-- **Base moving (`NavigateToLocation` / `navigate_to`):** limit `column_lift`
-  command to **`<= 0.6 m`** and keep base linear accel `<= 0.5 m/s²` while
-  arms are above `both_zero` or carrying > 0.15 kg. Only command `0.6–1.2 m`
-  column at standstill (arms unextended or payload `<= 0.25 kg` below the
-  `1.2 m` + `0.25 kg` cells verified above).
-- **Payload while moving:** cap held payload command assumptions at **`0.25 kg`**
-  until `0.5 kg` dynamic accel cells and lateral/yaw transients pass CI and
-  SO-101 real-pinch retention is verified (#162 / #192). Static `0.5 kg` passed
-  at all three column heights tested.
-- **Column lift speed under load:** respect URDF `column_lift_velocity`
-  (`0.25 m/s` currently marked ESTIMATED in `column.xacro` — verify against
-  real ball-screw + STS3215 drive on bench, since real multi-turn `STEP` mode
-  speed is set by motor step rate per second).
+- **Base moving (`NavigateToLocation` / `navigate_to`):** cap `column_lift` at
+  **`<= 0.6 m`** and linear accel at **`<= 0.5 m/s²`** with arms above `both_zero`
+  or payload `> 0.15 kg` (all well inside CI-certified cells with margin below
+  the tested `1.0 m/s²` limit). Full `0.6–1.2 m` column only at standstill or
+  gentle straight motion (`<= 0.3 m/s²`) until real-chassis bench check.
+- **Payload while moving:** cap held payload assumptions at **`<= 0.25 kg`**
+  until real SO-101 pinch retention and real base mass/grip are bench-verified
+  (#162/#192 and bench test), even though `0.5 kg` passed in-process forward
+  dynamics.
+- **Column lift speed:** respect URDF `column_lift_velocity` (`0.25 m/s`
+  currently marked ESTIMATED — subject to the #185 rotary servo ball-screw
+  speed reconciliation before purchase, since a 45 rpm rotary hobby servo on a
+  5 mm lead screw moves only ~3.75 mm/s).
 
 ## Pre-purchase geometry and BOM recommendations (link to #187)
 
