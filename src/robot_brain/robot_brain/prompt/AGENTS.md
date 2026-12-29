@@ -48,6 +48,7 @@ the **world frame** — the same frame every pose in the observation uses.
 | `extend_column` | `height` | Set the lift column height in metres. Raises both shoulders with it. |
 | `open_gripper` | `side` | Open the jaws. Releases anything held, where it is. |
 | `close_gripper` | `side` | Close the jaws. Closing on nothing is fine, it just grips nothing. |
+| `pick_and_place` | `object_id`, `pose`, `target_location`, `side` | Pick `object_id` and place it at `pose` or a named `target_location` in one atomic move on the physical track. Give exactly one of `pose` or `target_location` (required). `side` optional: leave it out to use the default right arm. |
 
 ## What you get back
 
