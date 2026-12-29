@@ -119,7 +119,7 @@ class _WheelNavStack:
         self.joint_msgs = 0
 
     def logs(self):
-        return ''.join(self.output[-400:])
+        return ''.join(self.output[-1200:])
 
     def __enter__(self):
         import rclpy
@@ -213,6 +213,43 @@ class _WheelNavStack:
                 return
         raise AssertionError(f'timed out waiting for {what}:\n{self.logs()}')
 
+    def lifecycle_is_active(self, node_name):
+        from lifecycle_msgs.msg import State
+        from lifecycle_msgs.srv import GetState
+        client = self.node.create_client(GetState, f'/{node_name}/get_state')
+        try:
+            if not client.service_is_ready():
+                return False
+            fut = client.call_async(GetState.Request())
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not fut.done():
+                self.executor.spin_once(timeout_sec=0.05)
+            if not fut.done() or fut.result() is None:
+                return False
+            return (fut.result().current_state.id
+                    == State.PRIMARY_STATE_ACTIVE)
+        finally:
+            self.node.destroy_client(client)
+
+    def base_velocity_controller_active(self):
+        from controller_manager_msgs.srv import ListControllers
+        client = self.node.create_client(
+            ListControllers, '/controller_manager/list_controllers')
+        try:
+            if not client.service_is_ready():
+                return False
+            fut = client.call_async(ListControllers.Request())
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not fut.done():
+                self.executor.spin_once(timeout_sec=0.05)
+            if not fut.done() or fut.result() is None:
+                return False
+            return any(
+                c.name == 'base_velocity_controller' and c.state == 'active'
+                for c in fut.result().controller)
+        finally:
+            self.node.destroy_client(client)
+
     def read_world(self):
         from robot_world import WorldDocument
         import json
@@ -266,6 +303,20 @@ def test_navigate_to_location_under_wheel_odometry_non_ground_truth():
                 return False
 
         h.wait_until(_tf_ready, 'TF odom->base_link and map->base_link', 60.0)
+
+        # Wait for Nav2 lifecycle ACTIVE and base velocity controller active
+        # (mirrors test_pr3_navigate.py's proven ladder). semantic_nav's own
+        # action server is created in __init__ long before Nav2 finishes
+        # activation; bt_navigator action server is also advertised before
+        # lifecycle ACTIVE, so checking server_is_ready alone races activation
+        # and gets 'Nav2 rejected the navigation goal' (measured run 52432409937).
+        for nav_node in ('planner_server', 'controller_server', 'bt_navigator'):
+            h.wait_until(
+                lambda n=nav_node: h.lifecycle_is_active(n),
+                f'{nav_node} lifecycle PRIMARY_STATE_ACTIVE', 120.0)
+        h.wait_until(
+            h.base_velocity_controller_active,
+            'base_velocity_controller active', 120.0)
 
         client = ActionClient(h.node, NavigateToLocation, '/navigate_to_location')
         try:
