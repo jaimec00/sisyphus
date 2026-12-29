@@ -378,9 +378,12 @@ def test_navigate_to_location_under_wheel_odometry_non_ground_truth():
                 f'wheel-odometry localization drift {loc_err_xy:.4f} m exceeds explicit '
                 f'budget {MAX_LOCALIZATION_XY_ERROR_M} m (odom=({ox:.3f},{oy:.3f}), '
                 f'ground truth=({gx:.3f},{gy:.3f}))')
+            reanchor_logs = [ln.strip()[-180:] for ln in h.logs().splitlines()
+                             if 're-anchored' in ln]
             assert loc_err_yaw <= MAX_LOCALIZATION_YAW_ERROR_RAD, (
                 f'wheel-odometry yaw drift {math.degrees(loc_err_yaw):.2f} deg exceeds '
-                f'budget {math.degrees(MAX_LOCALIZATION_YAW_ERROR_RAD):.1f} deg')
+                f'budget {math.degrees(MAX_LOCALIZATION_YAW_ERROR_RAD):.1f} deg '
+                f'(reanchor_warns={len(reanchor_logs)}, last={reanchor_logs[-3:]})')
             assert gt_dx >= MIN_GROUND_TRUTH_DX_M, (
                 f'base ground-truth forward motion {gt_dx:.3f} m < {MIN_GROUND_TRUTH_DX_M} m '
                 '(wheels may be spinning without driving base)')

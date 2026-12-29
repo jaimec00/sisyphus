@@ -1695,7 +1695,8 @@ class GraspSequencer:
 
     def align_pads_to_object(self, base_goal, jaw_angle=None, *, object_id=None,
                              tolerance_m=None, max_iterations=None,
-                             settle_s=None, flat_jaw_anchor=True):
+                             settle_s=None, flat_jaw_anchor=True,
+                             hold_ref_joints=None):
         """Servo the pads onto the object's centre, measured from the sim (R5).
 
         A friction pinch needs the two 20 mm pads centred on a 50 mm part to a
@@ -1726,6 +1727,11 @@ class GraspSequencer:
         cycle ending with -11 mm goal-y windup and skewed jaws). Local 6D
         never falls back to the global grid on ``prefer_local=True``.
 
+        ``hold_ref_joints`` (optional keyword-only) overrides
+        ``GRIP_REFERENCE_JOINTS`` as the orientation-hold reference joint vector
+        when ``flat_jaw_anchor=True``; ``None`` (default) keeps
+        ``GRIP_REFERENCE_JOINTS`` unchanged.
+
         ``ALIGN_TOLERANCE_M`` (0.005 m), gain, iteration budget and every
         acceptance bound are unchanged. Returns ``(goal, history)`` where
         ``history`` stays ``[(index, error_norm), ...]``.
@@ -1741,7 +1747,11 @@ class GraspSequencer:
         best = None
         flat_jaw = (bool(flat_jaw_anchor)
                     and getattr(self, '_side', 'right') == 'right')
-        hold_joints = list(GRIP_REFERENCE_JOINTS) if flat_jaw else []
+        hold_joints = []
+        if flat_jaw:
+            ref_j = (GRIP_REFERENCE_JOINTS if hold_ref_joints is None
+                     else hold_ref_joints)
+            hold_joints = list(ref_j)
         if flat_jaw:
             seed0 = []
             try:

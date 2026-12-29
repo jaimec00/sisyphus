@@ -1401,11 +1401,16 @@ def test_carry_measurement_method_present_on_sequencer():
     assert pp.CARRY_MICRO_STEP_M == pytest.approx(0.018)
 
 
-def test_pick_and_place_sequence_calls_align_with_flat_jaw_anchor_false(monkeypatch):
-    """Pin pick_and_place opting out of flat_jaw_anchor so lift-seed hold anchor is used."""
+def test_pick_and_place_sequence_uses_horizontal_jaw_reference_anchor():
+    """Pin pick_and_place using horizontal-jaw anchor that also reaches placement."""
     import inspect
     src = inspect.getsource(pp.PickAndPlaceSequencer.pick_and_place)
-    assert 'flat_jaw_anchor=False' in src
+    assert 'flat_jaw_anchor=True' in src
+    assert 'hold_ref_joints=PICK_PLACE_REFERENCE_JOINTS' in src
+    assert len(pp.PICK_PLACE_REFERENCE_JOINTS) == 5
+    assert all(isinstance(v, float) for v in pp.PICK_PLACE_REFERENCE_JOINTS)
+    # grasp_and_carry's proven anchor is unchanged:
+    assert gs.GRIP_REFERENCE_JOINTS == (0.26, 1.025, 1.727, -0.527, -0.021)
 
 
 def test_lower_uses_measured_prelift_rest_height_for_floor_when_available():

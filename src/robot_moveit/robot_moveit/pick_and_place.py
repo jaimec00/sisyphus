@@ -261,6 +261,24 @@ LOWER_XY_SETTLE_MAX_LEGS = 6
 LOWER_XY_SETTLE_STEP_M = 0.012
 LOWER_XY_SETTLE_MIN_GAIN_M = 0.001
 
+#: Horizontal-jaw orientation anchor for ``pick_and_place`` transport/lower.
+#:
+#: ``grasp_and_carry`` uses ``GRIP_REFERENCE_JOINTS`` (``jaw_z ~ -0.02``), whose
+#: 10 deg cone holds the narrow-edge part through lift+carry (12/12 CI) but
+#: cannot reach fixed placement ``(0.150, -0.2558)`` (min pad XY ~ 32 mm -> 3D
+#: error above 30 mm limit). The earlier lift-seed anchor reached placement
+#: but ended with ``jaw_z ~ -0.235`` (13.6 deg jaw-plate roll skew) which
+#: toppled the narrow-edge remote during carry/lower.
+#:
+#: This anchor rotates ``GRIP_REFERENCE_JOINTS`` by ``+0.218`` rad on ``q0``
+#: (axis ``-z`` -> world yaw ``-12.5`` deg; ``jaw_z`` invariant under world-z
+#: rotation) and relaxes ``q3`` to ``-0.447``: its 10 deg cone contains both a
+#: horizontal-jaw grasp (offline URDF-FK align ``3.65 mm`` in 4 steps, ``jaw_z``
+#: ~ ``+0.04``) and placement with ``xy_err`` ~ ``11 mm`` and ``jaw_z`` ~ ``-0.05``
+#: (part orientation yaw ~ 15 deg << 45 deg limit). ``grasp_and_carry`` keeps
+#: ``GRIP_REFERENCE_JOINTS`` unchanged.
+PICK_PLACE_REFERENCE_JOINTS = (0.478, 1.025, 1.727, -0.447, -0.021)
+
 #: The upright ``remote`` stands on its 0.18 x 0.02 m edge, so its centre is
 #: half its 0.05 m face height (local +y) above the support it rests on
 #: (``REMOTE_DIMS[1] / 2`` = 0.025 m; the fixture document's z is 15 mm low and
@@ -669,12 +687,14 @@ class PickAndPlaceSequencer(GraspSequencer):
             self._stage(result, 'open_jaws', lambda: self.set_jaw(OPEN_ANGLE))
             self._stage(result, 'pre_close',
                         lambda: self.set_jaw(PRE_CLOSE_RAD))
-            # Use measured first-lift joints as transport/lower hold anchor
-            # (PREFER family reaches fixed placement target inside 10 deg cone;
-            # GRIP_REFERENCE_JOINTS branch is for direction-agnostic carry R6).
+            # Use horizontal-jaw anchor whose 10 deg cone reaches both grasp and
+            # fixed placement (keeps jaw_z ~ -0.05 so narrow-edge part is not
+            # carried/lowered on a -0.235 roll-skewed jaw face).
             base, result.alignment = self._stage(
                 result, 'align',
-                lambda: self.align_pads_to_object(base, flat_jaw_anchor=False))
+                lambda: self.align_pads_to_object(
+                    base, flat_jaw_anchor=True,
+                    hold_ref_joints=PICK_PLACE_REFERENCE_JOINTS))
             result.grip_geometry = self._stage(
                 result, 'measure_grip_geometry', self.grip_geometry)
             self._log('measured grip geometry: %s'
