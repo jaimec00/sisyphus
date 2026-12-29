@@ -224,13 +224,14 @@ class Ros2Gateway:
             return False, err
         return bool(resp.success), str(resp.message or '')
 
-    def pick_and_place(self, *, object_id, pose, side_value, timeout_s):
-        """Send opt-in ``PickAndPlace`` action goal."""
+    def pick_and_place(self, *, object_id, pose, side_value, timeout_s,
+                       target_location=''):
+        """Send ``PickAndPlace`` action goal (explicit pose or named target_location)."""
         goal = PickAndPlace.Goal()
         goal.object_id = str(object_id or '')
         goal.use_target_pose = pose is not None
         goal.target_pose = to_ros_pose(pose) if pose is not None else RosPose()
-        goal.target_location = ''
+        goal.target_location = str(target_location or '') if pose is None else ''
         goal.arm = str(side_value)
         return self._call_action(
             self._pp_client, goal, timeout_s, 'pick_and_place')

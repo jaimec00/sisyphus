@@ -219,7 +219,8 @@ class RosBackendRuntime:
 
 def make_ros_backend(*, column_limits=(0.0, 1.2),
                      grasp_place_enabled: bool = True,
-                     grasp_place_timeout_s: float = 180.0,
+                     grasp_place_timeout_s: float = 480.0,
+                     location_timeout_s: float = 240.0,
                      supported_sides=(Side.RIGHT,),
                      preferred_side: Side = Side.RIGHT,
                      runtime: RosBackendRuntime | None = None,
@@ -245,6 +246,7 @@ def make_ros_backend(*, column_limits=(0.0, 1.2),
             preferred_side=preferred_side,
             column_limits=(float(column_limits[0]), float(column_limits[1])),
             grasp_place_timeout_s=float(grasp_place_timeout_s),
+            location_timeout_s=float(location_timeout_s),
             grasp_place_enabled=bool(grasp_place_enabled))
         return backend, rt
     except Exception:

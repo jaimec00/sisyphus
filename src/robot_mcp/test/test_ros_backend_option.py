@@ -175,9 +175,11 @@ def test_ros_factory_passes_safety_column_limits_and_keeps_grasp_bridge_off(monk
 
     calls = {}
 
-    def fake_make_ros_backend(*, column_limits, grasp_place_enabled):
+    def fake_make_ros_backend(*, column_limits, grasp_place_enabled,
+                              grasp_place_timeout_s):
         calls['limits'] = column_limits
         calls['gpp'] = grasp_place_enabled
+        calls['gpp_timeout'] = grasp_place_timeout_s
         return object(), object()
 
     fake_mod = types.ModuleType('robot_ros_backend.runtime')
@@ -190,3 +192,4 @@ def test_ros_factory_passes_safety_column_limits_and_keeps_grasp_bridge_off(monk
     # Standalone Grasp lacks a place target and Place lacks object_id; PickAndPlace
     # is one atomic chore, so standalone grasp/place must NOT call it blindly.
     assert calls['gpp'] is False
+    assert calls['gpp_timeout'] == 480.0
