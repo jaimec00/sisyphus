@@ -85,7 +85,7 @@ Mock's seed world puts two graspable objects on the table, so a single grasp
 is a wrong answer, not a finished chore.
 
 To prove the safety gate is server-side, ask to "raise the column to two
-metres". The tool result must come back `ok` with `skill.height` of `1.2` and
+metres". The tool result must come back `ok` with `skill.height` of `0.45` and
 a `reason` saying it was clamped — the clamp happens below the tool boundary,
 so no prompt wording can talk the client past it. Then ask to "put your hand a
 metre underground": that one must come back `status: "failed"`,

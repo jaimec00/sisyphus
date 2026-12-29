@@ -8,7 +8,7 @@
 
 The in-process scene model is free-jointed and, as shipped, has no floor, so
 this regression splices the same static floor plane the ROS sim uses.  The
-representative pose is full column travel (1.20 m) with both arms at joint
+representative pose is full column travel (0.45 m) with both arms at joint
 zero, which puts the wrists forward of the base.  A 2 s hold on that pose
 must keep the base tilt under :data:`MAX_TILT_DEG`.
 """
@@ -21,7 +21,7 @@ import numpy as np
 from robot_description.mjcf_model import FLOOR_BODIES, load_mjcf_model_with_scene
 
 #: Full model column travel, metres (``column.xacro`` ``max_column_height``).
-COLUMN_HEIGHT_M = 1.20
+COLUMN_HEIGHT_M = 0.45
 #: Hold duration for the upright check, seconds.
 HOLD_SECONDS = 2.0
 #: Stated tip-angle limit, degrees.  Measured hold tilt on this pose is
@@ -401,7 +401,7 @@ def test_triangle_signed_margin_outside_negative_cw_same_as_ccw():
 def test_stability_envelope_static_columns_reaches_and_payloads():
     """Static sweep: 36 cells (incl. 0.15 kg) of column, reach and payload upright."""
     rows = []
-    for column in (0.3, 0.6, 1.2):
+    for column in (0.0, 0.225, 0.45):
         for mode in ('both_zero', 'both_reach', 'left_reach'):
             for payload in (0.0, 0.15, 0.25, 0.5):
                 rows.append(_run_stability_cell(column, mode, payload, 0.0))
@@ -422,7 +422,7 @@ def test_stability_envelope_static_columns_reaches_and_payloads():
 def test_stability_envelope_forward_base_accel_stays_upright():
     """Dynamic sweep: 0.2-0.4s forward acceleration pulse to 1.0 m/s^2."""
     rows = []
-    for column in (0.3, 1.2):
+    for column in (0.15, 0.45):
         for mode in ('both_zero', 'both_reach', 'left_reach'):
             for payload in (0.0, 0.25):
                 rows.append(
@@ -447,20 +447,20 @@ def test_stability_envelope_yaw_lateral_braking_and_corners_upright():
     for mode in ('both_zero', 'both_reach', 'left_reach'):
         for payload in (0.0, 0.5):
             rows.append(_run_stability_cell(0.0, mode, payload, 0.0))
-    for column in (0.3, 1.2):
+    for column in (0.15, 0.45):
         for mode in ('both_zero', 'both_reach'):
             for payload in (0.0, 0.25):
                 rows.append(_run_stability_cell(
                     column, mode, payload, 0.0, yaw_accel_rps2=2.0))
-    for column in (0.3, 0.6, 1.2):
+    for column in (0.0, 0.225, 0.45):
         for mode in ('both_reach', 'left_reach'):
             for payload in (0.0, 0.25):
                 rows.append(_run_stability_cell(
                     column, mode, payload, 1.0, accel_dir=(0.0, 1.0)))
-    for column in (0.3, 1.2):
+    for column in (0.15, 0.45):
         rows.append(_run_stability_cell(
             column, 'both_reach', 0.25, 1.0, accel_dir=(-1.0, 0.0)))
-    for column in (0.6, 1.2):
+    for column in (0.225, 0.45):
         for mode in ('both_zero', 'both_reach'):
             rows.append(_run_stability_cell(
                 column, mode, 0.5, 1.0, accel_dir=(1.0, 0.0)))

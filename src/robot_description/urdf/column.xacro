@@ -21,7 +21,7 @@
 
   Three things about that shape are deliberate and are the ones to argue with:
 
-  - **The static mast is modeled.** A lift with 1.2 m of travel has a rail that
+  - **The static mast is modeled.** A lift with 0.45 m of travel has a rail that
     is physically there at every joint value; describing only the carriage
     yields a block floating a metre in the air with nothing underneath it —
     invisible to Nav2/MoveIt collision and structurally absent from PR7's MJCF.
@@ -57,12 +57,12 @@
     inherit it.** The parenting stands on kinematic honesty alone.
 
   Recorded contradiction (D31): D26 paraphrases the crib as a "~600 mm linear
-  rail" while `RobotModel` demands **1.20 m of travel**. A single-stage carriage
-  on a 600 mm rail cannot travel 1.20 m, so the two cannot both be literal. The
+  rail" while `RobotModel` demands **0.45 m of travel**. A single-stage carriage
+  on a 600 mm rail cannot travel 0.45 m, so the two cannot both be literal. The
   travel bound wins here — it is the number the Mock, the safety layer and the
   brain already enforce — and the mast is therefore authored *longer* than the
   travel. Whether the real mechanism is a two-stage/telescoping rail (600 mm of
-  rail, 1.2 m of travel) or the travel bound is optimistic is a question for the
+  rail, 0.45 m of travel) or the travel bound is optimistic is a question for the
   Nori paper and for PR6, not something to invent an answer to here.
 
   Include-order coupling, stated because it is invisible otherwise: the mount
@@ -107,7 +107,7 @@
        *not* folded into the limits. Which of the two `RobotModel.column_height`
        itself means is PR6's to reconcile (D31). -->
   <xacro:property name="min_column_height" value="0.00"/>
-  <xacro:property name="max_column_height" value="1.20"/>
+  <xacro:property name="max_column_height" value="0.45"/>
 
   <!-- ESTIMATED: the mast's cross-section, m. An aluminium linear-rail
        extrusion of roughly this size is what a single-servo lead-screw lift is
@@ -120,7 +120,7 @@
        carriage flush with the end of its own rail is a mechanism with no hard
        stop and no room for the lead screw's end bearing. 50 mm is a guess with
        the right sign. -->
-  <xacro:property name="column_rail_overtravel" value="0.05"/>
+  <xacro:property name="column_rail_overtravel" value="0.07"/>
 
   <!-- ESTIMATED: the carriage / mount plate that rides the rail and carries the
        arms and the head, m. Wider and deeper than the rail because it wraps it;
@@ -175,7 +175,7 @@
 
        Note the *height* bounds above are deliberately the opposite: there,
        policy equals capability (`limits.yaml`'s `column.min/max_height` are
-       0.00/1.20 too), and that is correct — a position clamp's job is to stop
+       0.00/0.45 too), and that is correct — a position clamp's job is to stop
        at the mechanical stop, not short of it.
 
        Residue, since a placeholder that now carries a constraint invites

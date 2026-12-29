@@ -54,7 +54,7 @@ the chassis are tied together *relationally* -- the rail must clear the chassis
 it stands on and must span the travel its own carriage is allowed, both read
 off the model, so retuning any of them keeps the constraint. The lift's axis is
 checked after composing every rpy between it and ``base_link``, because a
-column that lifts sideways satisfies "prismatic, 0.00-1.20" perfectly. Four
+column that lifts sideways satisfies "prismatic, 0.00-0.45" perfectly. Four
 column assertions exist because a review round caught the claim they now pin:
 the datum's height at zero travel (stated in three documents with one of the
 two joint origins left out, and wrong by 585 mm); the lift's velocity limit
@@ -307,7 +307,7 @@ DRIVER_MATRIX_TOL = 1e-9
 #: What closes it is PR6: once `RobotModel`'s defaults come from this URDF the
 #: copy disappears rather than needing to be maintained.
 ROBOT_MODEL_MIN_COLUMN_HEIGHT_M = 0.0
-ROBOT_MODEL_MAX_COLUMN_HEIGHT_M = 1.20
+ROBOT_MODEL_MAX_COLUMN_HEIGHT_M = 0.45
 
 #: The safety layer's column speed cap, transcribed from `velocity.column` in
 #: `src/robot_safety/robot_safety/limits.yaml` -- the *policy* limit on how

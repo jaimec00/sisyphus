@@ -20,9 +20,10 @@
 column:
   # Column fully stowed. The base frame's z origin, i.e. no extension.
   min_height: 0.0
-  # Enough to reach a standard worktop (~0.9 m) and a low shelf, short of the
-  # ceiling-strike and tip-over regime a taller extension would open up.
-  max_height: 1.2
+  # Reconciled model travel on the BOM 600 mm rail kit (~0.50 m usable stroke,
+  # soft limit strictly inside endstops). Mount datum reaches 0.645 m above
+  # axle height at max, reaching a 0.90 m counter top with SO-101 reach (#185).
+  max_height: 0.45
 
 # Speed caps per body axis. Keys are the MotionAxis member values; all three
 # must be present, so adding an axis to the enum is a load error until it is

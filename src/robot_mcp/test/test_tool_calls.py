@@ -78,7 +78,7 @@ async def test_reset_undoes_what_the_tools_did(backend, reference):
 
 #: A run touching every skill tool once, with its arguments in wire form.
 FULL_RUN = (
-    ('extend_column', {'height': 0.6}),
+    ('extend_column', {'height': 0.3}),
     ('open_gripper', {'side': 'right'}),
     ('close_gripper', {'side': 'right'}),
     ('move_gripper', {'side': 'left', 'pose': Pose.from_xyz(0.4, 1.9, 0.8).to_dict()}),
