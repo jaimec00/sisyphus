@@ -1104,3 +1104,55 @@ def test_loaded_transport_scaling_gentler_than_unloaded_default():
     """Loaded transport scaling stays below the node's unloaded 0.5 defaults."""
     assert 0.0 < gs.LIFT_VELOCITY_SCALING < gs.DEFAULT_VELOCITY_SCALING
     assert 0.0 < gs.LIFT_ACCELERATION_SCALING < gs.DEFAULT_ACCELERATION_SCALING
+
+
+def test_move_preserving_grip_disables_uncompensated_base_retry():
+    """Loaded grip-preserving legs never ask for uncompensated base retry."""
+    from types import SimpleNamespace
+
+    seq = object.__new__(gs.GraspSequencer)
+    seq._hold_ref_joints = None
+    seq.achieved_arm_joints = lambda: [0.1, 1.0, 1.5, -0.5, 0.2]
+    seq._set_parameters = lambda *a, **k: None
+    seq._log = lambda *a, **k: None
+    calls = []
+
+    def _m2w(point, **kwargs):
+        calls.append((point, kwargs))
+        return SimpleNamespace(message='ok')
+
+    seq.move_to_world = _m2w
+    seq._move_preserving_grip((0.2, -0.25, 0.7))
+    assert len(calls) == 1
+    assert calls[0][1].get('allow_nominal_fallback') is False
+    assert seq._hold_ref_joints == [0.1, 1.0, 1.5, -0.5, 0.2]
+
+
+def test_move_to_world_nominal_retry_switch_exact():
+    """Disabled switch raises first failure without retry; default still retries."""
+    from types import SimpleNamespace
+
+    for allow, expect_ok in ((False, False), (True, True)):
+        seq = object.__new__(gs.GraspSequencer)
+        seq._log = lambda *a, **k: None
+        seq._goal_point = lambda wp: (float(wp[0]) + 0.05, float(wp[1]), float(wp[2]))
+        calls = []
+
+        def _move_to(pt, **kwargs):
+            calls.append(tuple(pt))
+            if len(calls) == 1:
+                raise gs.SequenceError('local branch miss')
+            return SimpleNamespace(message='ok-retry')
+
+        seq.move_to = _move_to
+        if allow:
+            out = seq.move_to_world(
+                (0.2, -0.2, 0.7), allow_nominal_fallback=allow)
+            assert out.message == 'ok-retry' and len(calls) == 2
+            assert calls[0] == (0.25, -0.2, 0.7)
+            assert calls[1] == (0.2, -0.2, 0.7)
+        else:
+            with pytest.raises(gs.SequenceError, match='local branch miss'):
+                seq.move_to_world(
+                    (0.2, -0.2, 0.7), allow_nominal_fallback=allow)
+            assert len(calls) == 1 and calls[0] == (0.25, -0.2, 0.7)

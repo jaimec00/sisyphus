@@ -1491,7 +1491,7 @@ class GraspSequencer:
         return self._goal_in_base(world_point)
 
     def move_to_world(self, world_point, velocity_scaling=None,
-                      acceleration_scaling=None):
+                      acceleration_scaling=None, *, allow_nominal_fallback=True):
         """Plan/execute an arm goal at a *world* point, base-compensated (R5).
 
         The goal is re-expressed in the sim's actual base frame (see
@@ -1501,12 +1501,27 @@ class GraspSequencer:
         all. That is a property of the base, not of the goal, so it falls back
         to the nominal frame (the launch's static identity) and lets the goal
         stand or fail on its own merits; the fallback is logged, never silent.
+
+        ``allow_nominal_fallback=False`` (used by ``_move_preserving_grip`` on
+        loaded lift/carry/lower legs) refuses that uncompensated retry: on
+        ``nav=false`` stacks TF ``world -> base_link`` is static identity, so
+        retrying the raw world point sends a *base-frame* goal shifted by the
+        base's world position offset (many cm in x/y/z) -> a sudden pad jump
+        during carry that rips the pinched part out (and still reports
+        ``success=True`` in stage audit!). Better to raise the honest local
+        failure than execute an uncontrolled loaded jump.
         """
         scaling = {'velocity_scaling': velocity_scaling,
                    'acceleration_scaling': acceleration_scaling}
         try:
             return self.move_to(self._goal_point(world_point), **scaling)
         except SequenceError as exc:
+            if not allow_nominal_fallback:
+                self._log('base-compensated goal %s failed (%s); refusing '
+                          'uncompensated retry on grip-preserving leg'
+                          % (tuple(round(float(v), 4) for v in world_point),
+                             exc))
+                raise
             self._log('base-compensated goal %s failed (%s); retrying in the '
                       'nominal base frame'
                       % (tuple(round(float(v), 4) for v in world_point), exc))
@@ -1614,7 +1629,8 @@ class GraspSequencer:
         t_params = time.monotonic()
         self._log('grip-preserving move to %s'
                   % (tuple(round(float(v), 5) for v in world_point),))
-        response = self.move_to_world(world_point)
+        response = self.move_to_world(
+            world_point, allow_nominal_fallback=False)
         self._log('grip-preserving move timing: params %.2fs move %.2fs'
                   % (t_params - t_start, time.monotonic() - t_params))
         # No sim-body queries in per-leg logging: each GetBodyState round
@@ -2015,7 +2031,9 @@ class GraspSequencer:
         -- the pads not straddling the part, the part sliding between the pads,
         the base being pushed by the grasp reaction -- have to be visible in the
         same channel. Each line is one ``GetBodyState`` snapshot, so a failing
-        run carries its own evidence instead of a hypothesis.
+        run carries its own evidence instead of a hypothesis. Also returns
+        ``(obj_minus_pad_dx, dy, dz, jaw_rad, base_x, base_y, base_z, base_yaw_deg)``
+        so stage detail carries the same numbers in failure audit tables.
         """
         try:
             jaw = self.jaw_angle()
@@ -2040,7 +2058,10 @@ class GraspSequencer:
                      jaw, _jaw_gap(jaw),
                      tuple(round(float(v), 4) for v in geometry.jaw_axis)))
         summary = (round(float(offset[0]), 4), round(float(offset[1]), 4),
-                   round(float(offset[2]), 4), round(float(jaw), 4))
+                   round(float(offset[2]), 4), round(float(jaw), 4),
+                   round(float(base[0][0]), 4), round(float(base[0][1]), 4),
+                   round(float(base[0][2]), 4),
+                   round(float(_yaw_deg(base[1])), 2))
         return summary
 
     def _measure_close(self):
