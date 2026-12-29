@@ -774,7 +774,7 @@ def test_clear_goal_constraints_restores_every_parameter_the_sequence_sets():
 
     ``set_goal_constraints`` tightens the axis gate and
     ``_move_preserving_grip``
-    raises the velocity/acceleration scaling to 1.0 (and sets the orientation
+    sets loaded-transport velocity/acceleration scaling (and sets the orientation
     hold and refine seed). ``clear_goal_constraints`` must put back *all* of
     them, including ``axis_min_dot`` and both scaling factors -- previously it
     left the next caller with the 0.95 gate and 1.0 scaling. The restored
@@ -1098,3 +1098,9 @@ def test_set_jaw_default_keeps_three_sample_spaced_publish():
 
     seq.set_jaw(-0.2)
     assert len(sent) == 3 and spins == [0.1, 0.1, 0.1]
+
+
+def test_loaded_transport_scaling_gentler_than_unloaded_default():
+    """Loaded transport scaling stays below the node's unloaded 0.5 defaults."""
+    assert 0.0 < gs.LIFT_VELOCITY_SCALING < gs.DEFAULT_VELOCITY_SCALING
+    assert 0.0 < gs.LIFT_ACCELERATION_SCALING < gs.DEFAULT_ACCELERATION_SCALING

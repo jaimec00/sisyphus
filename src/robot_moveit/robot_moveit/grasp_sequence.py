@@ -437,18 +437,22 @@ DWELL_S = 0.3
 #: pose.
 PRE_LIFT_SETTLE_S = 0.0
 
-#: MoveIt velocity/acceleration scaling for the lift and carry (R2(d)).
-#: RULING M25 raised both from the node's 0.5 default to 1.0 (the controller
-#: accepts 1.0 and plans still execute). The slip is time/velocity driven (the
-#: M22 reduced-harness sweep: 0.689 mm/mm at 5 mm/s falling to 0.172 at 20
-#: mm/s), and on the real stack 1.0 shortened every leg from ~2.1-2.6 s to
-#: ~1.5-1.9 s. Measured on the real stack: at 0.5 the translation delta was
-#: 0.0190-0.0221 m and rise 0.0189-0.0224 m; with 1.0 the delta fell to
-#: 0.0100-0.0135 m (PASS) and the rise rose to 0.0267-0.0296 m (still just
-#: below the 0.03 m floor). Run-to-run contact state still varies. The
-#: inertial transient is negligible at 0.15 kg, so the faster motion is safe.
-LIFT_VELOCITY_SCALING = 1.0
-LIFT_ACCELERATION_SCALING = 1.0
+#: MoveIt velocity/acceleration scaling for loaded lift, carry and lower legs.
+#: Loaded scaling must stay gentler than the node's unloaded 0.5 default:
+#: arm joints have NO URDF <dynamics> damping (MuJoCo damping=0) and pure P
+#: ``<position kp="100">`` actuators (no dampratio), so 1.0-scaled TOTG profiles
+#: (up to 3.5 rad/s and 3.5 rad/s^2 from joint_limits.yaml) drive steep velocity
+#: corners into undamped joint oscillations that vibrate the pinched 0.15 kg
+#: remote out of its friction pinch. Measured on #202 code (6D local DLS already
+#: holds the wrist branch, unlike PR-B's 3D DLS where M25 tuned scaling):
+#: iteration 12 passed full tier 1250/1250 on run 52437881603, then run 52446613050
+#: dropped on lift (rise -0.0017 m, drift 0.066 m) and tilted 15.76 deg at place
+#: (15 deg limit). At 0.3 velocity / 0.2 acceleration scaling, peak joint speed
+#: (~1.05 rad/s) and accel (~0.7 rad/s^2) cut ringing velocity swing and
+#: vibration energy substantially while outer measured loops still deliver
+#: targets. No placement/drift/upright bound and no orientation-hold cap changed.
+LIFT_VELOCITY_SCALING = 0.3
+LIFT_ACCELERATION_SCALING = 0.2
 
 #: Names of the stack's standard nodes/endpoints this capability drives. Every
 #: one is fixed by the composed launch; none is invented here.
