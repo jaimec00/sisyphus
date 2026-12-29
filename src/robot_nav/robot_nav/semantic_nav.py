@@ -68,6 +68,7 @@ at a time, so serialising *them* is correct.
 
 import json
 import time
+import traceback
 
 from geometry_msgs.msg import Pose as RosPose
 from nav2_msgs.action import NavigateToPose
@@ -81,7 +82,10 @@ from robot_skills import Pose
 from robot_world import WorldDocument
 from robot_world_ros_interfaces.srv import GetWorld, SetStartLocation
 
-__all__ = ['SemanticNavNode', 'main', 'pose_from_robot_pose', 'resolve_location']
+__all__ = [
+    'SemanticNavNode', 'WaitBudget', 'main', 'pose_from_robot_pose',
+    'resolve_location',
+]
 
 #: The world query service the location is resolved from (D35/R2).
 GET_WORLD_SERVICE = '/world_query/get_world'
@@ -105,7 +109,13 @@ STATUS_SUCCEEDED = 4
 SERVER_WAIT_S = 30.0
 
 #: How long a NavigateToPose goal gets to complete before the bridge gives up.
+#: Under ``use_sim_time`` this is simulated seconds (see ``WaitBudget``).
 NAVIGATION_TIMEOUT_S = 120.0
+
+#: Outer wall-clock safety ceiling for sim-time waits: timeout * scale + slack.
+#: Bounds a frozen ``/clock`` without cutting off slow real-time factor motion.
+WALL_CEILING_SCALE = 3.0
+WALL_CEILING_SLACK_S = 30.0
 
 
 def pose_from_robot_pose(pose: Pose) -> RosPose:
@@ -160,6 +170,56 @@ def unknown_location_error(name: str, document: WorldDocument) -> str:
     return f'unknown location {name!r}; known locations: {known}'
 
 
+class WaitBudget:
+    """Bounded wait measured in sim seconds when ``use_sim_time`` is active.
+
+    Under ``use_sim_time`` a wall-clock ``time.monotonic()`` deadline expires
+    after ``timeout_s`` of host time even when a loaded runner has only
+    simulated a fraction of that. When ``use_sim_time`` is set and the node
+    clock reports sim time active, expiry is measured in clock nanoseconds,
+    with an outer wall-clock ceiling so a frozen ``/clock`` still bounds the
+    wait. Without active sim time the budget is plain wall-clock seconds.
+
+    ``monotonic`` and clock are duck-typed so unit tests need no ROS graph.
+    """
+
+    def __init__(self, clock, timeout_s: float, use_sim_time: bool, *,
+                 monotonic=time.monotonic) -> None:
+        self._clock = clock
+        self._timeout_s = float(timeout_s)
+        self._timeout_ns = int(timeout_s * 1e9)
+        self._use_sim_time = bool(use_sim_time)
+        self._monotonic = monotonic
+        self._mono_start = monotonic()
+        self._sim_start = clock.now()
+        self._wall_ceiling_s = (
+            timeout_s * WALL_CEILING_SCALE + WALL_CEILING_SLACK_S)
+
+    def _sim_mode(self) -> bool:
+        # Real rclpy Clock.ros_time_is_active is a bool @property; older rclpy
+        # and some test doubles expose a zero-arg method. Support both.
+        active = self._clock.ros_time_is_active
+        is_active = active() if callable(active) else bool(active)
+        return self._use_sim_time and is_active
+
+    def expired(self) -> bool:
+        """Return True when the budget has been spent."""
+        wall_elapsed = self._monotonic() - self._mono_start
+        if self._sim_mode():
+            if wall_elapsed >= self._wall_ceiling_s:
+                return True
+            sim_ns = (self._clock.now() - self._sim_start).nanoseconds
+            return sim_ns >= self._timeout_ns
+        return wall_elapsed >= self._timeout_s
+
+    def timeout_reason(self) -> str:
+        """Return elapsed sim and wall seconds for timeout diagnostics."""
+        wall_elapsed = self._monotonic() - self._mono_start
+        sim_elapsed = (
+            (self._clock.now() - self._sim_start).nanoseconds / 1e9)
+        return f'sim elapsed {sim_elapsed:.1f}s, wall elapsed {wall_elapsed:.1f}s'
+
+
 class SemanticNavNode(Node):
     """Serve ``NavigateToLocation`` by driving Nav2 and updating the world.
 
@@ -175,7 +235,9 @@ class SemanticNavNode(Node):
       counterpart server to appear (they come up alongside this node in the
       bringup).
     * ``navigation_timeout_s`` (double, default 120) -- how long a goal waits
-      for Nav2 to finish.
+      for Nav2 to finish: simulated seconds when ``use_sim_time`` is active
+      (outer wall ceiling ``3x + 30s``), wall seconds otherwise. On timeout
+      the Nav2 goal is cancelled so it cannot keep driving after failure.
     """
 
     def __init__(self) -> None:
@@ -192,6 +254,8 @@ class SemanticNavNode(Node):
         self._world_service = self._string_param('world_service')
         self._set_start_service = self._string_param('set_start_location_service')
         self._navigate_action = self._string_param('navigate_action')
+        self._use_sim_time = self.get_parameter(
+            'use_sim_time').get_parameter_value().bool_value
 
         # The action clients are created last and left disconnected until a
         # goal arrives: the servers come up alongside this node in the bringup,
@@ -236,12 +300,13 @@ class SemanticNavNode(Node):
         for (the module docstring's two-thread note); that split is precisely
         what makes the multi-threaded spin necessary.
         """
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        budget = WaitBudget(self.get_clock(), timeout, self._use_sim_time)
+        while not budget.expired():
             if predicate():
                 return True
             time.sleep(0.05)
-        self.get_logger().error(f'timed out after {timeout:.0f}s waiting for {what}')
+        self.get_logger().error(
+            f'timed out waiting for {what} ({budget.timeout_reason()})')
         return False
 
     def _read_world(self, timeout: float):
@@ -253,6 +318,7 @@ class SemanticNavNode(Node):
                 return None
             future = client.call_async(GetWorld.Request())
             if not self._wait_for(lambda: future.done(), 'the world query', timeout):
+                future.cancel()
                 return None
             response = future.result()
             if response is None:
@@ -284,6 +350,7 @@ class SemanticNavNode(Node):
         goal.pose.pose = goal_pose
         send_future = self._navigate_client.send_goal_async(goal)
         if not self._wait_for(lambda: send_future.done(), 'the goal to be accepted', timeout):
+            send_future.cancel()
             return False, 'Nav2 did not accept the goal in time'
         goal_handle = send_future.result()
         if goal_handle is None or not goal_handle.accepted:
@@ -291,6 +358,8 @@ class SemanticNavNode(Node):
         result_future = goal_handle.get_result_async()
         if not self._wait_for(
                 lambda: result_future.done(), 'Nav2 to finish', timeout):
+            # Never leave Nav2 driving after this bridge reports failure.
+            goal_handle.cancel_goal_async()
             return False, f'Nav2 did not reach the goal within {timeout:.0f}s'
         status = int(result_future.result().status)
         if status != STATUS_SUCCEEDED:
@@ -314,6 +383,7 @@ class SemanticNavNode(Node):
         request.location = location
         future = self._set_start_client.call_async(request)
         if not self._wait_for(lambda: future.done(), 'the world write', timeout):
+            future.cancel()
             return 'world write service did not answer in time'
         response = future.result()
         if response is None:
@@ -325,8 +395,30 @@ class SemanticNavNode(Node):
     # -- the action --------------------------------------------------------
 
     def _execute(self, goal_handle):
-        """Resolve -> drive -> record, and fill the result (R2/R3/R4)."""
+        """Resolve -> drive -> record; internal errors return reasons too.
+
+        Without this guard an exception escaping ``execute_callback`` is
+        swallowed by rclpy into a default-constructed ``Result`` with empty
+        ``error`` -- leaving the brain with ``success=False, error=''`` and no
+        way to reason about what failed.
+        """
         result = NavigateToLocation.Result()
+        try:
+            return self._execute_inner(goal_handle, result)
+        except Exception as exc:  # noqa: BLE001 - report reason, keep server up
+            self.get_logger().error(
+                f'semantic_nav goal failed internally: {traceback.format_exc()}')
+            if result.error == '':
+                result.error = f'{type(exc).__name__}: {exc}'
+            result.success = False
+            try:
+                goal_handle.abort()
+            except Exception:  # noqa: BLE001 - goal may already be terminal
+                pass
+            return result
+
+    def _execute_inner(self, goal_handle, result):
+        """Inner goal body (caller handles unexpected exceptions)."""
         location = goal_handle.request.location
         server_wait = float(self.get_parameter(
             'server_wait_s').get_parameter_value().double_value)
