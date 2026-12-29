@@ -112,6 +112,8 @@ def test_wheel_odom_ekf_mode_wheel_node_params_via_source_ast():
                 for e in expr_call.args[0].elts:
                     if isinstance(e, ast.Constant):
                         parts.append(e.value)
+                    elif isinstance(e, ast.Name) and e.id == 'localization':
+                        parts.append(_lc('localization'))
                     else:
                         assert getattr(e.func, 'id', None) == 'LaunchConfiguration'
                         parts.append(_lc(e.args[0].value))
@@ -224,7 +226,8 @@ def test_wheel_odom_node_publish_tf_and_wz_on_isolated_context():
             node2._tf, node2._pub = tf_rec2, pub_rec2
             node2._on_joint_states(_joint_msg(101.0, [0.0, 0.0, 0.0], WHEEL_JOINT_NAMES))
             node2._on_joint_states(_joint_msg(101.1, [0.2, 0.2, 0.2], WHEEL_JOINT_NAMES))
-            assert len(tf_rec2.items) == 1
+            # One TF per joint message when publish_tf=True (both callbacks).
+            assert len(tf_rec2.items) == 2
             assert len(pub_rec2.items) == 2
         finally:
             node2.destroy_node()
