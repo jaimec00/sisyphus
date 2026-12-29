@@ -389,3 +389,20 @@ def test_pick_and_place_goal_switches_pose_vs_object_id_correctly():
     assert ok2 is True
     g2 = env['pp'].sent_goals[-1]
     assert g2.use_target_pose is False and g2.object_id == 'remote_1'
+
+
+def test_pick_and_place_forwards_target_location_and_pose_precedence():
+    gw, env = _build_env()
+    ok, _ = gw.pick_and_place(
+        object_id='remote_1', pose=None, side_value='right',
+        timeout_s=10.0, target_location='kitchen')
+    assert ok is True
+    g = env['pp'].sent_goals[-1]
+    assert g.use_target_pose is False and g.target_location == 'kitchen'
+    # Explicit pose wins and clears target_location:
+    ok2, _ = gw.pick_and_place(
+        object_id='remote_1', pose=Pose.from_xyz(0.15, -0.25, 0.67),
+        side_value='right', timeout_s=10.0, target_location='kitchen')
+    assert ok2 is True
+    g2 = env['pp'].sent_goals[-1]
+    assert g2.use_target_pose is True and g2.target_location == ''

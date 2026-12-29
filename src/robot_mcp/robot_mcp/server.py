@@ -46,6 +46,7 @@ import argparse
 from dataclasses import replace
 from functools import partial
 import json
+import math
 import os
 from typing import Any, Mapping, Sequence
 
@@ -55,7 +56,7 @@ from mcp.server.stdio import stdio_server
 import mcp_types as types
 from robot_backends import MockBackend, MuJoCoBackend, RobotBackend
 from robot_mcp.guards import ChoreGuard
-from robot_mcp.tools import OBSERVATION_TOOL, RESET_TOOL, TOOL_NAMES, TOOLS
+from robot_mcp.tools import OBSERVATION_TOOL, PICK_PLACE_TOOL, RESET_TOOL, TOOL_NAMES, TOOLS
 from robot_safety import (
     KeepOutBoxGuard,
     NullCollisionGuard,
@@ -65,8 +66,14 @@ from robot_safety import (
     SafetyState,
 )
 from robot_skills import (
+    FailureCode,
     JsonDict,
+    Place,
+    Point,
+    Pose,
+    Quaternion,
     SerializationError,
+    Side,
     Skill,
     skill_from_dict,
     SKILL_KEY,
@@ -283,6 +290,8 @@ class SkillToolRouter:
                 else:
                     observation = self._backend.get_observation()
             return observation.to_dict()
+        if name == PICK_PLACE_TOOL:
+            return await self._call_pick_place_tool(arguments)
         if name not in SKILL_TYPES:
             known = ', '.join(sorted(TOOL_NAMES))
             raise ToolCallError(_UNKNOWN_TOOL, f'unknown tool {name!r} (tools: {known})')
@@ -303,6 +312,78 @@ class SkillToolRouter:
                 result = self._gated_execute(skill)
                 self._chore.after_skill(skill, result.observation)
         return result.to_dict()
+
+    async def _call_pick_place_tool(self, arguments: Mapping[str, Any]) -> JsonDict:
+        """Validate, safety-gate and dispatch the fixed ``pick_and_place`` tool."""
+        allowed_keys = {'object_id', 'pose', 'target_location', 'side'}
+        extra = sorted(set(arguments) - allowed_keys)
+        if extra:
+            raise ToolCallError(
+                _INVALID_ARGUMENTS,
+                f'pick_and_place unknown argument(s): {", ".join(extra)}')
+        object_id = arguments.get('object_id')
+        if not isinstance(object_id, str) or not object_id.strip():
+            raise ToolCallError(
+                _INVALID_ARGUMENTS, 'pick_and_place object_id must be non-blank string')
+        raw_pose = arguments.get('pose')
+        raw_loc = arguments.get('target_location')
+        if raw_loc is not None and not isinstance(raw_loc, str):
+            raise ToolCallError(_INVALID_ARGUMENTS, 'target_location must be string')
+        target_loc = (raw_loc or '').strip()
+        if (raw_pose is None) == (not target_loc):
+            raise ToolCallError(
+                _INVALID_ARGUMENTS,
+                'pick_and_place needs exactly one of pose or target_location')
+        pose_obj = None
+        if raw_pose is not None:
+            if not isinstance(raw_pose, Mapping):
+                raise ToolCallError(_INVALID_ARGUMENTS, 'pose must be an object')
+            p_allowed = {'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw'}
+            p_extra = sorted(set(raw_pose) - p_allowed)
+            if p_extra or any(k not in raw_pose for k in ('x', 'y', 'z')):
+                raise ToolCallError(
+                    _INVALID_ARGUMENTS,
+                    'pose requires x,y,z and optional qx,qy,qz,qw (no extra keys)')
+            try:
+                vals = {k: float(raw_pose[k]) for k in ('x', 'y', 'z') if k in raw_pose}
+                q_defaults = {'qx': 0.0, 'qy': 0.0, 'qz': 0.0, 'qw': 1.0}
+                qvals = {k: float(raw_pose.get(k, d)) for k, d in q_defaults.items()}
+            except (TypeError, ValueError) as exc:
+                raise ToolCallError(_INVALID_ARGUMENTS, f'bad pose number: {exc}')
+            if not all(math.isfinite(v) for v in list(vals.values()) + list(qvals.values())):
+                raise ToolCallError(_INVALID_ARGUMENTS, 'pose values must be finite')
+            pose_obj = Pose(
+                Point(vals['x'], vals['y'], vals['z']),
+                Quaternion(qvals['qx'], qvals['qy'], qvals['qz'], qvals['qw']))
+        side_raw = arguments.get('side')
+        if side_raw is not None and side_raw not in ('left', 'right'):
+            raise ToolCallError(_INVALID_ARGUMENTS, "side must be 'left' or 'right'")
+        side_enum = Side(side_raw) if side_raw is not None else None
+
+        from robot_ros_backend.pick_place_skill import RosPickAndPlaceCall
+        call = RosPickAndPlaceCall(
+            object_id=object_id, target_pose=pose_obj,
+            target_location=target_loc if target_loc else None, side=side_enum)
+
+        if pose_obj is not None:
+            state = SafetyState(observation=self._backend.get_observation())
+            verdict = self._safety.filter(Place(pose=pose_obj, side=side_enum), state)
+            if isinstance(verdict, SafetyEvent):
+                return SkillResult.failure(
+                    call, state.observation, FailureCode.REJECTED,
+                    f'safety layer refused pick_and_place target pose: {verdict.detail}').to_dict()
+
+        async with self._lock:
+            hook = getattr(self._backend, 'pick_and_place', None)
+            if not callable(hook):
+                return SkillResult.failure(
+                    call, self._backend.get_observation(),
+                    FailureCode.UNSUPPORTED_SKILL,
+                    'backend does not provide pick_and_place bridge (use --backend ros)').to_dict()
+            result = self._backend.pick_and_place(
+                object_id=call.object_id, target_pose=call.target_pose,
+                target_location=call.target_location, side=call.side)
+            return result.to_dict()
 
     def _gated_execute(self, skill: Skill) -> SkillResult:
         """Run ``skill`` through the safety layer, then (if allowed) the backend.
@@ -521,7 +602,7 @@ def _make_ros_backend_and_runtime():
     column = default_safety_layer().limits.column
     return make_ros_backend(
         column_limits=(column.min_height, column.max_height),
-        grasp_place_enabled=False)
+        grasp_place_enabled=False, grasp_place_timeout_s=480.0)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

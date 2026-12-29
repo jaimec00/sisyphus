@@ -73,8 +73,11 @@ skills resolves deterministically to `right` and `side='left'` is refused with
 `unsupported_skill` until left-arm parity lands (#192). Standalone `grasp`/`place`
 do NOT call `PickAndPlace` blindly (`grasp_place_enabled=False`): `PickAndPlace`
 is one atomic `object_id`+target chore while `Grasp` carries no target and
-`Place` carries no `object_id` (the part is already held); an explicit atomic
-pick-and-place bridge is tracked separately under #190. Reset is disabled at the MCP router
+`Place` carries no `object_id` (the part is already held); the atomic
+`PickAndPlace` action is instead exposed as a dedicated fixed MCP tool
+`pick_and_place` (`object_id` + `pose` OR `target_location`, `side` optional)
+routed to `RosRobotBackend.pick_and_place` through `SafetyLayer` on an explicit
+target pose. Reset is disabled at the MCP router
 (`allow_reset=False`, `reset_disabled`) and the backend's own reset is only
 zero-velocity + measured-position hold, never a seed teleport. `--backend ros`
 imports its runtime lazily, so `mock`/`mujoco` and default startup stay

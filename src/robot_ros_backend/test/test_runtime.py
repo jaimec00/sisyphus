@@ -234,6 +234,7 @@ def test_make_ros_backend_wires_gateway_limits_sides_and_opt_in_grasp():
         grasp_place_timeout_s=123.0, runtime=rt, gateway_factory=gw_factory)
     assert out_rt is rt
     assert backend._column_min == 0.0 and backend._column_max == 0.45
+    assert backend._location_timeout_s == 240.0
 
     res_left = backend.execute(Grasp('remote_1', side=Side.LEFT))
     assert res_left.succeeded is False

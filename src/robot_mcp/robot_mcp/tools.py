@@ -8,9 +8,9 @@
 
 The seven skill tools are generated from :data:`~robot_skills.SKILL_TYPES` --
 name, description and argument schema all come from the skill class itself
-(:mod:`robot_mcp.schemas`).  :data:`FIXED_TOOLS` is the small hand-written
-addendum for the two backend calls that are *not* skills, ``get_observation``
-and ``reset``.
+(:mod:`robot_mcp.schemas`).  The fixed addendum covers backend/chore calls that
+are not single primitive skills: ``get_observation``, ``reset`` and the atomic
+``pick_and_place`` bridge.
 
 The catalogue is built once, at import time, so a skill the mapper cannot
 describe (or one that collides with a fixed tool name) fails the import rather
@@ -27,6 +27,7 @@ __all__ = [
     'build_tools',
     'FIXED_TOOL_NAMES',
     'OBSERVATION_TOOL',
+    'PICK_PLACE_TOOL',
     'RESET_TOOL',
     'TOOL_NAMES',
     'TOOLS',
@@ -38,8 +39,12 @@ OBSERVATION_TOOL = 'get_observation'
 #: Name of the tool restoring the backend's seed world.
 RESET_TOOL = 'reset'
 
+#: Name of the atomic pick-and-place chore tool (ROS PickAndPlace action bridge).
+PICK_PLACE_TOOL = 'pick_and_place'
+
 #: The tools that are not skills, in listing order.
-FIXED_TOOL_NAMES: tuple[str, ...] = (OBSERVATION_TOOL, RESET_TOOL)
+FIXED_TOOL_NAMES: tuple[str, ...] = (
+    OBSERVATION_TOOL, RESET_TOOL, PICK_PLACE_TOOL)
 
 _RESULT_NOTE = (
     'Returns the SkillResult dict (schema_version 1): "skill", "status" '
@@ -61,7 +66,39 @@ _FIXED_DESCRIPTIONS: dict[str, str] = {
         'far.\n\nReturns the Observation dict of the restored scene, in the '
         'same shape as get_observation.'
     ),
+    PICK_PLACE_TOOL: (
+        'Run one atomic real-contact pick-and-place of object_id to an explicit '
+        'pose OR a named target_location on the ros backend (bridges the ROS '
+        'PickAndPlace action; on backends without that bridge returns failed '
+        'SkillResult with code unsupported_skill). Gated by the safety layer '
+        'on an explicit target pose. ' + _RESULT_NOTE
+    ),
 }
+
+
+def _pick_and_place_schema() -> dict:
+    """Return closed JSON schema for the ``pick_and_place`` tool arguments."""
+    num = {'type': 'number'}
+    return {
+        'type': 'object',
+        'properties': {
+            'object_id': {'type': 'string'},
+            'pose': {
+                'type': 'object',
+                'properties': {
+                    'x': dict(num), 'y': dict(num), 'z': dict(num),
+                    'qx': dict(num), 'qy': dict(num),
+                    'qz': dict(num), 'qw': dict(num),
+                },
+                'required': ['x', 'y', 'z'],
+                'additionalProperties': False,
+            },
+            'target_location': {'type': 'string'},
+            'side': {'type': 'string', 'enum': ['left', 'right']},
+        },
+        'required': ['object_id'],
+        'additionalProperties': False,
+    }
 
 
 def _check_name_collisions(skill_names: tuple[str, ...], fixed_names: tuple[str, ...]) -> None:
@@ -88,7 +125,7 @@ def _skill_description(skill_type: type[Skill]) -> str:
 
 
 def build_tools() -> tuple[types.Tool, ...]:
-    """Return the full tool catalogue: the skills, then the two fixed tools."""
+    """Return the full tool catalogue: the skills, then the fixed tools."""
     skill_names = tuple(sorted(SKILL_TYPES))
     _check_name_collisions(skill_names, FIXED_TOOL_NAMES)
     tools = [
@@ -103,7 +140,8 @@ def build_tools() -> tuple[types.Tool, ...]:
         types.Tool(
             name=name,
             description=_FIXED_DESCRIPTIONS[name],
-            inputSchema=no_arguments_schema(),
+            inputSchema=(_pick_and_place_schema()
+                         if name == PICK_PLACE_TOOL else no_arguments_schema()),
         )
         for name in FIXED_TOOL_NAMES
     ]

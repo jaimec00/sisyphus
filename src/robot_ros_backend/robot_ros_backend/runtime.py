@@ -72,7 +72,7 @@ class RosBackendRuntime:
                  lookup_fn=None, monotonic=time.monotonic,
                  sleep_fn=time.sleep, world_frame: str = 'map',
                  node_name: str = 'robot_mcp_ros_backend',
-                 tf_timeout_s: float = 2.0) -> None:
+                 tf_timeout_s: float = 5.0) -> None:
         """Create or adopt a node and attach TF and joint-state subscriptions."""
         if float(tf_timeout_s) <= 0.0:
             raise ValueError('tf_timeout_s must be positive')
@@ -138,6 +138,16 @@ class RosBackendRuntime:
         if not self._closed:
             self._spin_once(self._node, timeout_sec=0.0)
         return dict(self._joint_positions)
+
+    def pump_once(self, timeout_sec: float = 0.0) -> None:
+        """Pump this runtime's node for ``timeout_sec`` with its spin hook.
+
+        Used by ``Ros2Gateway`` so service/action waits spin the exact same
+        executor/context as runtime's TF and joint subscriptions (never
+        ``rclpy.spin_once``'s global default-context executor).
+        """
+        if not self._closed:
+            self._spin_once(self._node, timeout_sec=float(timeout_sec))
 
     def _lookup_once(self, target_frame: str, source_frame: str):
         st = self._tf_buffer.lookup_transform(
@@ -219,7 +229,8 @@ class RosBackendRuntime:
 
 def make_ros_backend(*, column_limits=(0.0, 1.2),
                      grasp_place_enabled: bool = True,
-                     grasp_place_timeout_s: float = 180.0,
+                     grasp_place_timeout_s: float = 480.0,
+                     location_timeout_s: float = 240.0,
                      supported_sides=(Side.RIGHT,),
                      preferred_side: Side = Side.RIGHT,
                      runtime: RosBackendRuntime | None = None,
@@ -234,17 +245,25 @@ def make_ros_backend(*, column_limits=(0.0, 1.2),
     own_runtime = runtime is None
     rt = runtime if runtime is not None else RosBackendRuntime()
     try:
-        gw_factory = gateway_factory if gateway_factory is not None else make_ros2_gateway
-        gw = gw_factory(
-            rt.node,
-            tf_lookup_frame=rt.tf_lookup_frame,
-            joint_states_provider=rt.joint_states_provider)
+        if gateway_factory is not None:
+            # Injected factory keeps its legacy three-kwarg call signature.
+            gw = gateway_factory(
+                rt.node,
+                tf_lookup_frame=rt.tf_lookup_frame,
+                joint_states_provider=rt.joint_states_provider)
+        else:
+            gw = make_ros2_gateway(
+                rt.node,
+                tf_lookup_frame=rt.tf_lookup_frame,
+                joint_states_provider=rt.joint_states_provider,
+                spin_once_fn=rt.pump_once)
         backend = RosRobotBackend(
             gw,
             supported_sides=tuple(supported_sides),
             preferred_side=preferred_side,
             column_limits=(float(column_limits[0]), float(column_limits[1])),
             grasp_place_timeout_s=float(grasp_place_timeout_s),
+            location_timeout_s=float(location_timeout_s),
             grasp_place_enabled=bool(grasp_place_enabled))
         return backend, rt
     except Exception:

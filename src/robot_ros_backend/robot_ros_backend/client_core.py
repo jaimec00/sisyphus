@@ -43,6 +43,7 @@ from __future__ import annotations
 import math
 
 from robot_backends import RobotBackend
+from robot_ros_backend.pick_place_skill import RosPickAndPlaceCall
 from robot_skills import (
     CloseGripper,
     ExtendColumn,
@@ -213,6 +214,53 @@ class RosRobotBackend(RobotBackend):
             return SkillResult.failure(
                 skill, self._safe_observation(), FailureCode.REJECTED,
                 f'{type(exc).__name__}: {exc}')
+
+    def pick_and_place(self, object_id, *, target_pose=None,
+                       target_location=None, side=None) -> SkillResult:
+        """Run the atomic ROS ``PickAndPlace`` chore via ``gateway.pick_and_place``.
+
+        Atomic semantics match ``PickAndPlace.action`` (grab ``object_id`` then
+        place at exactly one of ``target_pose`` / ``target_location``) — kept
+        separate from ``Grasp``/``Place`` primitives and independent of the
+        ``grasp_place_enabled`` flag. Deterministic side policy: ``side=None``
+        resolves to ``preferred_side`` (``right`` by default); unsupported
+        explicit side is refused with ``UNSUPPORTED_SKILL`` before any gateway
+        call. Total over execution/transport errors (returns failed
+        ``SkillResult``, never raises).
+        """
+        call = RosPickAndPlaceCall(
+            object_id=object_id, target_pose=target_pose,
+            target_location=target_location, side=side)
+        obs = self._safe_observation()
+        if not str(call.object_id).strip():
+            return SkillResult.failure(
+                call, obs, FailureCode.REJECTED,
+                'pick_and_place requires a non-blank object_id')
+        has_pose = call.target_pose is not None
+        has_loc = bool(call.target_location and str(call.target_location).strip())
+        if has_pose == has_loc:
+            return SkillResult.failure(
+                call, obs, FailureCode.REJECTED,
+                'pick_and_place requires exactly one of target_pose or target_location')
+        requested_side = call.side if call.side is not None else self._preferred_side
+        if call.side is not None and not self._side_supported(call.side):
+            return self._unsupported_side_result(call, call.side)
+        hook = getattr(self._gateway, 'pick_and_place', None)
+        if not callable(hook):
+            return SkillResult.failure(
+                call, self._safe_observation(), FailureCode.UNSUPPORTED_SKILL,
+                'gateway does not provide pick_and_place bridge')
+        try:
+            ok, reason = hook(
+                object_id=str(call.object_id), pose=call.target_pose,
+                target_location=str(call.target_location or ''),
+                side_value=requested_side.value,
+                timeout_s=float(self._grasp_place_timeout_s))
+        except Exception as exc:  # noqa: BLE001 - chore bridge is total
+            return SkillResult.failure(
+                call, self._safe_observation(), FailureCode.REJECTED,
+                f'{type(exc).__name__}: {exc}')
+        return self._finish(call, bool(ok), str(reason or ''), FailureCode.REJECTED)
 
     # -- dispatch helpers ---------------------------------------------------
 
