@@ -537,12 +537,16 @@ def test_carry_tracking_is_measured_from_the_sim(observation):
     reference = _relative_delta(np.eye(4), first_relative)
     max_drift_m = 0.0
     max_drift_deg = 0.0
-    for _, object_pose, gripper_pose in lifted:
+    drift_trace = []
+    for elapsed_s, object_pose, gripper_pose in lifted:
         relative = (np.linalg.inv(_pose_matrix(gripper_pose))
                     @ _pose_matrix(object_pose))
         delta_m, delta_deg = _relative_delta(first_relative, relative)
         max_drift_m = max(max_drift_m, delta_m)
         max_drift_deg = max(max_drift_deg, delta_deg)
+        drift_trace.append((round(float(elapsed_s), 2),
+                           round(float(object_pose[0][2]), 4),
+                           round(float(delta_m), 4)))
     final_position = observation['final_object'][0]
     displacement = math.dist(final_position, start_pose[0])
     print('[i149-prc] independent carry: rise %.4f m, displacement %.4f m, '
@@ -554,7 +558,8 @@ def test_carry_tracking_is_measured_from_the_sim(observation):
         'the object only rose %.4f m (need >= %.2f m)' % (rise, MIN_CARRY_RISE_M))
     assert max_drift_m <= MAX_CARRY_DRIFT_M, (
         'the object drifted %.4f m in the gripper frame while lifted (limit '
-        '%.3f m)' % (max_drift_m, MAX_CARRY_DRIFT_M))
+        '%.3f m); lifted_n=%d trace[(t_s,z_m,drift_m)]=%s'
+        % (max_drift_m, MAX_CARRY_DRIFT_M, len(lifted), drift_trace))
     assert max_drift_deg <= MAX_CARRY_DRIFT_DEG, (
         'the object rotated %.1f deg in the gripper frame while lifted (limit '
         '%.0f deg)' % (max_drift_deg, MAX_CARRY_DRIFT_DEG))

@@ -315,7 +315,7 @@ DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD = 0.16
 
 #: Non-improving line-search patience for the 6D orientation-weighted local
 #: solver (two-cone trade-off needs a few extra backtracks near cone boundary).
-DLS_LOCAL_6D_STALL_PATIENCE = 24
+DLS_LOCAL_6D_STALL_PATIENCE = 16
 
 #: Inner joint-bound margin (rad) for the local 6D solver. Exact URDF limits are
 #: forbidden: clamping local goals to exact min/max parks joints on the limit,
@@ -1252,12 +1252,21 @@ class CartesianGoalNode(Node):
                  w * rlq[0], w * rlq[1], w * rlq[2]], dtype=float)
             aug_dim = 6
 
-            def _aug(positions):
+            def _eval(positions):
+                """Evaluate FK and 6D residual together in one state update.
+
+                Computing position and orientation residual from one
+                ``_offset_point`` call halves MoveIt ``RobotState.update()``
+                calls per candidate, cutting stationary hold time under
+                load before each leg with identical math (#162 iter 12).
+                """
                 pt, rot = _offset_point(positions)
                 lq = quaternion_to_axis_angle(_matrix_to_quaternion(rot))
-                return np.asarray(
-                    [pt[0], pt[1], pt[2],
-                     w * lq[0], w * lq[1], w * lq[2]], dtype=float)
+                return (
+                    np.asarray(
+                        [pt[0], pt[1], pt[2],
+                         w * lq[0], w * lq[1], w * lq[2]], dtype=float),
+                    pt, rot)
 
             def _is_cf(positions):
                 if collision_free_fn is None:
@@ -1267,7 +1276,7 @@ class CartesianGoalNode(Node):
                 except Exception:  # noqa: BLE001 - fail closed on check error
                     return False
 
-            cur_aug = _aug(q)
+            cur_aug, _p0, _r0 = _eval(q)
             best_pos_d = _distance(point, target_xyz)
             if _is_cf(q):
                 best = (list(q), float(best_pos_d))
@@ -1278,7 +1287,7 @@ class CartesianGoalNode(Node):
             stalled = 0
 
             for _iteration in range(DLS_ITERATIONS):
-                cur_aug = _aug(q)
+                cur_aug, cur_pt, _cur_rot = _eval(q)
                 err = target_aug - cur_aug
                 aug_norm = float(np.linalg.norm(err))
                 if aug_norm <= DLS_POSITION_TOL_M:
@@ -1296,8 +1305,8 @@ class CartesianGoalNode(Node):
                     actual_d = trial[column] - q[column]
                     if actual_d == 0.0:
                         continue
-                    moved = _aug(trial)
-                    jacobian[:, column] = (moved - cur_aug) / actual_d
+                    moved_aug, _mpt, _mrot = _eval(trial)
+                    jacobian[:, column] = (moved_aug - cur_aug) / actual_d
                 gram = (jacobian @ jacobian.T
                         + (damping * damping) * np.eye(aug_dim))
                 step = jacobian.T @ np.linalg.solve(gram, err)
@@ -1307,8 +1316,7 @@ class CartesianGoalNode(Node):
                     candidate = [min(max(q[i] + scale * float(step[i]), low),
                                      high)
                                  for i, (low, high) in enumerate(eff_bounds)]
-                    moved, rotation = _offset_point(candidate)
-                    cand_aug = _aug(candidate)
+                    cand_aug, moved, rotation = _eval(candidate)
                     cand_aug_norm = float(
                         np.linalg.norm(target_aug - cand_aug))
                     if (cand_aug_norm < aug_norm
@@ -1328,9 +1336,12 @@ class CartesianGoalNode(Node):
                         best = (list(q), float(pos_d))
                 else:
                     damping = min(damping * 2.0, DLS_DAMPING_MAX)
-                cur_aug_now = _aug(q)
-                cur_aug_norm = float(
-                    np.linalg.norm(target_aug - cur_aug_now))
+                if accepted:
+                    cur_aug_norm = cand_aug_norm
+                else:
+                    cur_now, _pn, _rn = _eval(q)
+                    cur_aug_norm = float(
+                        np.linalg.norm(target_aug - cur_now))
                 if best_aug_err - cur_aug_norm < DLS_MIN_STEP_IMPROVEMENT_M:
                     stalled += 1
                     if stalled >= DLS_LOCAL_6D_STALL_PATIENCE:
