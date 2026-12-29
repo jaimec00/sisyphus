@@ -67,18 +67,22 @@ at a time, so serialising *them* is correct.
 """
 
 import json
+import math
 import threading
 import time
 import traceback
 
 from geometry_msgs.msg import Pose as RosPose
 from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.time import Time
 from robot_nav_interfaces.action import NavigateToLocation
+from robot_safety.localization_guard import LocalizationDivergenceGuard
 from robot_skills import Pose
 from robot_world import WorldDocument
 from robot_world_ros_interfaces.srv import GetWorld, SetStartLocation
@@ -221,6 +225,13 @@ class WaitBudget:
         return f'sim elapsed {sim_elapsed:.1f}s, wall elapsed {wall_elapsed:.1f}s'
 
 
+def _yaw_from_quaternion_xyzw(qx: float, qy: float, qz: float, qw: float) -> float:
+    """Return planar yaw angle in radians from quaternion components."""
+    siny_cosp = 2.0 * (float(qw) * float(qz) + float(qx) * float(qy))
+    cosy_cosp = 1.0 - 2.0 * (float(qy) * float(qy) + float(qz) * float(qz))
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
 class SemanticNavNode(Node):
     """Serve ``NavigateToLocation`` by driving Nav2 and updating the world.
 
@@ -255,9 +266,30 @@ class SemanticNavNode(Node):
         self._world_service = self._string_param('world_service')
         self._set_start_service = self._string_param('set_start_location_service')
         self._navigate_action = self._string_param('navigate_action')
+        self.declare_parameter('localization_crosscheck_enabled', False)
+        self.declare_parameter('localization_reference_odom_topic', '/odom')
+        self.declare_parameter('localization_primary_frame', MAP_FRAME)
+        self.declare_parameter('localization_base_frame', 'base_link')
+        self.declare_parameter('localization_max_xy_divergence_m', 0.15)
+        self.declare_parameter(
+            'localization_max_yaw_divergence_rad', math.radians(20.0))
+
         self._use_sim_time = self.get_parameter(
             'use_sim_time').get_parameter_value().bool_value
         self._goal_lock = threading.Lock()
+
+        # Pre-flight localization cross-check (#195): opt-in via parameter so
+        # ground-truth launch profiles keep their exact startup graph. When
+        # enabled, motion is refused before Nav2 dispatch unless TF localization
+        # and independent wheel-odometry pose agree within explicit bounds.
+        self._localization_guard = None
+        self._reference_odom_pose = None
+        self._localization_sub = None
+        self._tf_buffer = None
+        self._tf_listener = None
+        if self.get_parameter(
+                'localization_crosscheck_enabled').get_parameter_value().bool_value:
+            self._init_localization_crosscheck()
 
         # The action clients are created last and left disconnected until a
         # goal arrives: the servers come up alongside this node in the bringup,
@@ -394,6 +426,95 @@ class SemanticNavNode(Node):
             return response.error or 'world write was refused'
         return ''
 
+    def _init_localization_crosscheck(self) -> None:
+        """Attach TF buffer/listener, ``/odom`` cache and divergence guard.
+
+        Coordinate convention: ``primary`` is ``localization_primary_frame``
+        (default ``map``) -> ``base_link`` from TF; ``reference`` is the latest
+        ``Odometry`` ``pose.pose`` from ``localization_reference_odom_topic``
+        (default ``/odom``). Under D36 ``map`` and ``odom`` share origin, so
+        these are expressed in the same coordinates; the two estimates come
+        from distinct processes/messages (localization TF vs wheel encoder
+        integration on ``/odom``), never from comparing TF to itself.
+        """
+        from tf2_ros import Buffer, TransformListener
+
+        max_xy = float(self.get_parameter(
+            'localization_max_xy_divergence_m'
+        ).get_parameter_value().double_value)
+        max_yaw = float(self.get_parameter(
+            'localization_max_yaw_divergence_rad'
+        ).get_parameter_value().double_value)
+        odom_topic = self._string_param('localization_reference_odom_topic')
+        self._primary_frame = self._string_param('localization_primary_frame')
+        self._base_frame = self._string_param('localization_base_frame')
+        self._localization_guard = LocalizationDivergenceGuard(
+            max_xy_divergence_m=max_xy, max_yaw_divergence_rad=max_yaw)
+        self._tf_buffer = Buffer()
+        # spin_thread=False: main() runs a MultiThreadedExecutor on this node,
+        # so listener subscriptions are serviced on executor threads outside
+        # the action server's ReentrantCallbackGroup.
+        self._tf_listener = TransformListener(
+            self._tf_buffer, self, spin_thread=False)
+        self._localization_sub = self.create_subscription(
+            Odometry, odom_topic, self._on_reference_odom, 10)
+        self.get_logger().info(
+            'semantic nav pre-flight localization cross-check on: TF %s->%s '
+            'vs %s (max_xy=%.3f m, max_yaw=%.3f rad)'
+            % (self._primary_frame, self._base_frame, odom_topic, max_xy, max_yaw))
+
+    def _on_reference_odom(self, msg) -> None:
+        """Cache the latest wheel-odometry message pose as ``(x, y, yaw)``."""
+        pose = msg.pose.pose
+        p = pose.position
+        q = pose.orientation
+        self._reference_odom_pose = (
+            float(p.x), float(p.y),
+            _yaw_from_quaternion_xyzw(q.x, q.y, q.z, q.w))
+
+    def _preflight_localization(self):
+        """Cross-check localization against wheel odometry before motion.
+
+        Returns ``(allowed, reason)``. Guard unset (feature off) allows with
+        ``''``. Enabled fails closed on missing reference sample, TF lookup
+        error, non-finite pose/stamp or divergence guard refusal.
+        """
+        guard = getattr(self, '_localization_guard', None)
+        if guard is None:
+            return True, ''
+        ref = getattr(self, '_reference_odom_pose', None)
+        if ref is None:
+            return False, (
+                'localization cross-check enabled but no reference wheel-odom '
+                'sample received yet; refusing blind motion')
+        buf = getattr(self, '_tf_buffer', None)
+        primary_frame = getattr(self, '_primary_frame', MAP_FRAME)
+        base_frame = getattr(self, '_base_frame', 'base_link')
+        try:
+            st = buf.lookup_transform(primary_frame, base_frame, Time())
+            tr = st.transform.translation
+            rot = st.transform.rotation
+            primary = (
+                float(tr.x), float(tr.y),
+                _yaw_from_quaternion_xyzw(rot.x, rot.y, rot.z, rot.w))
+        except Exception as exc:  # noqa: BLE001 - TransformException subclasses
+            return False, (
+                f'localization cross-check TF {primary_frame}->{base_frame} '
+                f'lookup failed: {exc}; refusing motion')
+        get_clock = getattr(self, 'get_clock', None)
+        stamp = (float(get_clock().now().nanoseconds) * 1e-9
+                 if callable(get_clock) else time.monotonic())
+        decision = guard.check_pair(
+            primary_xy_yaw=primary, reference_xy_yaw=tuple(ref),
+            stamp_s=stamp, primary_source='tf_map_localization',
+            reference_source='odom_topic_dead_reckoning')
+        if not decision.allowed:
+            return False, (
+                f'localization cross-check refused motion: {decision.reason} '
+                f'(xy_err={decision.xy_error_m:.3f} m, '
+                f'yaw_err={decision.yaw_error_rad:.3f} rad)')
+        return True, ''
+
     # -- the action --------------------------------------------------------
 
     def _execute(self, goal_handle):
@@ -447,6 +568,13 @@ class SemanticNavNode(Node):
         if pose is None:
             result.success = False
             result.error = unknown_location_error(location, document)
+            goal_handle.abort()
+            return result
+
+        loc_ok, loc_detail = SemanticNavNode._preflight_localization(self)
+        if not loc_ok:
+            result.success = False
+            result.error = loc_detail
             goal_handle.abort()
             return result
 

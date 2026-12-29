@@ -16,7 +16,7 @@ Layout — everything here is installed to `share/robot_description/`:
 - `urdf/column.xacro` — the extendable column: a static
   `column_rail_link` mast fixed to `base_link` with its foot on the chassis
   puck's top surface, and a `column_top` carriage riding it on the prismatic
-  `column_lift` (limits 0.00–1.20 m, `RobotModel`'s column travel). Three
+  `column_lift` (limits 0.00–0.45 m, `RobotModel`'s column travel). Three
   properties of it bind later PRs. `column_top`'s **link frame origin is the
   arm/head mount datum** — the carriage body hangs below it, and the datum sits
   at `column_rail_joint.z + column_lift.origin.z + q` = `0.195 + q` above

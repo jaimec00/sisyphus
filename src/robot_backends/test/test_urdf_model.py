@@ -37,7 +37,7 @@ EXPECTED = {
     'shoulder_offset_z': 0.50,
     'reach_radius': 0.85,
     'min_column_height': 0.00,
-    'max_column_height': 1.20,
+    'max_column_height': 0.45,
     'home_gripper_offset': (0.35, 0.0, -0.05),
 }
 

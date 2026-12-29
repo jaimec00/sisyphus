@@ -119,7 +119,7 @@ def test_reset_restores_the_scene_from_the_seed_file(live_path, tmp_path):
 
     backend = MockBackend(store=FileWorldStore(live_path, seed_path=seed_path))
     carry_the_mug_to_the_table(backend)
-    assert backend.execute(ExtendColumn(0.9)).succeeded
+    assert backend.execute(ExtendColumn(0.4)).succeeded
     moved = read_document(live_path).find_object('mug_1').pose
 
     observation = backend.reset()

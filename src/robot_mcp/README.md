@@ -75,7 +75,7 @@ backend's observation and nothing else, because no backend in this repo
 publishes telemetry — there is no e-stop line, no measured axis speed and no
 jaw-force reading anywhere. So of the layer's six checks, against the Mock:
 
-- **live:** the `extend_column` height clamp (the shipped `[0.0, 1.2]` m
+- **live:** the `extend_column` height clamp (the shipped `[0.0, 0.45]` m
   travel range), the unclassified-skill refusal, and the `keep_out_boxes`
   configured in `limits.yaml` — a `move_gripper` or `place` target inside
   `below_floor` is aborted by the default server, with the region's label in

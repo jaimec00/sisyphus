@@ -56,14 +56,14 @@ def test_an_in_limit_command_reaches_the_backend_untouched():
     """The layer is transparent on the happy path, which is most of the day."""
     backend = MockBackend()
     layer = SafetyLayer()
-    skill = ExtendColumn(0.8)
+    skill = ExtendColumn(0.3)
 
     verdict = layer.filter(skill, sample(backend))
     result = backend.execute(verdict.skill)
 
     assert verdict.skill is skill
     assert result.succeeded
-    assert result.observation.robot.column_height == 0.8
+    assert result.observation.robot.column_height == 0.3
 
 
 def test_an_aborted_call_never_touches_the_world():

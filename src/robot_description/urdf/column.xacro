@@ -21,7 +21,7 @@
 
   Three things about that shape are deliberate and are the ones to argue with:
 
-  - **The static mast is modeled.** A lift with 1.2 m of travel has a rail that
+  - **The static mast is modeled.** A lift with 0.45 m of travel has a rail that
     is physically there at every joint value; describing only the carriage
     yields a block floating a metre in the air with nothing underneath it —
     invisible to Nav2/MoveIt collision and structurally absent from PR7's MJCF.
@@ -56,14 +56,13 @@
     fusion, not from this parenting. **PR7 should check that rather than
     inherit it.** The parenting stands on kinematic honesty alone.
 
-  Recorded contradiction (D31): D26 paraphrases the crib as a "~600 mm linear
-  rail" while `RobotModel` demands **1.20 m of travel**. A single-stage carriage
-  on a 600 mm rail cannot travel 1.20 m, so the two cannot both be literal. The
-  travel bound wins here — it is the number the Mock, the safety layer and the
-  brain already enforce — and the mast is therefore authored *longer* than the
-  travel. Whether the real mechanism is a two-stage/telescoping rail (600 mm of
-  rail, 1.2 m of travel) or the travel bound is optimistic is a question for the
-  Nori paper and for PR6, not something to invent an answer to here.
+  D31 stroke reconciliation (#185): the model travel was originally 1.20 m
+  against a "~600 mm linear rail" in D26 and the BOM, so a single-stage carriage
+  could not deliver it. Issue #185 resolves the mismatch in favour of one-stage
+  geometry on the BOM 600 mm kit: travel is now **0.00–0.45 m** inside ~0.50 m
+  usable stroke (nominal kit allowance after blocks and nut housing — measured
+  on the bench before purchase, flagged in `hardware-bom.md`), and the mast
+  length `0.45 travel + 0.08 carriage + 0.07 overtravel` is exactly **0.60 m**.
 
   Include-order coupling, stated because it is invisible otherwise: the mount
   height below is computed from `base.xacro`'s own `chassis_z_offset` /
@@ -93,11 +92,11 @@
 
          column_rail_joint.z + column_lift.origin.z + q
            = chassis_top + column_carriage_height + (q - min_column_height)
-           = 0.195 + q       ->  0.195 m ... 1.395 m today
+           = 0.195 + q       ->  0.195 m ... 0.645 m today
 
        i.e. at the bottom of the travel the carriage rests on the mast's foot
        and its top face — the datum — is one carriage-height up. `column_lift`'s
-       own origin is *negative* (-0.585 today) because the rail's box is centred
+       own origin is *negative* (-0.220 today) because the rail's box is centred
        in its link frame, so leaving that term out overstates the datum by more
        than half a metre; the gate pins the identity in
        test_column_datum_rests_on_the_mast_foot_at_the_lower_limit.
@@ -107,7 +106,7 @@
        *not* folded into the limits. Which of the two `RobotModel.column_height`
        itself means is PR6's to reconcile (D31). -->
   <xacro:property name="min_column_height" value="0.00"/>
-  <xacro:property name="max_column_height" value="1.20"/>
+  <xacro:property name="max_column_height" value="0.45"/>
 
   <!-- ESTIMATED: the mast's cross-section, m. An aluminium linear-rail
        extrusion of roughly this size is what a single-servo lead-screw lift is
@@ -118,9 +117,11 @@
   <xacro:property name="column_rail_depth" value="0.06"/>
   <!-- ESTIMATED: rail left over above the carriage at full extension, m. A
        carriage flush with the end of its own rail is a mechanism with no hard
-       stop and no room for the lead screw's end bearing. 50 mm is a guess with
-       the right sign. -->
-  <xacro:property name="column_rail_overtravel" value="0.05"/>
+       stop and no room for the lead screw's end bearing. 70 mm is the top
+       margin that makes 0.45 travel + 0.08 carriage + overtravel an exact
+       0.60 m BOM rail (#185), leaving >=15 mm above the top bumper contact
+       target (~0.465 m) and the top limit switch (~0.448 m). -->
+  <xacro:property name="column_rail_overtravel" value="0.07"/>
 
   <!-- ESTIMATED: the carriage / mount plate that rides the rail and carries the
        arms and the head, m. Wider and deeper than the rail because it wraps it;
@@ -140,12 +141,12 @@
   <!-- ESTIMATED: `column_lift`'s effort (N) and velocity (m/s) limits. Both are
        **mandatory** — `check_urdf` and `urdf_parser_py` each refuse to parse a
        `<limit>` that omits either — so there is no honest option of leaving
-       them out, and no STS3215 stall-torque figure, lead-screw pitch or gear
-       ratio is recorded anywhere in this repo to derive them from. They are
-       therefore placeholders with the right order of magnitude for a lift that
-       must hold two arms and a payload against gravity, owed a real actuator
-       model when PR6/PR7 give the servo one. Deliberately not dressed up as a
-       datasheet number (D29).
+       them out. `docs/design/hardware-bom.md` now records verified ST-3215-C018
+       stall torque (30 kg*cm = ~2.94 N*m) and nominal RM1605 lead (5 mm, ratio
+       1:1), which gives ~4.7 N*m -> far above static holding need but only
+       ~0.00375 m/s linear speed at the verified 45 rpm no-load speed. Effort
+       and velocity below remain model placeholders until the #185 actuator /
+       gear-ratio decision is closed before purchase (D29).
 
        The velocity is a placeholder with a **constraint on it**, which is why
        it is not simply the roundest number to hand. A URDF `<limit velocity>`
@@ -175,14 +176,16 @@
 
        Note the *height* bounds above are deliberately the opposite: there,
        policy equals capability (`limits.yaml`'s `column.min/max_height` are
-       0.00/1.20 too), and that is correct — a position clamp's job is to stop
+       0.00/0.45 too), and that is correct — a position clamp's job is to stop
        at the mechanical stop, not short of it.
 
-       Residue, since a placeholder that now carries a constraint invites
-       over-reading: 0.25 m/s is still a guess. If a real STS3215 through a real
-       lead screw turns out *slower* than the 0.15 policy cap, then it is the
-       cap or the mechanism that needs revisiting — not this property quietly
-       going back under it. PR6/PR7 own that. -->
+       Residue (#185): 0.25 m/s is a placeholder, and it is now KNOWN that a
+       direct-drive 45 rpm STS3215 on a 5 mm lead is slower (~0.00375 m/s) than
+       the 0.15 policy cap. Lowering both naively breaks the strict
+       policy < capability invariant above without resolving the mechanism.
+       The actuator / ratio change (or accepting a slow lift with revised
+       caps and timeouts together) is an explicit pre-purchase decision in
+       `hardware-bom.md` (#185); both numbers stay placeholders until then. -->
   <xacro:property name="column_lift_effort" value="120.0"/>
   <xacro:property name="column_lift_velocity" value="0.25"/>
 
@@ -292,7 +295,7 @@
        and — the rail joint being axis-aligned too — +z in `base_link`. It is
        the *composition* that has to come out vertical, which is what the gate
        asserts (D29's lesson applied to the column: a lift that travels sideways
-       satisfies "prismatic, limits 0.00-1.20" perfectly). -->
+       satisfies "prismatic, limits 0.00-0.45" perfectly). -->
   <joint name="column_lift" type="prismatic">
     <parent link="column_rail_link"/>
     <child link="column_top"/>

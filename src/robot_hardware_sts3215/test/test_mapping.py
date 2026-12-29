@@ -84,6 +84,7 @@ def test_modes_buses_and_strict_soft_limits():
     assert all(s.mode == OperatingMode.VELOCITY for s in wheels)
     col = next(s for s in specs if s.joint_name == 'column_lift')
     assert col.mode == OperatingMode.STEP and col.joint_kind == 'prismatic'
+    assert col.hard_max == 0.45 and col.soft_max == 0.445
     for s in specs:
         assert s.hard_min < s.soft_min <= s.soft_max < s.hard_max
 

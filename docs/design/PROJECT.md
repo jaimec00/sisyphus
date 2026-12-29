@@ -53,9 +53,11 @@ custom risks.
   PiPER stays a later upgrade if a chore needs more payload.
 - **Nori Bot** (arXiv 2605.16537) remains unread. The column is a linear-rail
   STS3215 lift authored in this repo; no dimension is taken from that paper.
-- **Column travel vs rail length:** the model travel is 0.00–1.20 m. The
-  candidate BOM rail kit is 600 mm. Those numbers still need to be reconciled
-  before a purchase.
+- **Column travel vs rail length:** reconciled to **0.00–0.45 m** model travel
+  on the 600 mm rail kit (#185) across URDF, `limits.yaml`, BOM, `spec.md` and
+  tests. Remaining pre-purchase column decision: direct STS3215 on a 5 mm lead
+  yields only ~3.75 mm/s (45 rpm), so actuator / gear ratio must be chosen (see
+  `hardware-bom.md` speed check and homing timeout overrides).
 
 ## Next steps
 Remaining software work comes before a hardware purchase:

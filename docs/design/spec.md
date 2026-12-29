@@ -14,7 +14,7 @@ head-mounted camera link.
 | Subassembly | Current state |
 |---|---|
 | **Base** | LeKiwi 3-omniwheel holonomic base. `base_radius = 0.125 m`, `wheel_radius = 0.05 m`, sourced from LeRobot's `lekiwi.py`. Wheels sit at 60°/180°/300° on continuous joints named `base_{left,back,right}_wheel`. |
-| **Column** | Linear-rail lift, one prismatic joint `column_lift`. Travel in the model is **0.00–1.20 m**. The candidate rail kit in the BOM is **600 mm**, so those are not the same number. |
+| **Column** | Linear-rail lift, one prismatic joint `column_lift`. Travel in the model is **0.00–0.45 m**, reconciled with the BOM **600 mm** rail kit (~0.50 m usable stroke after blocks/nut housing; endstops strictly outside software travel, see #185). |
 | **Arms** | 2× SO-101, Feetech STS3215, 6-DOF, authored as a swappable xacro macro. |
 | **Gripper** | Stock SO-101 parallel-jaw, the arm's 6th DOF. The fingertip is a swappable link. |
 | **Head camera** | `head_camera_link` and a REP-103 optical frame exist on `column_top`. The sim runs on ground-truth poses. No camera hardware has been purchased. |
@@ -30,7 +30,9 @@ travel, and camera frames.
 
 **Tip stability (issue #80).** Measured on the in-process MuJoCo model with
 the sim floor spliced in (the stock in-process scene has no floor). At
-`column_lift = 1.20 m` with both arms at joint zero (wrists at x ≈ 0.38 m),
+`column_lift = 0.45 m` (current reconciled model maximum; historical
+pre-reconciliation sweep measured up to 1.20 m on PRs #205/#218, recorded in
+`docs/design/stability-envelope.md`) with both arms at joint zero,
 the subtree CoM sits 0.031 m inside the front edge of the wheel-centre
 triangle; the static tip angle to that edge is 3.15°. A 2 s hold stayed
 upright with a maximum base tilt of 0.26°. The same pose on the drivable
