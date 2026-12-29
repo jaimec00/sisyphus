@@ -267,10 +267,10 @@ def test_set_gripper_preserves_measured_column_and_other_jaw_order():
     msg = pub.published[-1]
     assert isinstance(msg, Float64MultiArray)
     # controllers.yaml order: [column_lift, left_gripper, right_gripper]
-    assert msg.data == [0.30, -1.4, -1.5]
+    assert list(msg.data) == [0.30, -1.4, -1.5]
 
     gw.set_gripper('left', False, 1.0)
-    assert pub.published[-1].data == [0.30, 0.0, -0.3]
+    assert list(pub.published[-1].data) == [0.30, 0.0, -0.3]
 
 
 def test_set_gripper_unknown_side_refused_without_publish():
@@ -292,7 +292,7 @@ def test_extend_column_success_only_on_measured_reach_and_holds_jaws():
     ok, msg = gw.extend_column(0.45, 5.0)
     assert ok is True and '0.45' in msg
     pub = env['pubs']['/arm_gripper_position_controller/commands']
-    assert pub.published[0].data == [0.45, -1.4, -0.3]
+    assert list(pub.published[0].data) == [0.45, -1.4, -0.3]
 
 
 def test_extend_column_timeout_never_fakes_success_when_measured_stays():
@@ -309,7 +309,7 @@ def test_safe_hold_reset_zeroes_twist_and_holds_measured_positions():
     vel = env['pubs']['/cmd_vel'].published[-1]
     assert vel.linear.x == 0.0 and vel.angular.z == 0.0
     gp = env['pubs']['/arm_gripper_position_controller/commands'].published[-1]
-    assert gp.data == [0.30, -1.4, -0.3]  # measured hold, no seed jump
+    assert list(gp.data) == [0.30, -1.4, -0.3]  # measured hold, no seed jump
 
 
 def test_pick_and_place_goal_switches_pose_vs_object_id_correctly():
