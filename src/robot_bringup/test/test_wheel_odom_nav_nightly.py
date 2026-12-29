@@ -1,0 +1,337 @@
+# Copyright (c) 2026 Jaime C.
+#
+# Use of this source code is governed by an MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT.
+
+"""Full-tier `NavigateToLocation` convergence on non-ground-truth localization (#195).
+
+Launches `robot_bringup/mujoco.launch.py` with `localization:=wheel_odom` and
+`nav:=true` (`wheel_odom` integrating `/joint_states` wheel positions via the
+omniwheel `DeadReckoner` — **never reading sim ground-truth body pose**;
+`ground_truth_odom` proven absent from the ROS graph below).
+
+Drives the public `/navigate_to_location` action to `'kitchen'` and checks:
+1. action `success` and world store `start_location == 'kitchen'` (semantic contract);
+2. localization belief (`/odom` pose, and `map -> base_link` TF within tolerance
+   of it) vs **verifier-only** ground truth (`GetBodyState('base_link')` read
+   solely by this test — never published to the robot) stays within the explicit
+   pre-registered wheel-slip uncertainty budget below;
+3. ground-truth base physically translated toward kitchen (never passing on a
+   stalled base whose wheels merely spun).
+
+Budgets are explicit constants (never silently loosened). Run with
+`pixi run test-nightly` (`nightly.yml` full tier); deselected on fast `test.yml`.
+"""
+
+import math
+import os
+import signal
+import subprocess
+import threading
+import time
+
+import pytest
+from robot_nav_interfaces.action import NavigateToLocation
+from robot_world.storage import default_seed_document, document_text
+from robot_world_ros_interfaces.srv import GetWorld
+
+pytestmark = pytest.mark.nightly
+
+#: Domain band 190..205 — disjoint from all other suites (77, 112-131, 140-175,
+#: and 210-225 on the MCP ROS acceptance branch) and < 232 FastDDS limit.
+DOMAIN_BASE = 190
+DOMAIN_SPAN = 16
+
+#: Wall-clock budgets for sim bring-up and one navigate_to_location goal.
+STACK_READY_TIMEOUT_S = 420.0
+NAV_WALL_TIMEOUT_S = 300.0
+
+#: Explicit pre-registered pure-wheel-odometry uncertainty budget over one
+#: ~2 m named-location drive under MuJoCo roller slip (to be tightened — never
+#: loosened — from measured CI full-tier values on follow-up slices, and input
+#: to whether BOM E3 IMU / E4 LiDAR fusion is required before purchase).
+MAX_LOCALIZATION_XY_ERROR_M = 0.60
+MAX_LOCALIZATION_YAW_ERROR_RAD = math.radians(35.0)
+
+#: Ground-truth minimum physical forward displacement toward kitchen (m):
+#: proves the base itself drove, not merely wheel encoders believing so.
+MIN_GROUND_TRUTH_DX_M = 0.80
+
+#: `/odom` topic pose vs TF `map -> base_link` consistency bound (map == odom here).
+MAX_TOPIC_TF_DIFF_M = 0.10
+
+STATUS_SUCCEEDED = 4
+
+
+def _yaw_from_quat(q) -> float:
+    siny = 2.0 * (float(q.w) * float(q.z) + float(q.x) * float(q.y))
+    cosy = 1.0 - 2.0 * (float(q.y) * float(q.y) + float(q.z) * float(q.z))
+    return math.atan2(siny, cosy)
+
+
+def _wrap_pi(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def _terminate_group(proc, group):
+    if proc is None:
+        return
+    try:
+        os.killpg(group, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            pass
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.2)
+
+
+class _WheelNavStack:
+    """Launched `wheel_odom` sim + Nav2 stack with an isolated rclpy probe node."""
+
+    def __init__(self):
+        self.domain_id = str(DOMAIN_BASE + (os.getpid() % DOMAIN_SPAN))
+        self.world_path = os.path.join(
+            os.path.expanduser('~'), '.ros',
+            f'wheel_odom_nav_seed_{self.domain_id}_{os.getpid()}.json')
+        self.proc = None
+        self.group = None
+        self.output = []
+        self.ctx = None
+        self.node = None
+        self.executor = None
+        self.odom_latest = None
+        self.joint_msgs = 0
+
+    def logs(self):
+        return ''.join(self.output[-400:])
+
+    def __enter__(self):
+        import rclpy
+        from nav_msgs.msg import Odometry
+        from rclpy.context import Context
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.node import Node
+        from sensor_msgs.msg import JointState
+
+        os.makedirs(os.path.join(os.path.expanduser('~'), '.ros'), exist_ok=True)
+        with open(self.world_path, 'w', encoding='utf-8') as handle:
+            handle.write(document_text(default_seed_document()))
+
+        env = dict(os.environ, ROS_DOMAIN_ID=self.domain_id,
+                   PYTHONUNBUFFERED='1', FASTDDS_BUILTIN_TRANSPORTS='UDPv4')
+        self.proc = subprocess.Popen(
+            [os.environ.get('ROS2_BIN', 'ros2'), 'launch', 'robot_bringup',
+             'mujoco.launch.py', 'use_sim_time:=true', 'nav:=true',
+             'localization:=wheel_odom',
+             f'world_state_path:={self.world_path}'],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            bufsize=1, env=env, start_new_session=True)
+        self.group = os.getpgid(self.proc.pid)
+
+        def _drain():
+            for line in iter(self.proc.stdout.readline, ''):
+                self.output.append(line)
+
+        threading.Thread(target=_drain, daemon=True).start()
+
+        os.environ['ROS_DOMAIN_ID'] = self.domain_id
+        self.ctx = Context()
+        rclpy.init(context=self.ctx)
+        self.node = Node('wheel_odom_nav_probe', context=self.ctx)
+        self.executor = SingleThreadedExecutor(context=self.ctx)
+        self.executor.add_node(self.node)
+
+        def _on_odom(msg):
+            p = msg.pose.pose.position
+            yaw = _yaw_from_quat(msg.pose.pose.orientation)
+            self.odom_latest = (
+                float(p.x), float(p.y), yaw,
+                float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9)
+
+        self.node.create_subscription(Odometry, '/odom', _on_odom, 20)
+        self.node.create_subscription(
+            JointState, '/joint_states', self._count_joint, 50)
+
+        from mujoco_ros2_control.srv import GetBodyState
+        from tf2_ros import Buffer, TransformListener
+        self._tf_buffer = Buffer()
+        self._tf_listener = TransformListener(
+            self._tf_buffer, self.node, spin_thread=False)
+        self._body_client = self.node.create_client(
+            GetBodyState, '/mujoco_get_body_state')
+        self._world_client = self.node.create_client(GetWorld, '/world_query/get_world')
+        return self
+
+    def _count_joint(self, msg):
+        self.joint_msgs += 1
+
+    def __exit__(self, *exc):
+        try:
+            if self.executor is not None:
+                self.executor.shutdown()
+            if self.node is not None:
+                self.node.destroy_node()
+            if self.ctx is not None:
+                self.ctx.try_shutdown()
+        finally:
+            _terminate_group(self.proc, self.group)
+            if self.world_path and os.path.exists(self.world_path):
+                try:
+                    os.unlink(self.world_path)
+                except OSError:
+                    pass
+
+    def spin_for(self, seconds):
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while time.monotonic() < deadline:
+            self.executor.spin_once(timeout_sec=0.05)
+            if self.proc.poll() is not None:
+                raise AssertionError(
+                    f'launch exited early rc={self.proc.returncode}:\n{self.logs()}')
+
+    def wait_until(self, predicate, what, timeout_s):
+        deadline = time.monotonic() + float(timeout_s)
+        while time.monotonic() < deadline:
+            self.spin_for(0.2)
+            if predicate():
+                return
+        raise AssertionError(f'timed out waiting for {what}:\n{self.logs()}')
+
+    def read_world(self):
+        from robot_world import WorldDocument
+        import json
+        fut = self._world_client.call_async(GetWorld.Request())
+        self.wait_until(lambda: fut.done(), 'GetWorld response', 30.0)
+        resp = fut.result()
+        assert resp is not None
+        return WorldDocument.from_dict(json.loads(resp.world_json))
+
+    def body_xy_yaw(self, body_name):
+        from mujoco_ros2_control.srv import GetBodyState
+        req = GetBodyState.Request()
+        req.body_name = body_name
+        fut = self._body_client.call_async(req)
+        self.wait_until(lambda: fut.done(), f'GetBodyState({body_name}) response', 15.0)
+        resp = fut.result()
+        assert resp is not None and resp.success, f'GetBodyState({body_name}) failed: {resp}'
+        p = resp.pose.position
+        return (float(p.x), float(p.y), _yaw_from_quat(resp.pose.orientation))
+
+
+def test_navigate_to_location_under_wheel_odometry_non_ground_truth():
+    with _WheelNavStack() as h:
+        from rclpy.action import ActionClient
+        from rclpy.time import Time
+
+        h.wait_until(h._world_client.service_is_ready, 'GetWorld service', 60.0)
+        doc0 = h.read_world()
+        assert 'kitchen' in doc0.locations
+        tx = float(doc0.locations['kitchen'].position.x)
+        ty = float(doc0.locations['kitchen'].position.y)
+
+        h.wait_until(lambda: h.odom_latest is not None and h.joint_msgs >= 5,
+                     'wheel odom /odom stream and /joint_states', 60.0)
+
+        # Prove non-ground-truth localization graph: ground_truth_odom NOT present.
+        node_names = set()
+        for item in h.node.get_node_names_and_namespaces():
+            node_names.add(item if isinstance(item, str) else item[0])
+        assert 'ground_truth_odom' not in node_names, (
+            f'ground_truth_odom must not run in wheel_odom profile: {sorted(node_names)}')
+        assert 'wheel_odom' in node_names, (
+            f'wheel_odom node not in graph: {sorted(node_names)}')
+
+        # Verify live TF odom -> base_link and map -> base_link come up.
+        def _tf_ready():
+            try:
+                return (h._tf_buffer.can_transform('odom', 'base_link', Time())
+                        and h._tf_buffer.can_transform('map', 'base_link', Time()))
+            except Exception:  # noqa: BLE001 - TF not ready yet
+                return False
+
+        h.wait_until(_tf_ready, 'TF odom->base_link and map->base_link', 60.0)
+
+        client = ActionClient(h.node, NavigateToLocation, '/navigate_to_location')
+        try:
+            h.wait_until(client.server_is_ready, 'navigate_to_location server', 60.0)
+            gx0, gy0, _gyaw0 = h.body_xy_yaw('base_link')
+
+            goal = NavigateToLocation.Goal()
+            goal.location = 'kitchen'
+            send_fut = client.send_goal_async(goal)
+            h.wait_until(lambda: send_fut.done(), 'NavigateToLocation goal handle', 60.0)
+            gh = send_fut.result()
+            assert gh is not None and gh.accepted, 'NavigateToLocation goal rejected'
+
+            res_fut = gh.get_result_async()
+            try:
+                h.wait_until(
+                    lambda: res_fut.done(), 'NavigateToLocation result',
+                    NAV_WALL_TIMEOUT_S)
+            except Exception:
+                gh.cancel_goal_async()
+                raise
+            wrapped = res_fut.result()
+            res = wrapped.result
+            h.spin_for(1.0)
+
+            assert wrapped.status == STATUS_SUCCEEDED and res.success, (
+                f"NavigateToLocation('kitchen') failed on wheel_odom: status={wrapped.status} "
+                f'success={res.success} error={res.error!r}\n{h.logs()[-3000:]}')
+
+            doc_after = h.read_world()
+            assert doc_after.start_location == 'kitchen', (
+                f'world start_location {doc_after.start_location!r} != kitchen')
+
+            # Measure localization error against verifier-only ground truth.
+            h.spin_for(0.5)
+            assert h.odom_latest is not None
+            ox, oy, oyaw, _stamp = h.odom_latest
+            gx, gy, gyaw = h.body_xy_yaw('base_link')
+            tf_st = h._tf_buffer.lookup_transform('map', 'base_link', Time())
+            tfx, tfy = float(tf_st.transform.translation.x), float(tf_st.transform.translation.y)
+
+            # Topic vs TF consistency (map == odom identity in this profile).
+            assert math.hypot(tfx - ox, tfy - oy) <= MAX_TOPIC_TF_DIFF_M, (
+                f'map->base_link TF ({tfx:.3f},{tfy:.3f}) disagrees with /odom '
+                f'topic ({ox:.3f},{oy:.3f}) by > {MAX_TOPIC_TF_DIFF_M} m')
+
+            loc_err_xy = math.hypot(gx - ox, gy - oy)
+            loc_err_yaw = abs(_wrap_pi(gyaw - oyaw))
+            gt_err_to_target = math.hypot(gx - tx, gy - ty)
+            gt_dx = gx - gx0
+            gt_dy = gy - gy0
+            print(f'[wheel-odom-nav] belief=({ox:.4f},{oy:.4f}) tf=({tfx:.4f},{tfy:.4f}) '
+                  f'gt=({gx:.4f},{gy:.4f}) target=({tx:.4f},{ty:.4f}) '
+                  f'loc_err_xy={loc_err_xy:.4f} m loc_err_yaw_deg={math.degrees(loc_err_yaw):.2f} '
+                  f'gt_target_err={gt_err_to_target:.4f} m gt_delta=({gt_dx:.4f},{gt_dy:.4f})',
+                  flush=True)
+
+            assert loc_err_xy <= MAX_LOCALIZATION_XY_ERROR_M, (
+                f'wheel-odometry localization drift {loc_err_xy:.4f} m exceeds explicit '
+                f'budget {MAX_LOCALIZATION_XY_ERROR_M} m (odom=({ox:.3f},{oy:.3f}), '
+                f'ground truth=({gx:.3f},{gy:.3f}))')
+            assert loc_err_yaw <= MAX_LOCALIZATION_YAW_ERROR_RAD, (
+                f'wheel-odometry yaw drift {math.degrees(loc_err_yaw):.2f} deg exceeds '
+                f'budget {math.degrees(MAX_LOCALIZATION_YAW_ERROR_RAD):.1f} deg')
+            assert gt_dx >= MIN_GROUND_TRUTH_DX_M, (
+                f'base ground-truth forward motion {gt_dx:.3f} m < {MIN_GROUND_TRUTH_DX_M} m '
+                '(wheels may be spinning without driving base)')
+        finally:
+            client.destroy()
