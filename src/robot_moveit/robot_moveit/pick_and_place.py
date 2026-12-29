@@ -841,7 +841,19 @@ class PickAndPlaceSequencer(GraspSequencer):
         stops when the floor is reached, the clearance would be violated, the
         object no longer descends (it has reached the support -- e.g. resting on
         a few degrees of tilt), or ``LOWER_MAX_LEGS`` is spent.
+
+        Support-margin early release (#162 iter 10): near rest height the
+        fingertips sit close to the support collision model, and MoveIt can
+        refuse the *next* lower leg with ``START_STATE_IN_COLLISION`` even while
+        the held part is already within placement bounds (measured iter 10:
+        object 1.3 cm XY / 4 mm Z from target at lower_2 while ``PLACE_CLEARANCE_M``
+        stays 1 mm and ``0.030 m`` tolerance unchanged). If that specific
+        refusal arrives when the measured object is already within a tighter
+        XY <= 20 mm / |dZ| <= 15 mm window (3D <= 25 mm < 30 mm acceptance bound),
+        stop descending cleanly and proceed to staged gentle release; any
+        collision further from target or any other stage error re-raises.
         """
+        rest_z = float(floor_z) - float(PLACE_CLEARANCE_M)
         for index in range(LOWER_MAX_LEGS):
             obj = self.object_world_point()
             lowest = min(low for _, low in self._pad_lowest_corners())
@@ -863,12 +875,35 @@ class PickAndPlaceSequencer(GraspSequencer):
             desired = (pads[0] + correction[0], pads[1] + correction[1],
                        pads[2] - delta)
             goal = step_toward(pads, desired, LOWER_STEP_M)
-            self._stage(
-                result, 'lower_%d' % index,
-                lambda goal=goal: self._move_preserving_grip(
-                    goal,
-                    velocity_scaling=LIFT_VELOCITY_SCALING,
-                    acceleration_scaling=LIFT_ACCELERATION_SCALING))
+            leg_outcome = []
+
+            def _leg(goal=goal, leg_outcome=leg_outcome):
+                try:
+                    self._move_preserving_grip(
+                        goal,
+                        velocity_scaling=LIFT_VELOCITY_SCALING,
+                        acceleration_scaling=LIFT_ACCELERATION_SCALING)
+                except SequenceError as exc:
+                    if 'start state in collision' not in str(exc):
+                        raise
+                    now = self.object_world_point()
+                    xy_err = math.hypot(
+                        now[0] - target_xy[0], now[1] - target_xy[1])
+                    z_err = abs(now[2] - rest_z)
+                    if xy_err <= 0.020 and z_err <= 0.015:
+                        leg_outcome.append((xy_err, z_err))
+                        return None
+                    raise
+
+            self._stage(result, 'lower_%d' % index, _leg)
+            if leg_outcome:
+                xy_err, z_err = leg_outcome[0]
+                self._log(
+                    'lower early release at leg %d: fingertips at support '
+                    'margin and object already near target (xy_err=%.4f m, '
+                    'dz=%.4f m) -- proceeding to gentle release'
+                    % (index, xy_err, z_err))
+                break
             after = self.object_world_point()
             self._lower_history.append(
                 (index, tuple(float(value) for value in after), goal))

@@ -1059,3 +1059,70 @@ def test_sync_object_pose_to_world_refusal_raises_sequence_error():
 
     with pytest.raises(gs.SequenceError, match='store refused write'):
         seq.sync_object_pose_to_world()
+
+
+def _lower_fake_seq(obj_pos, exc_to_raise=None, calls=None):
+    import types
+    seq = object.__new__(pp.PickAndPlaceSequencer)
+    seq._lower_history = []
+    seq._log = lambda *a, **k: None
+    seq._feedback = lambda *a, **k: None
+    seq.object_world_point = lambda: tuple(obj_pos)
+    seq.pad_midpoint_world = lambda: (obj_pos[0], obj_pos[1], obj_pos[2] + 0.03)
+    support_top = 0.64273
+    seq._pad_lowest_corners = (
+        lambda: [(0.7, support_top + pp.TIP_SUPPORT_CLEARANCE_M + 0.03)] * 2)
+    made_calls = [] if calls is None else calls
+
+    def _move(goal, **kw):
+        made_calls.append(tuple(goal))
+        if exc_to_raise is not None:
+            raise exc_to_raise
+
+    seq._move_preserving_grip = _move
+    seq._stage = types.MethodType(pp.PickAndPlaceSequencer._stage, seq)
+    return seq, made_calls
+
+
+def test_lower_start_collision_already_at_target_releases_cleanly():
+    """Near-target support margin refusal stops lowering without failed stage."""
+    exc = gs.SequenceError(
+        'goal (0.135, -0.25, 0.674) failed: status=2 plan rejected: '
+        'start state in collision (error_code=-10, contacts=0)')
+    target_xy = (0.150, -0.25578)
+    # Measured like iter 10: XY err ~13 mm (<20), dz ~4 mm (<15) -> 3D <25 mm.
+    seq, calls = _lower_fake_seq((0.1625, -0.2511, 0.67175), exc)
+    result = pp.PickAndPlaceResult()
+    target_pos = (0.150, -0.25578, 0.66773)
+    pp.PickAndPlaceSequencer._lower_to(
+        seq, result, target_xy, target_pos[2] + pp.PLACE_CLEARANCE_M, 0.64273)
+
+    assert len(calls) == 1  # stopped right after first handled refusal
+    assert result.stages, 'stage must still be recorded in audit trail'
+    assert all(ok for _n, ok, _d in result.stages), result.stages
+    assert result.failures == []  # no failed stage poisons action verdict
+    assert result.stages[-1][0] == 'lower_0'
+
+
+def test_lower_start_collision_far_or_non_collision_error_fails_closed():
+    """Refusals not matching the safe window (or other errors) still fail."""
+    target_xy = (0.150, -0.25578)
+    target_pos = (0.150, -0.25578, 0.66773)
+    floor_z = target_pos[2] + pp.PLACE_CLEARANCE_M
+    sup = 0.64273
+
+    # 1) start collision but object 10 cm off target -> must re-raise & fail.
+    exc = gs.SequenceError('goal failed: status=2 start state in collision')
+    seq, calls = _lower_fake_seq((0.25, -0.25578, 0.70), exc)
+    r1 = pp.PickAndPlaceResult()
+    with pytest.raises(gs.SequenceError):
+        pp.PickAndPlaceSequencer._lower_to(seq, r1, target_xy, floor_z, sup)
+    assert len(calls) == 1 and r1.failures  # failed stage recorded
+
+    # 2) non-collision planning failure near target -> must re-raise too.
+    exc2 = gs.SequenceError('goal failed: status=3 plan failed: timeout')
+    seq2, calls2 = _lower_fake_seq((0.160, -0.252, 0.671), exc2)
+    r2 = pp.PickAndPlaceResult()
+    with pytest.raises(gs.SequenceError):
+        pp.PickAndPlaceSequencer._lower_to(seq2, r2, target_xy, floor_z, sup)
+    assert len(calls2) == 1 and r2.failures
