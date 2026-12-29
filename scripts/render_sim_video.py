@@ -179,7 +179,7 @@ def _demo_keyframes(backend: MuJoCoBackend) -> list[np.ndarray]:
     _execute_ok(backend, NavigateTo('kitchen'))
     frames.append(_snapshot_qpos(backend))
 
-    _execute_ok(backend, ExtendColumn(0.9))
+    _execute_ok(backend, ExtendColumn(0.4))
     frames.append(_snapshot_qpos(backend))
 
     left = backend.get_observation().robot.grippers[0]

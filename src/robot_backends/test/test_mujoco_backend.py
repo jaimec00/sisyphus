@@ -298,7 +298,7 @@ def test_navigate_to_back_home_then_extend_is_clean(backend, document):
 @pytest.mark.parametrize('height,expected', [
     (0.3, 0.3),
     (0.0, 0.0),  # min
-    (1.2, 1.2),  # max
+    (0.45, 0.45),  # max
 ])
 def test_extend_column_in_range_is_ok(backend, height, expected):
     """In-range heights extend the column and read back the set value (R2)."""
@@ -314,7 +314,7 @@ def test_extend_column_in_range_is_ok(backend, height, expected):
         expected)
 
 
-@pytest.mark.parametrize('height', [2.0, -0.5, 1.21, -0.001])
+@pytest.mark.parametrize('height', [2.0, -0.5, 0.451, -0.001])
 def test_extend_column_out_of_range_is_refused(backend, height):
     """Out-of-range heights are refused (never clamped): sim left unchanged (R2).
 
