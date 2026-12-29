@@ -2153,7 +2153,6 @@ class GraspSequencer:
         return result
 
 
-
 def stage_timing_summary(result):
     """Return compact ``stage=wall_seconds`` audit summary in stage order."""
     durations = getattr(result, 'stage_durations', None)

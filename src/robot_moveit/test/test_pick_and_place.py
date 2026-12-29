@@ -979,6 +979,7 @@ def test_carry_to_stops_within_goal_reach_tolerance_without_tail_grinding():
 
     seq = object.__new__(pp.PickAndPlaceSequencer)
     seq._log = lambda *args, **kwargs: None
+    seq._carry_history = []
     state = {'x': 0.0, 'y': 0.0}
     target = (0.125, 0.0)
 
