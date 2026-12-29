@@ -813,6 +813,38 @@ def test_clear_goal_constraints_restores_every_parameter_the_sequence_sets():
     assert (clear_values['max_acceleration_scaling_factor'][1]
             == pytest.approx(0.5))
 
+    # Exercise the REAL _set_parameters serializer too (mocking _set_parameters
+    # above hid a missing PARAMETER_BOOL branch from fast CI, failing only in
+    # sim with 'unsupported parameter type 1' at set_goal_constraints).
+    from rcl_interfaces.msg import ParameterType as PT
+    seq_real = object.__new__(gs.GraspSequencer)
+    sent = []
+
+    class _FakeParamClient:
+        srv_name = '/fake/set_parameters'
+
+    def _fake_call(client, request, timeout=None):
+        sent.append(request)
+        return type('Resp', (), {
+            'results': [type('R', (), {'successful': True, 'reason': ''})()]})
+
+    seq_real._client = lambda srv_type, name: _FakeParamClient()
+    seq_real._call = _fake_call
+    seq_real.set_goal_constraints()
+    seq_real.clear_goal_constraints()
+    gs.GraspSequencer._set_parameters(seq_real, gs.CARTESIAN_GOAL_NODE, {
+        'prefer_local_seed_goal': (PT.PARAMETER_BOOL, True)})
+    assert len(sent) == 3
+    for req in sent:
+        by_name = {p.name: p.value for p in req.parameters}
+        if 'prefer_local_seed_goal' in by_name:
+            pv = by_name['prefer_local_seed_goal']
+            assert pv.type == PT.PARAMETER_BOOL
+            assert isinstance(pv.bool_value, bool)
+    assert sent[0].parameters and True in [
+        p.value.bool_value for p in sent[2].parameters
+        if p.name == 'prefer_local_seed_goal']
+
 
 def test_failing_verdicts_make_the_result_unsuccessful():
     """A failing verdict (not a stage) is part of ``GraspResult.success``.

@@ -1048,6 +1048,8 @@ class GraspSequencer:
                 parameter.value.double_array_value = [float(v) for v in value]
             elif kind == ParameterType.PARAMETER_DOUBLE:
                 parameter.value.double_value = float(value)
+            elif kind == ParameterType.PARAMETER_BOOL:
+                parameter.value.bool_value = bool(value)
             elif kind == ParameterType.PARAMETER_INTEGER:
                 parameter.value.integer_value = int(value)
             elif kind == ParameterType.PARAMETER_STRING_ARRAY:
