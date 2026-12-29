@@ -99,9 +99,8 @@ def test_quaternion_rotation_matrix_and_rigid_transform_roundtrip():
     p = np.array([[1.0, 0.0, 0.0]])
     out = transform_points(p, r, (0.5, -0.2, 1.0))
     assert np.allclose(out[0], (0.5, 0.8, 1.0), atol=1e-12)
-    # Inverse of R p + t is R^T (y - t) (orthogonal rotation).
-    y = np.array([[0.2, 0.3, 0.4]])
-    inv = (y - np.array([0.5, -0.2, 1.0])) @ r
+    # Inverse of R p + t applied to the forward result returns p exactly.
+    inv = (out - np.array([0.5, -0.2, 1.0])) @ r
     assert np.allclose(inv, p, atol=1e-12)
     with pytest.raises(ValueError):
         quat_xyzw_to_matrix((0.0, 0.0, 0.0, 0.0))
@@ -166,11 +165,14 @@ def test_nan_and_inf_depth_pixels_do_not_pollute_clusters():
 
 def test_oversized_clutter_cluster_filtered_by_max_extent():
     intr, rot, tra = _cam_pose_and_intr()
+    # Wide 0.6 m slab near y=-0.12 and a separate compact box at y=0.18 (well
+    # separated in pixels at 0.55 m depth and both inside camera FOV).
     depth = _topdown_depth_with_boxes(
-        intr, [(0.0, 0.0, 0.9, 0.5, 0.05), (0.15, 0.12, 0.05, 0.05, 0.05)])
+        intr, [(0.0, -0.12, 0.6, 0.08, 0.05), (0.0, 0.18, 0.06, 0.06, 0.05)])
     dets = _detect_on(intr, rot, tra, depth, max_xy_extent_m=0.3)
-    assert len(dets) == 1
+    assert len(dets) == 1, f'expected only compact box to survive, got {dets}'
     assert dets[0].extents_xyz[0] < 0.3
+    assert abs(dets[0].center_xyz[1] - 0.18) < 0.01
 
 
 def test_associate_positions_respects_gate_and_one_to_one():
