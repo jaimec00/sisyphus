@@ -796,9 +796,11 @@ def test_clear_goal_constraints_restores_every_parameter_the_sequence_sets():
     # _move_preserving_grip (orientation hold / refine seed / both scalings).
     for name in ('axis_min_dot', 'max_velocity_scaling_factor',
                  'max_acceleration_scaling_factor', 'orientation_hold_rad',
-                 'orientation_hold_ref_joints', 'refine_seed'):
+                 'orientation_hold_ref_joints', 'refine_seed',
+                 'prefer_local_seed_goal'):
         assert name in clear_values, name
     assert clear_values['orientation_hold_ref_joints'][1] == []
+    assert clear_values['prefer_local_seed_goal'][1] is False
     assert clear_values['axis_min_dot'][1] == gs.DEFAULT_AXIS_MIN_DOT
     assert (clear_values['max_velocity_scaling_factor'][1]
             == gs.DEFAULT_VELOCITY_SCALING)
@@ -926,6 +928,8 @@ def test_move_preserving_grip_captures_hold_reference_once_across_legs():
 
     first_ref = writes[0]['orientation_hold_ref_joints'][1]
     second_ref = writes[1]['orientation_hold_ref_joints'][1]
+    assert writes[0]['prefer_local_seed_goal'][1] is True
+    assert writes[1]['prefer_local_seed_goal'][1] is True
     assert first_ref == [0.1, -0.2, 0.3, 0.4, 0.5]
     assert second_ref == first_ref
     assert writes[0]['refine_seed'][1] == [0.1, -0.2, 0.3, 0.4, 0.5]
@@ -1031,3 +1035,34 @@ def test_stage_records_wall_durations_and_summary():
     assert out == 7
     assert result.stage_durations['unit_stage_a'] >= 0.0
     assert 'unit_stage_a=' in gs.stage_timing_summary(result)
+
+
+def test_set_jaw_repeat_s_zero_streams_without_inter_spin():
+    """Fine-close repeat_s=0 streams samples with zero set_jaw spin sleeps."""
+    seq = object.__new__(gs.GraspSequencer)
+    sent = []
+    spins = []
+    seq._command_pub = type('P', (), {'publish': lambda self, m: sent.append(list(m.data))})()
+    seq._spin = lambda s: spins.append(s)
+    seq._column_lift = 0.3
+    seq._wait_for_column_lift = lambda: None
+    seq._log = lambda *a, **k: None
+
+    seq.set_jaw(-0.2, repeat_s=0.0)
+    assert len(sent) == 2 and spins == []
+    assert sent[0] == sent[1] and sent[0][2] == -0.2
+
+
+def test_set_jaw_default_keeps_three_sample_spaced_publish():
+    """Default set_jaw repeat_s keeps original 3x0.1 s startup behavior."""
+    seq = object.__new__(gs.GraspSequencer)
+    sent = []
+    spins = []
+    seq._command_pub = type('P', (), {'publish': lambda self, m: sent.append(list(m.data))})()
+    seq._spin = lambda s: spins.append(s)
+    seq._column_lift = 0.3
+    seq._wait_for_column_lift = lambda: None
+    seq._log = lambda *a, **k: None
+
+    seq.set_jaw(-0.2)
+    assert len(sent) == 3 and spins == [0.1, 0.1, 0.1]

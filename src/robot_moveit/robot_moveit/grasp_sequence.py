@@ -1121,6 +1121,7 @@ class GraspSequencer:
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+            'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, False),
         })
         self._hold_ref_joints = None
 
@@ -1147,6 +1148,7 @@ class GraspSequencer:
             'orientation_hold_rad': (ParameterType.PARAMETER_DOUBLE, 0.0),
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+            'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, False),
             'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER, 0),
             'max_velocity_scaling_factor': (
                 ParameterType.PARAMETER_DOUBLE, DEFAULT_VELOCITY_SCALING),
@@ -1242,24 +1244,27 @@ class GraspSequencer:
             % ('showed' if present else 'dropped', object_id,
                SCENE_CHANGE_TIMEOUT_S, last))
 
-    def set_jaw(self, right_angle, left_angle=None):
+    def set_jaw(self, right_angle, left_angle=None, *, repeat_s: float = 0.1):
         """Publish one ``[column_lift, left_gripper, right_gripper]`` command.
 
         ``column_lift`` is held at its current value (R8: the pinch must not move
-        the column), read from ``/joint_states``. The left jaw keeps the angle it
-        was told last, or 0 on the first call -- it belongs to the other arm and
-        this capability never moves it.
+        the column), read from ``/joint_states``. With ``repeat_s > 0`` (default
+        0.1 s) publishes 3 times separated by ``repeat_s`` seconds of spin for
+        non-latched controller startup. With ``repeat_s=0`` streams 2 back-to-back
+        samples with no inter-spin so fine close loops run smoothly (#162).
         """
         self._wait_for_column_lift()
         message = Float64MultiArray()
         message.data = [float(self._column_lift),
                         float(0.0 if left_angle is None else left_angle),
                         float(right_angle)]
-        # Publish a few times: the controller is not latched, and a single sample
-        # can be lost while the controller manager is switching.
-        for _ in range(3):
+        if float(repeat_s) > 0.0:
+            for _ in range(3):
+                self._command_pub.publish(message)
+                self._spin(float(repeat_s))
+        else:
             self._command_pub.publish(message)
-            self._spin(0.1)
+            self._command_pub.publish(message)
         self._log('jaw command [column_lift, left, right] = %s'
                   % [round(v, 4) for v in message.data])
         return tuple(message.data)
@@ -1588,6 +1593,7 @@ class GraspSequencer:
             'orientation_hold_ref_joints': (
                 ParameterType.PARAMETER_DOUBLE_ARRAY,
                 list(self._hold_ref_joints or [])),
+            'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, True),
         }
         if scaling.get('velocity_scaling') is not None:
             values['max_velocity_scaling_factor'] = (
@@ -1910,16 +1916,22 @@ class GraspSequencer:
         angle = (self.jaw_angle() if start_angle is None
                  else float(start_angle))
         contact = None
+        fine_mode = False
         for step, limit in ((CLOSE_COARSE_STEP_RAD, CLOSE_PRECONTACT_RAD),
                             (CLOSE_FINE_STEP_RAD, 0.0)):
             if contact is not None or angle >= limit:
                 continue
+            fine_mode = (step == CLOSE_FINE_STEP_RAD)
+            n_step = 0
             while angle < limit:
                 angle = min(limit, angle + step)
-                self.set_jaw(angle)
+                n_step += 1
+                self.set_jaw(angle, repeat_s=0.0 if fine_mode else 0.1)
                 self._spin(CLOSE_STEP_SETTLE_S)
                 actual = self.jaw_angle()
-                self._close_step(angle, actual)
+                if (not fine_mode or n_step % 3 == 0
+                        or angle - actual >= CLOSE_TRACK_ERROR_RAD):
+                    self._close_step(angle, actual)
                 if angle - actual >= CLOSE_TRACK_ERROR_RAD:
                     contact = actual
                     break
@@ -1931,7 +1943,7 @@ class GraspSequencer:
             target = min(contact + CLOSE_OVERTRAVEL_RAD, CLOSE_MAX_CLOSE_RAD)
             for fraction in CLOSE_OVERTRAVEL_RAMP:
                 press = contact + (target - contact) * fraction
-                self.set_jaw(press)
+                self.set_jaw(press, repeat_s=0.0)
                 self._spin(CLOSE_STEP_SETTLE_S)
                 self._close_step(press, self.jaw_angle())
         self._spin(DWELL_S)

@@ -377,3 +377,19 @@ def test_tf_plan_bool_parsing_matches_launch_boolean_strings():
         [True] * 4
     assert [module._nav_enabled(v) for v in ('false', 'False', '0', '')] == \
         [False] * 4
+
+
+def test_accept_seeded_candidate_default_requires_goal_tolerance():
+    """With prefer_local_seed_goal off, behavior is identical to pre-flag node."""
+    from robot_moveit.cartesian_goal import accept_seeded_candidate
+    assert accept_seeded_candidate(0.015, 0.02, False) is True
+    assert accept_seeded_candidate(0.03, 0.02, False) is False
+    assert accept_seeded_candidate(0.03, 0.02, False, max_local_residual_m=0.06) is False
+
+
+def test_accept_seeded_candidate_prefer_local_bounded_stall_only():
+    """Opt-in keeps smooth bounded local stalls but never huge misses or NaN."""
+    from robot_moveit.cartesian_goal import accept_seeded_candidate
+    assert accept_seeded_candidate(0.03, 0.02, True) is True
+    assert accept_seeded_candidate(0.09, 0.02, True) is False
+    assert accept_seeded_candidate(float('nan'), 0.02, True) is False

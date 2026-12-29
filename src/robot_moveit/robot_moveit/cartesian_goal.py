@@ -293,6 +293,12 @@ DLS_BACKTRACK_STEPS = 12
 DLS_STALL_PATIENCE = 12
 DLS_MIN_STEP_IMPROVEMENT_M = 1e-6
 
+#: Max position residual (m) at which prefer_local_seed_goal keeps the
+#: smooth seeded DLS joint candidate instead of falling back to the slow
+#: global FK grid (whose wrist-family jumps and 10 s planning stalls shake
+#: held objects loose on micro-legs; #162). Opt-in, default off.
+DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M = 0.06
+
 #: Axis quality (worst requested axis cosine) a *seed* may have before it is
 #: refused. 0.85 is ~32 deg. A seed is the robot's real configuration -- read
 #: from ``/joint_states`` -- and the sim's position servos settle a few degrees
@@ -368,6 +374,24 @@ def is_out_of_reach(target_xyz, shoulder_xyz, reach_radius):
     """
     distance = _distance(target_xyz, shoulder_xyz)
     return distance > reach_radius
+
+
+def accept_seeded_candidate(
+        best_distance: float, tolerance_m: float, prefer_local_seed_goal: bool,
+        max_local_residual_m: float = DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M) -> bool:
+    """Return True to use seeded local DLS joint state instead of FK grid.
+
+    Default (``prefer_local_seed_goal=False``) preserves exact node behavior:
+    accept only within ``tolerance_m``, else fall back to global FK grid. With
+    ``prefer_local_seed_goal=True`` (grasp micro-legs), a bounded local stall
+    (``<= max_local_residual_m`` and finite) is kept as a smooth joint-space
+    step from the measured seed rather than jumping to a far FK-grid cell.
+    """
+    d = float(best_distance)
+    if math.isfinite(d) and d <= float(tolerance_m):
+        return True
+    return (bool(prefer_local_seed_goal) and math.isfinite(d)
+            and d <= float(max_local_residual_m))
 
 
 def _product_of_ranges(dimensions, samples):
@@ -684,6 +708,7 @@ class CartesianGoalNode(Node):
         # grasp completion so each leg cannot add another hold of drift.
         self.declare_parameter('orientation_hold_ref_joints',
                                Parameter.Type.DOUBLE_ARRAY)
+        self.declare_parameter('prefer_local_seed_goal', False)
         self.declare_parameter('start_tolerance_rad',
                                DEFAULT_START_TOLERANCE_RAD)
         # Issue #155 / R5: optional orientation constraints (empty = disabled,
@@ -881,7 +906,7 @@ class CartesianGoalNode(Node):
             # be replayed into MoveItPy's parameter set.
             'approach_axis', 'grasp_axis', 'axis_min_dot',
             'prefer_orientation', 'orientation_hold_rad',
-            'orientation_hold_ref_joints',
+            'orientation_hold_ref_joints', 'prefer_local_seed_goal',
             'max_velocity_scaling_factor', 'max_acceleration_scaling_factor',
         }
         params = {name: value for name, value in overrides.items()
@@ -1389,7 +1414,16 @@ class CartesianGoalNode(Node):
                 # goal 60 mm away executed as a 0.3 mm move, with every stage
                 # "ok". The tolerance is the contract, so a short descent falls
                 # through to the global grid, which enforces it.
-                if best_distance <= self._goal_tolerance_m:
+                prefer_local = bool(
+                    _parameter_or_none(self, 'prefer_local_seed_goal')
+                    or False)
+                if accept_seeded_candidate(
+                        best_distance, self._goal_tolerance_m, prefer_local):
+                    if best_distance > self._goal_tolerance_m:
+                        self.get_logger().info(
+                            '%s seeded local step kept at residual %.4f m '
+                            '(prefer_local_seed_goal on; no global grid jump)'
+                            % (side, best_distance))
                     state.set_joint_group_positions(group_name, refined)
                     state.update()
                     return state
