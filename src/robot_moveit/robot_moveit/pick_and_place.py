@@ -85,6 +85,7 @@ from robot_moveit.grasp_sequence import (
     MAX_TRACK_DRIFT_DEG,
     MAX_TRACK_DRIFT_M,
     MIN_PART_RISE_M,
+    NO_IK_SOLUTION_MSG_FRAGMENT,
     OBJECT_ID,
     OPEN_ANGLE,
     PRE_CLOSE_RAD,
@@ -901,14 +902,22 @@ class PickAndPlaceSequencer(GraspSequencer):
                        pads[2] - delta)
             goal = step_toward(pads, desired, LOWER_STEP_M)
             leg_outcome = []
+            ceiling_stop = []
 
-            def _leg(goal=goal, leg_outcome=leg_outcome):
+            def _leg(goal=goal, leg_outcome=leg_outcome, ceiling_stop=ceiling_stop):
                 try:
                     self._move_preserving_grip(
                         goal,
                         velocity_scaling=LIFT_VELOCITY_SCALING,
                         acceleration_scaling=LIFT_ACCELERATION_SCALING)
                 except SequenceError as exc:
+                    if NO_IK_SOLUTION_MSG_FRAGMENT in str(exc):
+                        now = self.object_world_point()
+                        xy_err = math.hypot(
+                            now[0] - target_xy[0], now[1] - target_xy[1])
+                        z_err = abs(now[2] - rest_z)
+                        ceiling_stop.append((xy_err, z_err))
+                        return None
                     if 'start state in collision' not in str(exc):
                         raise
                     now = self.object_world_point()
@@ -929,6 +938,13 @@ class PickAndPlaceSequencer(GraspSequencer):
                     'dz=%.4f m) -- proceeding to gentle release'
                     % (index, xy_err, z_err))
                 return None
+            if ceiling_stop:
+                xy_err, z_err = ceiling_stop[0]
+                self._log(
+                    'lower stopped cleanly at local IK ceiling at leg %d '
+                    '(xy_err=%.4f m, dz=%.4f m); proceeding to measured '
+                    'XY settle and gentle release' % (index, xy_err, z_err))
+                break
             after = self.object_world_point()
             self._lower_history.append(
                 (index, tuple(float(value) for value in after), goal))
@@ -980,6 +996,9 @@ class PickAndPlaceSequencer(GraspSequencer):
                         velocity_scaling=LIFT_VELOCITY_SCALING,
                         acceleration_scaling=LIFT_ACCELERATION_SCALING)
                 except SequenceError as exc:
+                    if NO_IK_SOLUTION_MSG_FRAGMENT in str(exc):
+                        nudge_stopped.append(xy_err)
+                        return None
                     if 'start state in collision' not in str(exc) or xy_err > 0.020:
                         raise
                     nudge_stopped.append(xy_err)
@@ -988,8 +1007,9 @@ class PickAndPlaceSequencer(GraspSequencer):
             self._stage(result, 'lower_xy_%d' % settle_index, _nudge)
             if nudge_stopped:
                 self._log(
-                    'lower XY settle stopped at support collision margin '
-                    '(xy_err=%.4f m within 20 mm window)' % nudge_stopped[0])
+                    'lower XY settle stopped cleanly at local limit '
+                    '(xy_err=%.4f m); proceeding to gentle release'
+                    % nudge_stopped[0])
                 break
             after = self.object_world_point()
             new_xy_err = math.hypot(

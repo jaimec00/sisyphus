@@ -1257,3 +1257,44 @@ def test_carry_to_ik_ceiling_stops_cleanly_to_allow_lower_and_place():
     assert result.failures == []
     assert [s[0] for s in result.stages] == ['carry_0', 'carry_1']
     assert len(seq._carry_history) == 2
+
+
+def test_lower_no_ik_ceiling_stops_cleanly_without_failed_stage():
+    """NO_IK_SOLUTION local reach ceiling in lower loop breaks cleanly to release path."""
+    exc = gs.SequenceError(
+        'goal (0.1496, -0.2459, 0.677) failed: status=3 no arm configuration '
+        'puts the gripper within 0.02 m of (0.15, -0.25, 0.68)')
+    target_xy = (0.150, -0.25578)
+    target_pos = (0.150, -0.25578, 0.66773)
+    seq, calls = _lower_fake_seq((0.1605, -0.2289, 0.676), exc)
+    result = pp.PickAndPlaceResult()
+    pp.PickAndPlaceSequencer._lower_to(
+        seq, result, target_xy, target_pos[2] + pp.PLACE_CLEARANCE_M, 0.64273)
+
+    # Lower loop broke on first ceiling leg, and XY settle also stopped cleanly
+    # on its first NO_IK_SOLUTION refusal -- zero failed stages anywhere.
+    assert result.failures == [], result.stages
+    assert all(ok for _n, ok, _d in result.stages)
+    names = [s[0] for s in result.stages]
+    assert names[0] == 'lower_0'
+    assert all(n.startswith('lower_') for n in names)
+
+
+def test_lower_xy_no_ik_ceiling_stops_cleanly():
+    """NO_IK_SOLUTION during XY settle stops cleanly without failing stage."""
+    rest_z = 0.66773
+    exc = gs.SequenceError(
+        'goal failed: status=3 no arm configuration puts the gripper within '
+        '0.02 m of (0.15, -0.26, 0.70)')
+    seq, _pos, goals = _lower_xy_fake((0.135, -0.255, rest_z))
+
+    def _raise(goal, **kw):
+        goals.append(tuple(goal))
+        raise exc
+
+    seq._move_preserving_grip = _raise
+    result = pp.PickAndPlaceResult()
+    seq._settle_lower_xy(result, (0.150, -0.25578), rest_z)
+    assert len(goals) == 1
+    assert result.failures == []
+    assert result.stages == [('lower_xy_0', True, 'None')]

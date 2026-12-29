@@ -1179,8 +1179,10 @@ def test_carry_xy_step_pure_bounds():
     dx, dy = gs.carry_xy_step((0.25, -0.25), (0.10, -0.25))
     assert dx == pytest.approx(-gs.CARRY_LEG_STEP_M)
     assert dy == pytest.approx(0.0)
-    # Close target smaller than step cap -> lands exactly on target, no overshoot.
-    dx2, dy2 = gs.carry_xy_step((0.25, -0.25), (0.24, -0.25))
+    # Within default tolerance band (0.01 m <= 0.012 m) helper stops at zero.
+    assert gs.carry_xy_step((0.25, -0.25), (0.24, -0.25)) == (0.0, 0.0)
+    # With explicit tighter tolerance and target smaller than step cap -> exact landing.
+    dx2, dy2 = gs.carry_xy_step((0.25, -0.25), (0.24, -0.25), tolerance=0.002)
     assert (0.25 + dx2) == pytest.approx(0.24)
     assert dy2 == pytest.approx(0.0)
 
