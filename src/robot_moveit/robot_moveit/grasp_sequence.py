@@ -447,6 +447,23 @@ CLOSE_OVERTRAVEL_RAMP = (0.5, 1.0)
 #: re-orient.
 GRIP_ORIENTATION_HOLD_RAD = math.radians(10.0)  # 10 deg from anchor
 
+#: Right-arm reference joint vector whose FK orientation has the jaw separation
+#: axis (local z) horizontal and aligned with the remote's horizontal thin axis.
+#: Derived offline from exact URDF FK (PR #243 iter 7):
+#:   jaw_axis = (0.2535, 0.9671, -0.0207) -> only 1.2 deg from horizontal and
+#:   within 1.8 deg of remote's horizontal thin axis (0.2304, 0.9731, 0);
+#:   approach local x = (-0.174, 0.025, -0.985) (10 deg off vertical);
+#:   _axis_quality = 0.967 (> 0.95 axis gate).
+#: Why needed: PREFER_ORIENTATION itself has jaw_axis z = -0.2202 (-12.7 deg
+#: roll skew -> measured CI jaw_axis = (0.205, 0.951, -0.232), 13.4 deg skew to
+#: the horizontal thin axis of a 50 mm tall remote standing on a 20 mm edge
+#: whose tipping angle is only atan(10/25) = 21.8 deg!). Parallel plates pressed
+#: 13.4 deg askew on narrow-edge faces roll the part toward its tipping angle
+#: during overtravel/lift/carry (CI jaw opens -0.081 -> -0.057 or -0.10 and part
+#: topples flat onto support / sideways out of pads). Holding this flat-jaw
+#: orientation through align/lift/carry/lower eliminates that topple torque.
+GRIP_REFERENCE_JOINTS = (0.26, 1.025, 1.727, -0.527, -0.021)
+
 #: How long the pinch settles before the arm moves (R2(b)).
 #: RULING M26 (a): 2.0 -> 0.3. The close walk ends with its own 0.12 s step
 #: settles and the overtravelled press; this dwell is the last settle before
@@ -1683,9 +1700,22 @@ class GraspSequencer:
         agree. It is servoing, not an attach: every iteration still moves the
         arm with a real plan, and nothing constrains the object.
 
-        Returns ``(goal, history)``: the goal the loop settled on (the caller
-        must aim its later stages from *this* point, not the one it passed in)
-        and ``[(index, error_norm), ...]`` for the audit trail.
+        PR #243 iter 7 (right arm): align corrections run on the local 6D
+        solver (``prefer_local_seed_goal=True``, orientation held within the
+        unchanged ``GRIP_ORIENTATION_HOLD_RAD`` = 10 deg cone of
+        :data:`GRIP_REFERENCE_JOINTS` whose jaw axis is horizontal along the
+        part's thin axis). Previously align used ``prefer_local=False`` 3D
+        position-only DLS with ``axis_min_dot=0.95`` floor: at ``axis ~ 0.95``
+        small +x/+z nudges froze against the axis wall (verified offline:
+        max_dq = 0.0 on 3.6 mm nudges) and then **fell back to the global FK
+        grid every few iterations**, jumping the elbow ~0.25 rad around the
+        standing narrow-edge part (deterministic 12-iteration, ~55 s limit
+        cycle ending with -11 mm goal-y windup and skewed jaws). Local 6D
+        never falls back to the global grid on ``prefer_local=True``.
+
+        ``ALIGN_TOLERANCE_M`` (0.005 m), gain, iteration budget and every
+        acceptance bound are unchanged. Returns ``(goal, history)`` where
+        ``history`` stays ``[(index, error_norm), ...]``.
         """
         target_id = object_id or self._object_id
         tolerance = ALIGN_TOLERANCE_M if tolerance_m is None else tolerance_m
@@ -1696,80 +1726,111 @@ class GraspSequencer:
         goal = tuple(float(v) for v in base_goal)
         history = []
         best = None
-        for index in range(iterations):
+        flat_jaw = (getattr(self, '_side', 'right') == 'right')
+        hold_joints = list(GRIP_REFERENCE_JOINTS) if flat_jaw else []
+        if flat_jaw:
+            seed0 = []
             try:
-                if index:
-                    # Every correction after the first is seeded with the joint
-                    # vector the sim is *actually* holding. That is the fix for
-                    # the oscillating servo: the global grid's winner is
-                    # quantised, so a few millimetres of change in the request
-                    # could flip it ~2 cm the other way (measured), while a
-                    # local descent from reality moves with the request.
-                    try:
-                        self.set_refine_seed(self.achieved_arm_joints())
-                    except SequenceError as exc:
-                        self._log('no arm joint vector to seed the alignment '
-                                  'with (%s); using the global grid' % exc)
-                        self.set_refine_seed([])
-                self.move_to_world(goal)
-            except SequenceError as exc:
-                # The base can drift far enough that the next correction leaves
-                # the arm's FK-reachable set. That is the base, not the pose:
-                # keep the best alignment measured so far and let the caller
-                # decide (the grip is still worth attempting).
-                self._log('alignment goal %s failed (%s); keeping the best '
-                          'alignment so far'
-                          % (tuple(round(v, 4) for v in goal), exc))
-                break
-            self._spin(settle)
-            pads = self.pad_midpoint_world(aim_angle)
-            target = self._sim_body_pose(target_id)[0]
-            # Grip slightly *high* on the part's face: see
-            # GRASP_HEIGHT_OFFSET -- a centred pinch puts the fingertips against
-            # the support pad, and the base is not held well enough to shrug a
-            # grazing contact off.
-            target = (target[0], target[1], target[2] + GRASP_HEIGHT_OFFSET)
-            error = (float(target[0] - pads[0]),
-                     float(target[1] - pads[1]),
-                     float(target[2] - pads[2]))
-            norm = math.sqrt(sum(component * component for component in error))
-            history.append((index, round(norm, 5)))
-            self._log('alignment %d: pads=%s object=%s error=%.4f m base=%s '
-                      'yaw=%.2f tilt=%.1f deg'
-                      % (index,
-                         tuple(round(float(v), 4) for v in pads),
-                         tuple(round(float(v), 4) for v in target), norm,
-                         tuple(round(float(v), 4)
-                               for v in self.base_world_pose()[0]),
-                         _yaw_deg(self.base_world_pose()[1]),
-                         _tilt_deg(self.base_world_pose()[1])))
-            if best is None or norm < best[0]:
-                best = (norm, goal)
-            if norm <= tolerance:
-                return goal, history
-            goal = tuple(goal[i] + ALIGN_GAIN * error[i] for i in range(3))
-            # Keep the walk near the point the caller verified as reachable
-            # (see ALIGN_MAX_CORRECTION_M).
-            goal = tuple(
-                base_goal[i] + max(-ALIGN_MAX_CORRECTION_M,
-                                   min(ALIGN_MAX_CORRECTION_M,
-                                       goal[i] - base_goal[i]))
-                for i in range(3))
+                seed0 = [float(v) for v in self.achieved_arm_joints()]
+            except SequenceError:
+                seed0 = []
+            self._set_parameters(CARTESIAN_GOAL_NODE, {
+                'orientation_hold_rad': (
+                    ParameterType.PARAMETER_DOUBLE, GRIP_ORIENTATION_HOLD_RAD),
+                'orientation_hold_ref_joints': (
+                    ParameterType.PARAMETER_DOUBLE_ARRAY, list(hold_joints)),
+                'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, True),
+                'refine_seed': (ParameterType.PARAMETER_DOUBLE_ARRAY, seed0),
+            })
+            # Keep this clean horizontal-jaw-axis anchor for _move_preserving_grip
+            # (lift/carry/lower/XY-settle all read self._hold_ref_joints once set).
+            self._hold_ref_joints = list(hold_joints)
+        try:
+            for index in range(iterations):
+                try:
+                    if index:
+                        # Seed from the joint vector the sim actually holds so
+                        # local 6D corrections stay continuous; prefer_local
+                        # never falls back to the unconstrained FK grid.
+                        try:
+                            self.set_refine_seed(self.achieved_arm_joints())
+                        except SequenceError as exc:
+                            self._log('no arm joint vector to seed the alignment '
+                                      'with (%s); keeping prior seed' % exc)
+                    self.move_to_world(goal)
+                except SequenceError as exc:
+                    # The base can drift far enough that the next correction leaves
+                    # the arm's FK-reachable set. That is the base, not the pose:
+                    # keep the best alignment measured so far and let the caller
+                    # decide (the grip is still worth attempting).
+                    self._log('alignment goal %s failed (%s); keeping the best '
+                              'alignment so far'
+                              % (tuple(round(v, 4) for v in goal), exc))
+                    break
+                self._spin(settle)
+                pads = self.pad_midpoint_world(aim_angle)
+                target = self._sim_body_pose(target_id)[0]
+                # Grip slightly *high* on the part's face: see
+                # GRASP_HEIGHT_OFFSET -- a centred pinch puts the fingertips against
+                # the support pad, and the base is not held well enough to shrug a
+                # grazing contact off.
+                target = (target[0], target[1], target[2] + GRASP_HEIGHT_OFFSET)
+                error = (float(target[0] - pads[0]),
+                         float(target[1] - pads[1]),
+                         float(target[2] - pads[2]))
+                norm = math.sqrt(sum(component * component for component in error))
+                history.append((index, round(norm, 5)))
+                self._log('alignment %d: pads=%s object=%s error=%.4f m base=%s '
+                          'yaw=%.2f tilt=%.1f deg'
+                          % (index,
+                             tuple(round(float(v), 4) for v in pads),
+                             tuple(round(float(v), 4) for v in target), norm,
+                             tuple(round(float(v), 4)
+                                   for v in self.base_world_pose()[0]),
+                             _yaw_deg(self.base_world_pose()[1]),
+                             _tilt_deg(self.base_world_pose()[1])))
+                if best is None or norm < best[0]:
+                    best = (norm, goal)
+                if norm <= tolerance:
+                    return goal, history
+                goal = tuple(goal[i] + ALIGN_GAIN * error[i] for i in range(3))
+                # Keep the walk near the point the caller verified as reachable
+                # (see ALIGN_MAX_CORRECTION_M).
+                goal = tuple(
+                    base_goal[i] + max(-ALIGN_MAX_CORRECTION_M,
+                                       min(ALIGN_MAX_CORRECTION_M,
+                                           goal[i] - base_goal[i]))
+                    for i in range(3))
 
-        if best is not None and best[1] != goal:
-            # Leave the arm at the best alignment measured, so the caller's
-            # close happens where the audit trail says it did.
-            try:
-                self.move_to_world(best[1])
-                goal = best[1]
-            except SequenceError as exc:
-                self._log('could not return to the best alignment %s (%s)'
-                          % (tuple(round(v, 4) for v in best[1]), exc))
-        # Hand the search back to the global grid: the caller's lift/carry goals
-        # are tens of centimetres away, and a local descent seeded here would
-        # stop short of them.
-        self.set_refine_seed([])
-        return goal, history
+            if best is not None and best[1] != goal:
+                # Leave the arm at the best alignment measured, so the caller's
+                # close happens where the audit trail says it did.
+                try:
+                    self.move_to_world(best[1])
+                    goal = best[1]
+                except SequenceError as exc:
+                    self._log('could not return to the best alignment %s (%s)'
+                              % (tuple(round(v, 4) for v in best[1]), exc))
+            # Hand the search back to the global grid: non-grip far moves that
+            # follow an unconstrained align keep their old defaults. Lift/carry
+            # re-enable prefer_local per leg in _move_preserving_grip.
+            self.set_refine_seed([])
+            return goal, history
+        finally:
+            if flat_jaw:
+                try:
+                    self._set_parameters(CARTESIAN_GOAL_NODE, {
+                        'orientation_hold_rad': (
+                            ParameterType.PARAMETER_DOUBLE, 0.0),
+                        'orientation_hold_ref_joints': (
+                            ParameterType.PARAMETER_DOUBLE_ARRAY, []),
+                        'prefer_local_seed_goal': (
+                            ParameterType.PARAMETER_BOOL, False),
+                    })
+                except SequenceError as exc:
+                    self._log('post-align parameter restore failed (%s)' % exc)
+                # Preserve clean flat-jaw orientation anchor for lift/carry/lower.
+                self._hold_ref_joints = list(hold_joints)
 
     def relative_to_gripper(self):
         """Return ``(translation_m, rotation_deg)`` of the object in the eef.

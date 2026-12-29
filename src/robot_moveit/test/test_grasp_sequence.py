@@ -265,10 +265,10 @@ def _grasp_log_evidence(observation):
         return '(stack logs unavailable)'
     tokens = ('grip-preserving', 'seeded joint goal', 'local multi-start',
               'local branch', 'jaw close', 'alignment ', 'trace ', 'verdict ',
-              'carry ', 'Collision', 'collision', 'Invalid', 'aborted')
+              'in collision', 'colliding', 'Invalid', 'aborted')
     lines = [line for line in stack.logs.splitlines()
              if any(token in line for token in tokens)]
-    return '[i155-grasp] filtered stack log tail:\n' + '\n'.join(lines[-90:])
+    return '[i155-grasp] filtered stack log tail:\n' + '\n'.join(lines[-70:])
 
 
 @pytest.mark.nightly
@@ -1257,3 +1257,81 @@ def test_closed_loop_carry_drop_guard_stops_empty_jaw_walk():
     seq._record_grasp_checks(result)
     verdicts = [s for s in result.stages if s[0] == 'part_followed']
     assert verdicts and verdicts[-1][1] is False
+
+
+def _fake_flat_jaw_align_seq(side='right'):
+    from types import MethodType
+
+    seq = object.__new__(gs.GraspSequencer)
+    seq._side = side
+    seq._object_id = gs.OBJECT_ID
+    seq._log = lambda *a, **k: None
+    seq._hold_ref_joints = None
+    seq._spin = lambda s: None
+    seq._set_parameters = lambda node, values: seq_param_writes.append(
+        (node, dict(values)))
+    seq.set_refine_seed = MethodType(gs.GraspSequencer.set_refine_seed, seq)
+    seq._move_preserving_grip = MethodType(
+        gs.GraspSequencer._move_preserving_grip, seq)
+
+    state = {'pads': [0.260, -0.248, 0.668]}
+    target_obj = (0.253, -0.255, 0.6527)
+
+    def _move_to_world(pt, **kwargs):
+        from types import SimpleNamespace
+        # Simulate realistic local arm tracking toward the base-compensated goal.
+        for k in range(3):
+            state['pads'][k] += 0.85 * (pt[k] - state['pads'][k])
+        return SimpleNamespace(success=True, message='ok')
+
+    seq.move_to_world = _move_to_world
+    seq.pad_midpoint_world = lambda aim=None: list(state['pads'])
+    seq._sim_body_pose = lambda name: (
+        target_obj, (0.0, 0.0, 0.0, 1.0))
+    seq.base_world_pose = lambda: ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    seq.achieved_arm_joints = lambda: [0.2, 1.1, 2.0, -1.0, -0.02]
+    seq_param_writes = []
+    return seq, seq_param_writes
+
+
+def test_align_right_arm_uses_local_6d_flat_jaw_and_restores_params():
+    seq, writes = _fake_flat_jaw_align_seq(side='right')
+    goal, history = seq.align_pads_to_object(gs.GRASP_TARGET)
+    assert history and history[-1][1] <= gs.ALIGN_TOLERANCE_M
+    assert len(history) < gs.ALIGN_MAX_ITERATIONS
+    # Clean flat-jaw anchor retained for lift/carry _move_preserving_grip.
+    assert seq._hold_ref_joints == list(gs.GRIP_REFERENCE_JOINTS)
+
+    arm_writes = [w for n, w in writes if n == gs.CARTESIAN_GOAL_NODE]
+    first = arm_writes[0]
+    assert first['prefer_local_seed_goal'][1] is True
+    assert first['orientation_hold_rad'][1] == pytest.approx(
+        gs.GRIP_ORIENTATION_HOLD_RAD)
+    assert first['orientation_hold_ref_joints'][1] == list(
+        gs.GRIP_REFERENCE_JOINTS)
+    # Restored in finally after align completes (no leaked align-only hold).
+    last = arm_writes[-1]
+    assert last['prefer_local_seed_goal'][1] is False
+    assert last['orientation_hold_rad'][1] == 0.0
+    assert last['orientation_hold_ref_joints'][1] == []
+
+    # Subsequent _move_preserving_grip leg keeps the clean flat-jaw anchor.
+    seq._move_preserving_grip((0.23, -0.253, 0.70))
+    mpg_write = [w for n, w in writes if 'prefer_local_seed_goal' in w][-1]
+    assert mpg_write['prefer_local_seed_goal'][1] is True
+    assert mpg_write['orientation_hold_ref_joints'][1] == list(
+        gs.GRIP_REFERENCE_JOINTS)
+
+
+def test_align_non_right_side_keeps_existing_parameters():
+    from types import MethodType
+    seq, writes = _fake_flat_jaw_align_seq(side='left')
+    seq.set_goal_constraints = MethodType(gs.GraspSequencer.set_goal_constraints, seq)
+    seq.set_goal_constraints()
+    writes.clear()
+    seq.align_pads_to_object(gs.GRASP_TARGET)
+    # No align-start batch setting orientation_hold_ref_joints on non-right.
+    assert seq._hold_ref_joints is None
+    for w in writes:
+        if 'prefer_local_seed_goal' in w:
+            assert w['prefer_local_seed_goal'][1] is not True
