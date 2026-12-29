@@ -345,6 +345,15 @@ DLS_HOLD_EPS_RAD = 1e-9
 #: wrist reconfigurations from returning under the "local" label.
 MAX_LOCAL_FALLBACK_DQ_RAD = 0.8
 
+#: Minimum per-joint excursion (rad) from current seed a ``prefer_local`` goal
+#: candidate must have to be planned/executed by MoveIt. When DLS cannot beat
+#: the initial seed's position residual it returns the seed unchanged; sending
+#: that (or a <0.01 rad delta) to MoveIt plans a trivial zero-length trajectory
+#: that returns ``SUCCEEDED`` in ~0.2 s with zero physical pad motion (measured
+#: on runs 52583976633 and 52594597799 stalling carry 0.6-1.2 mm below the 0.10 m
+#: displacement floor). 0.012 rad sits just above MoveIt's 0.01 rad tolerance.
+MIN_LOCAL_STEP_DQ_RAD = 0.012
+
 #: Deterministic single-joint seed offsets (joint index, delta rad) for local
 #: multi-start fallback around current seed when first local DLS stalls above
 #: 0.02 m. Pure stdlib verification on URDF FK chain: single-start stalled on
@@ -476,16 +485,20 @@ def accept_seeded_candidate(
 
 
 def select_local_branch_candidate(
-        candidates, seed_joints, tolerance_m, max_residual_m, max_dq_rad):
+        candidates, seed_joints, tolerance_m, max_residual_m, max_dq_rad,
+        min_dq_rad=0.0):
     """Pick smoothest branch-safe local candidate or ``None`` (pure).
 
     ``candidates`` is an iterable of ``(positions, distance_m)``. A candidate
     is eligible iff ``accept_seeded_candidate(..., prefer_local_seed_goal=True,
     max_local_residual_m=max_residual_m)`` holds (finite distance within
-    ``max_residual_m``) and its maximum per-joint excursion from
-    ``seed_joints`` is ``<= max_dq_rad``. Winner minimises ``(max_dq, distance)``
-    so a local fallback takes the smallest joint excursion before tightening
-    residual. Returns ``(positions, distance_m, max_dq)`` or ``None``.
+    ``max_residual_m``) and its maximum per-joint excursion ``dq`` from
+    ``seed_joints`` satisfies ``min_dq_rad <= dq <= max_dq_rad`` (``min_dq_rad``
+    default ``0.0`` excludes nothing; ``prefer_local`` passes
+    ``MIN_LOCAL_STEP_DQ_RAD`` so trivial near-seed plans never execute).
+    Winner minimises ``(max_dq, distance)`` so a local fallback takes the
+    smallest joint excursion before tightening residual. Returns
+    ``(positions, distance_m, max_dq)`` or ``None``.
     """
     best_key = None
     best_val = None
@@ -499,7 +512,7 @@ def select_local_branch_candidate(
             continue
         dq = (max(abs(float(a) - b) for a, b in zip(positions, seed))
               if seed else float('inf'))
-        if dq > float(max_dq_rad):
+        if dq > float(max_dq_rad) or dq < float(min_dq_rad):
             continue
         key = (dq, d)
         if best_key is None or key < best_key:
@@ -1731,9 +1744,15 @@ class CartesianGoalNode(Node):
                 max_local_res = float(
                     _parameter_or_none(self, 'local_seed_max_residual_m')
                     or DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M)
-                if accept_seeded_candidate(
+                refined_dq = (
+                    max(abs(float(a) - float(b))
+                        for a, b in zip(refined, trial))
+                    if trial and len(refined) == len(trial) else float('inf'))
+                if (accept_seeded_candidate(
                         best_distance, self._goal_tolerance_m, prefer_local,
-                        max_local_residual_m=max_local_res):
+                        max_local_residual_m=max_local_res)
+                        and (not prefer_local
+                             or refined_dq >= MIN_LOCAL_STEP_DQ_RAD)):
                     if best_distance > self._goal_tolerance_m:
                         self.get_logger().info(
                             '%s seeded local step kept at residual %.4f m '
@@ -1776,7 +1795,8 @@ class CartesianGoalNode(Node):
                         ms_candidates.append((q_ms, d_ms))
                     chosen = select_local_branch_candidate(
                         ms_candidates, trial, self._goal_tolerance_m,
-                        max_local_res, MAX_LOCAL_FALLBACK_DQ_RAD)
+                        max_local_res, MAX_LOCAL_FALLBACK_DQ_RAD,
+                        min_dq_rad=MIN_LOCAL_STEP_DQ_RAD)
                     if chosen is not None:
                         q_pick, d_pick, dq_pick = chosen
                         self.get_logger().info(

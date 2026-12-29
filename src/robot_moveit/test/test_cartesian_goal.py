@@ -498,3 +498,26 @@ def test_multi_start_dls_iteration_budget_bounded():
         DLS_ITERATIONS, DLS_MULTI_START_ITERATIONS)
     assert 10 <= DLS_MULTI_START_ITERATIONS <= 60
     assert DLS_MULTI_START_ITERATIONS < DLS_ITERATIONS
+
+
+def test_select_local_branch_candidate_min_dq_excludes_trivial_near_seed():
+    """Optional min_dq_rad refuses unchanged/near-seed trivial plan candidates."""
+    from robot_moveit.cartesian_goal import select_local_branch_candidate
+
+    seed = [0.0, 1.0, 1.5, -0.5, 0.0]
+    near_seed = ([0.002, 1.0, 1.5, -0.5, 0.0], 0.010)  # dq=0.002 < 0.012
+    moved_cand = ([0.04, 1.02, 1.5, -0.5, 0.0], 0.012)  # dq=0.04 >= 0.012
+    # Default min_dq_rad=0.0 keeps legacy smallest-excursion choice:
+    picked_default = select_local_branch_candidate(
+        [near_seed, moved_cand], seed, 0.02, 0.02, 0.8)
+    assert picked_default is not None
+    assert picked_default[2] == 0.002
+
+    # With min_dq_rad=0.012 near-seed candidate refused, real-motion candidate picked:
+    picked = select_local_branch_candidate(
+        [near_seed, moved_cand], seed, 0.02, 0.02, 0.8, min_dq_rad=0.012)
+    assert picked is not None and picked[2] == pytest.approx(0.04)
+
+    # All candidates below min_dq_rad -> None (clean IK fail, no trivial plan):
+    assert select_local_branch_candidate(
+        [near_seed], seed, 0.02, 0.02, 0.8, min_dq_rad=0.012) is None

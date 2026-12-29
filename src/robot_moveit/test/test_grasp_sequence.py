@@ -1473,3 +1473,26 @@ def test_closed_loop_carry_stops_after_bounded_consecutive_ik_ceilings():
     assert history == []
     assert result.stages == []
     assert result.failures == []
+
+
+def test_closed_loop_carry_lift_boost_recovers_x_stall_below_disp_floor():
+    """Vertical lift boost gains 3D displacement when -x stalls near reach wall."""
+    seq, result, state = _fake_closed_carry_seq(move_frac=1.0)
+    real_move = seq._move_preserving_grip
+    calls = {'n': 0}
+
+    def _move_x_stalls_after_four(goal, **kwargs):
+        calls['n'] += 1
+        pz = state['pads'][2]
+        rising = goal[2] > pz + 1e-6
+        if calls['n'] > 4 and not rising:
+            # Simulates tiny-goal move that changes object x by 0 m:
+            return 'moved zero'
+        return real_move(goal, **kwargs)
+
+    seq._move_preserving_grip = _move_x_stalls_after_four
+    seq._carry_object_closed_loop(result)
+    ref = result.object_pose_after_close[0]
+    disp = math.dist(state['obj'], ref)
+    assert disp >= gs.MIN_PART_DISPLACEMENT_M, disp
+    assert result.failures == []
