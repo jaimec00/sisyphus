@@ -323,6 +323,30 @@ DLS_LOCAL_6D_STALL_PATIENCE = 16
 #: with START_STATE_INVALID (-26, contacts=0) -- measured #162 iter 9 lower_1.
 DLS_LOCAL_BOUND_MARGIN_RAD = 0.01
 
+#: Float-roundoff tolerance (rad) on the orientation-hold cone comparison.
+#: _orientation_error uses 2*acos(dot), which can round an exactly-on-boundary
+#: angle to hold + 1e-16 and make backtracking reject every shrinking step.
+#: 1e-9 rad (~5.7e-8 deg) absorbs float noise without moving the physical cone
+#: (pinned tiny by unit test: hold + 1e-6 rad still refused).
+DLS_HOLD_EPS_RAD = 1e-9
+
+#: Max per-joint excursion (rad) from current measured seed allowed for a
+#: multi-start local fallback candidate on grip-preserving legs. Prevents large
+#: wrist reconfigurations from returning under the "local" label.
+MAX_LOCAL_FALLBACK_DQ_RAD = 0.8
+
+#: Deterministic single-joint seed offsets (joint index, delta rad) for local
+#: multi-start fallback around current seed when first local DLS stalls above
+#: 0.02 m. Pure stdlib verification on URDF FK chain: single-start stalled on
+#: 2/4 lift+carry runs while these 8 offsets completed 4/4 with zero global
+#: grid jumps and residuals 0.0175-0.0198 m (all inside 0.02 m cap).
+LOCAL_MULTI_START_OFFSETS = (
+    (0, 0.18), (0, -0.18),
+    (1, 0.18), (1, -0.18),
+    (2, 0.18), (2, -0.18),
+    (4, 0.2), (4, -0.2),
+)
+
 #: Axis quality (worst requested axis cosine) a *seed* may have before it is
 #: refused. 0.85 is ~32 deg. A seed is the robot's real configuration -- read
 #: from ``/joint_states`` -- and the sim's position servos settle a few degrees
@@ -441,6 +465,39 @@ def accept_seeded_candidate(
             and d <= float(max_local_residual_m))
 
 
+def select_local_branch_candidate(
+        candidates, seed_joints, tolerance_m, max_residual_m, max_dq_rad):
+    """Pick smoothest branch-safe local candidate or ``None`` (pure).
+
+    ``candidates`` is an iterable of ``(positions, distance_m)``. A candidate
+    is eligible iff ``accept_seeded_candidate(..., prefer_local_seed_goal=True,
+    max_local_residual_m=max_residual_m)`` holds (finite distance within
+    ``max_residual_m``) and its maximum per-joint excursion from
+    ``seed_joints`` is ``<= max_dq_rad``. Winner minimises ``(max_dq, distance)``
+    so a local fallback takes the smallest joint excursion before tightening
+    residual. Returns ``(positions, distance_m, max_dq)`` or ``None``.
+    """
+    best_key = None
+    best_val = None
+    seed = [float(v) for v in seed_joints]
+    for positions, dist in candidates:
+        d = float(dist)
+        if len(positions) != len(seed):
+            continue
+        if not accept_seeded_candidate(
+                d, tolerance_m, True, max_local_residual_m=max_residual_m):
+            continue
+        dq = (max(abs(float(a) - b) for a, b in zip(positions, seed))
+              if seed else float('inf'))
+        if dq > float(max_dq_rad):
+            continue
+        key = (dq, d)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_val = (list(positions), d, dq)
+    return best_val
+
+
 def _product_of_ranges(dimensions, samples):
     """Yield every index tuple in ``range(samples) ** dimensions`` (a grid).
 
@@ -528,7 +585,8 @@ def _within_orientation_hold(rotation, seed_quaternion, hold,
     """
     reference = (seed_quaternion if hold_reference_quaternion is None
                  else hold_reference_quaternion)
-    return _orientation_error(rotation, reference) <= hold
+    return _orientation_error(rotation, reference) <= (
+        float(hold) + DLS_HOLD_EPS_RAD)
 
 
 def _parameter_or_none(node, name):
@@ -1654,6 +1712,59 @@ class CartesianGoalNode(Node):
                     state.set_joint_group_positions(group_name, refined)
                     state.update()
                     return state
+                if prefer_local:
+                    # Held-object leg: NEVER fall back to the unconstrained
+                    # global lexicographic FK grid. Measured (#162 run
+                    # 52455919539): lift held part cleanly, one carry leg
+                    # stalled above 0.02 m -> global grid picked a far wrist
+                    # cell -> arm swung part ~139 deg out of jaws (obj-pads
+                    # offset -0.77 m in z, empty jaw closed to -0.03 target).
+                    # Try bounded multi-start of the SAME local 6D DLS (inner
+                    # joint margin, orientation cone to fixed anchor and
+                    # collision filter all enforced inside _solve_local_6d)
+                    # around current measured seed; accept only <= 0.02 m
+                    # residual candidates within MAX_LOCAL_FALLBACK_DQ_RAD
+                    # joint excursion; otherwise return None (clean IK fail,
+                    # no wrist-jumping trajectory executed).
+                    ms_candidates = [(refined, best_distance)]
+                    axis_floor_ms = (0.0 if hold_value is not None else quality)
+                    for j_idx, delta_j in LOCAL_MULTI_START_OFFSETS:
+                        if j_idx >= len(bounds):
+                            continue
+                        ms_seed = list(trial)
+                        low_j, high_j = bounds[j_idx]
+                        ms_seed[j_idx] = min(
+                            max(ms_seed[j_idx] + delta_j, low_j), high_j)
+                        q_ms, d_ms = _solve(
+                            ms_seed, axis_floor=axis_floor_ms,
+                            orientation_hold=hold_value,
+                            hold_reference_quaternion=hold_reference_quat,
+                            orientation_weight=(
+                                DEFAULT_LOCAL_ORIENTATION_WEIGHT_M_PER_RAD),
+                            collision_free_fn=collision_free)
+                        ms_candidates.append((q_ms, d_ms))
+                    chosen = select_local_branch_candidate(
+                        ms_candidates, trial, self._goal_tolerance_m,
+                        DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M,
+                        MAX_LOCAL_FALLBACK_DQ_RAD)
+                    if chosen is not None:
+                        q_pick, d_pick, dq_pick = chosen
+                        self.get_logger().info(
+                            '%s local multi-start branch kept: residual '
+                            '%.4f m max_dq %.3f rad (no global grid jump)'
+                            % (side, d_pick, dq_pick))
+                        state.set_joint_group_positions(group_name, q_pick)
+                        state.update()
+                        return state
+                    self.get_logger().warn(
+                        '%s: local branch stalled at best residual %.4f m '
+                        'and multi-start found no branch-safe <= %.3f m '
+                        'candidate within %.2f rad excursion; refusing '
+                        'global grid jump on held-object leg'
+                        % (side, best_distance,
+                           DEFAULT_LOCAL_SEED_MAX_RESIDUAL_M,
+                           MAX_LOCAL_FALLBACK_DQ_RAD))
+                    return None
                 self.get_logger().warn(
                     '%s: seeded joint goal stalled at residual %.4f m '
                     '(tolerance %.4f); falling back to the global FK grid'
