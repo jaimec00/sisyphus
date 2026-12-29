@@ -198,6 +198,7 @@ def harness():
         from rclpy.action import ActionClient
         from robot_nav_interfaces.action import NavigateToLocation
         from rclpy.node import Node
+        from rclpy.parameter import Parameter
         from robot_ros_backend.runtime import RosBackendRuntime, make_ros_backend
 
         doc0 = h.world_document()
@@ -222,11 +223,11 @@ def harness():
             rclpy.init()
 
         def _sim_node_factory():
-            # Match the sim's /clock so tf2 buffer/TF lookups run on sim time
-            # like every other node in moveit_execution.launch.py.
+            # rclpy.node.Node takes parameter_overrides (not launch's parameters);
+            # use_sim_time=True so node clock and TF follow sim /clock.
             return Node(
                 'robot_mcp_ros_backend',
-                parameters=[{'use_sim_time': True}])
+                parameter_overrides=[Parameter('use_sim_time', value=True)])
 
         runtime = RosBackendRuntime(
             node_factory=_sim_node_factory, tf_timeout_s=5.0)
