@@ -42,6 +42,8 @@ from robot_moveit_ros_interfaces.action import PickAndPlace
 from robot_moveit_ros_interfaces.srv import CartesianGoal
 from robot_nav_interfaces.action import NavigateToLocation
 from robot_ros_backend.client_core import _pose_from_xyz_quat
+from robot_safety.command_limits import JAW_EFFORT_LEVER_M
+from robot_skills import Point, Pose, Quaternion
 from robot_world import WorldDocument
 from robot_world_ros_interfaces.srv import GetWorld
 from std_msgs.msg import Float64MultiArray
@@ -96,7 +98,8 @@ class Ros2Gateway:
                  cmd_vel_topic: str = '/cmd_vel',
                  server_wait_s: float = 10.0,
                  jaw_open_threshold_rad: float = -0.8,
-                 spin_once_fn=None) -> None:
+                 spin_once_fn=None,
+                 command_guard=None, effort_provider=None, estop_provider=None) -> None:
         """Create cached service/action clients and command publishers."""
         self._node = node
         self._joints = joint_states_provider
@@ -115,6 +118,21 @@ class Ros2Gateway:
         self._world_client = client_factory(GetWorld, world_service)
         self._grip_pub = publisher_factory(Float64MultiArray, gripper_command_topic)
         self._vel_pub = publisher_factory(Twist, cmd_vel_topic)
+        self._command_guard = command_guard
+        self._effort_provider = effort_provider
+        self._estop_provider = estop_provider
+        self._world_location_poses = {}
+
+    def configure_command_safety(self, command_guard=None,
+                                 effort_provider=None, estop_provider=None) -> None:
+        """Attach command-boundary rate/force guard and effort/estop hooks."""
+        self._command_guard = command_guard
+        self._effort_provider = effort_provider
+        self._estop_provider = estop_provider
+
+    def location_poses(self) -> dict:
+        """Return cached name -> Pose map from latest ``GetWorld`` summary."""
+        return dict(self._world_location_poses)
 
     def _wait_future(self, future, timeout_s: float) -> bool:
         """Spin node briefly until ``future.done()`` or ``timeout_s`` elapses."""
@@ -197,6 +215,19 @@ class Ros2Gateway:
             'jaws': jaws,
             'gripper_poses': {'left': left_pose, 'right': right_pose},
         }
+        if self._estop_provider is not None:
+            state['estop_engaged'] = bool(self._estop_provider())
+        if self._effort_provider is not None:
+            efforts = dict(self._effort_provider() or {})
+            lever = (self._command_guard.jaw_lever_m
+                     if self._command_guard is not None else JAW_EFFORT_LEVER_M)
+            lf, rf = efforts.get('left_gripper'), efforts.get('right_gripper')
+            if (lf is not None and rf is not None
+                    and math.isfinite(float(lf)) and math.isfinite(float(rf))):
+                state['gripper_forces'] = {
+                    'left': abs(float(lf)) / lever,
+                    'right': abs(float(rf)) / lever,
+                }
         return state
 
     def get_world_summary(self) -> tuple[list[dict], list[str]]:
@@ -215,6 +246,14 @@ class Ros2Gateway:
             }
             for o in doc.objects
         ]
+        poses_cache = {}
+        for name, pose in doc.locations.items():
+            p, q = pose.position, pose.orientation
+            poses_cache[str(name)] = Pose(
+                position=Point(float(p.x), float(p.y), float(p.z)),
+                orientation=Quaternion(
+                    float(q.x), float(q.y), float(q.z), float(q.w)))
+        self._world_location_poses = poses_cache
         return objs, sorted(doc.locations.keys())
 
     def navigate_to_location(self, location: str, timeout_s: float):
@@ -276,10 +315,76 @@ class Ros2Gateway:
         - closed: ``jaw > jaw_open_threshold_rad`` (default ``-0.8`` rad, the
           exact threshold ``client_core`` uses to classify ``GripperState``).
 
-        Never returns success from a fixed sleep alone.
+        Never returns success from a fixed sleep alone. When ``command_guard``
+        is attached (#189), jaw position commands are rate-limited at the
+        controller topic boundary and closing stops + backs off if estimated
+        gripper force exceeds ``max_gripper_force``.
         """
         if side_value not in ('left', 'right'):
             return False, f'unknown gripper side {side_value!r}'
+        if self._command_guard is None:
+            return self._set_gripper_legacy(side_value, open_bool, timeout_s)
+        guard = self._command_guard
+        col, left_j, right_j = self._measured_column_and_jaws()
+        target = -1.5 if open_bool else 0.0
+        jkey = 'left_gripper' if side_value == 'left' else 'right_gripper'
+        prev_cmd = left_j if side_value == 'left' else right_j
+        dt = 0.05
+        cmd_j = guard.step_jaw_position(prev_cmd, target, dt)
+        deadline = self._mono() + max(0.0, float(timeout_s))
+        last_jaw = None
+        while True:
+            if not open_bool and self._effort_provider is not None:
+                efforts = dict(self._effort_provider() or {})
+                eff = efforts.get(jkey)
+                if eff is not None and math.isfinite(float(eff)):
+                    eff_f = float(eff)
+                    if guard.gripper_over_force(eff_f):
+                        joints_now = dict(self._joints())
+                        cur_j = float(joints_now.get(jkey, prev_cmd))
+                        # Back off slightly toward open (-angle) to unload contact.
+                        relief_j = max(-1.5, min(0.0, cur_j - 0.05))
+                        if side_value == 'left':
+                            self._publish_grip_group(col, relief_j, right_j)
+                        else:
+                            self._publish_grip_group(col, left_j, relief_j)
+                        est_n = guard.estimate_jaw_force_n(eff_f)
+                        return False, (
+                            f'{side_value} gripper over-force on command path: '
+                            f'est force {est_n:.2f} N exceeds max_force '
+                            f'{guard.max_gripper_force:.1f} N (backed off)')
+            if side_value == 'left':
+                cmd = (col, cmd_j, right_j)
+            else:
+                cmd = (col, left_j, cmd_j)
+            self._publish_grip_group(cmd[0], cmd[1], cmd[2])
+            joints = dict(self._joints())
+            jaw = joints.get(jkey)
+            if jaw is not None and math.isfinite(float(jaw)):
+                last_jaw = float(jaw)
+                reached = (last_jaw <= JAW_OPEN_VERIFIED_RAD if open_bool
+                           else last_jaw > self._jaw_open_threshold_rad)
+                if reached:
+                    return True, (
+                        f'{side_value} gripper verified '
+                        f'{"open" if open_bool else "closed"} at {last_jaw:.4f} rad')
+            remaining = deadline - self._mono()
+            if remaining <= 0.0:
+                break
+            t_spin_start = self._mono()
+            self._spin_for(min(0.1, remaining))
+            elapsed = max(1e-3, self._mono() - t_spin_start)
+            prev_cmd = cmd_j
+            cmd_j = guard.step_jaw_position(prev_cmd, target, elapsed)
+
+        seen = f'{last_jaw:.4f}' if last_jaw is not None else 'unavailable'
+        return False, (
+            f'{side_value} gripper not verified '
+            f'{"open" if open_bool else "closed"} within {float(timeout_s):.2f}s '
+            f'(measured {jkey}={seen} rad)')
+
+    def _set_gripper_legacy(self, side_value: str, open_bool: bool, timeout_s: float):
+        """Run legacy gripper loop when command_guard is not attached."""
         col, left_j, right_j = self._measured_column_and_jaws()
         target = -1.5 if open_bool else 0.0
         jkey = 'left_gripper' if side_value == 'left' else 'right_gripper'
@@ -318,17 +423,37 @@ class Ros2Gateway:
 
         Holds both grippers at their measured positions on every command; never
         reports success without measured column height reaching within 15 mm.
+        When ``command_guard`` is attached (#189) every published column step is
+        rate-limited to the ``limits.yaml`` column velocity cap.
         """
         target_h = float(height_m)
         tol = 0.015
+        if self._command_guard is None:
+            col, left_j, right_j = self._measured_column_and_jaws()
+            self._publish_grip_group(target_h, left_j, right_j)
+            deadline = self._mono() + float(timeout_s)
+            while self._mono() < deadline:
+                self._spin_for(min(0.1, max(0.0, deadline - self._mono())))
+                now_col, _l, _r = self._measured_column_and_jaws()
+                if abs(now_col - target_h) <= tol:
+                    return True, f'column height reached {now_col:.4f} m'
+            now_col, _l, _r = self._measured_column_and_jaws()
+            return False, f'column timed out at {now_col:.4f} m (target {target_h:.4f} m)'
+
+        guard = self._command_guard
         col, left_j, right_j = self._measured_column_and_jaws()
-        self._publish_grip_group(target_h, left_j, right_j)
+        cmd_h = guard.step_column_position(col, target_h, 0.05)
+        self._publish_grip_group(cmd_h, left_j, right_j)
         deadline = self._mono() + float(timeout_s)
         while self._mono() < deadline:
+            t0 = self._mono()
             self._spin_for(min(0.1, max(0.0, deadline - self._mono())))
             now_col, _l, _r = self._measured_column_and_jaws()
             if abs(now_col - target_h) <= tol:
                 return True, f'column height reached {now_col:.4f} m'
+            dt = max(1e-3, self._mono() - t0)
+            cmd_h = guard.step_column_position(cmd_h, target_h, dt)
+            self._publish_grip_group(cmd_h, left_j, right_j)
         now_col, _l, _r = self._measured_column_and_jaws()
         return False, f'column timed out at {now_col:.4f} m (target {target_h:.4f} m)'
 

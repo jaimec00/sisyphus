@@ -95,8 +95,18 @@ objects.
 It clamps or rejects illegal commands and returns a structured safety event.
 Reachability refusals ("can't be done") belong to the backend. Dynamic safety
 ("unsafe to continue") belongs to the safety layer. `robot_mcp` runs every
-skill tool call through this layer. Enforcement lives below the tool
-boundary.
+skill tool call through this layer, and `SafetyLayer.filter` is also enforced
+directly inside `RosRobotBackend` (`make_ros_backend` wires
+`DynamicWorldSafetyGate` by default with dynamic world furniture keep-out
+boxes from `PHYSICAL_GEOMS_BY_LABEL` + `limits.yaml` zones, base-goal clearance
+and velocity/force/e-stop telemetry checks). On direct controller command
+boundaries `Ros2Gateway` rate-limits column/jaw position commands through
+`CommandBoundaryGuard` (`limits.yaml` column `0.15 m/s` cap and `arm`-derived
+jaw rate) and backs off closing above `max_force` estimated jaw force. Jaw
+force maps to `SafetyState.gripper_forces` from sim `/joint_states` effort via
+the `0.0962 m` lever; real STS3215 current->torque->Newton mapping requires
+bench Kt/calibration before calibrated `40 N` force claims (detailed in
+`src/robot_safety/README.md`).
 
 **World state.** `robot_world` holds the map and object registry as a JSON
 store: a shipped seed plus an opt-in live file. `robot_world_ros` exposes that
@@ -137,10 +147,15 @@ pick/place on that backend is tracked in #190.
 
 - No physical-hardware commissioning yet (no hardware purchased); STS3215 `ros2_control` driver (`robot_sts3215_hardware/St3215System`, #196) is CI-tested on fake transport only, and no `RealBackend` skill adapter exists yet.
 - Perception is a skeleton (core clustering/tracker merged, node wiring #194).
-- Full-tier CI proof of `robot_mcp` `--backend ros` driving ROS sim
-  navigation + real-contact `remote_1` pick/place (#190 acceptance test).
+- Named `target_location` placement on a reachable support footprint and
+  second-geometry real-contact coverage beyond `remote_1` (#192; MCP-driven
+  Nav2 motion and real-contact `remote_1` pick/place on `--backend ros` were
+  verified in full-tier CI via #190/#238).
 - No hardware purchased.
-- Collision checking in the safety layer is still stub keep-out geometry.
+- Safety collision checking uses dynamic axis-aligned furniture keep-out
+  volumes + swept line-segment checks (`WorldFurnitureGuard`) plus MoveIt
+  planning-scene collision checks on arm goals, not full swept-body mesh
+  checks inside `robot_safety` itself.
 
 ## Stack notes
 

@@ -40,6 +40,11 @@ from robot_safety.collision import (
     SweptSegmentKeepOutGuard,
     target_pose,
 )
+from robot_safety.command_limits import (
+    CommandBoundaryGuard,
+    default_command_guard,
+    JAW_EFFORT_LEVER_M,
+)
 from robot_safety.events import SafetyEvent, SafetyEventKind
 from robot_safety.layer import ClampedCall, SafetyLayer
 from robot_safety.limits import (
@@ -62,7 +67,10 @@ from robot_safety.state import MotionAxis, SafetyState
 __all__ = [
     'ClampedCall',
     'CollisionGuard',
+    'CommandBoundaryGuard',
     'ColumnLimits',
+    'default_command_guard',
+    'JAW_EFFORT_LEVER_M',
     'DEFAULT_LIMITS_RESOURCE',
     'KeepOutBox',
     'KeepOutBoxGuard',
