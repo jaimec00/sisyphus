@@ -76,7 +76,7 @@ def _nav_log_tail(output, max_chars=4000):
     tokens = ('semantic_nav', 'ground_truth_odom', 'map_node', 'omni_base',
               'controller_server', 'planner_server', 'bt_navigator',
               'velocity_smoother', 'collision_monitor', 'world_query',
-              'lifecycle_manager')
+              'lifecycle_manager', 'controller_manager', 'ros2_control')
     lines_in = output.splitlines() if isinstance(output, str) else output
     lines = [line for line in lines_in
              if any(token in line for token in tokens)]
@@ -210,10 +210,16 @@ class _StackHarness:
         self.node = Node('mcp_ros_accept_probe', context=self.ctx)
         self.executor = SingleThreadedExecutor(context=self.ctx)
         self.executor.add_node(self.node)
+        self.joint_velocities = {}
+
+        def _on_joint_states(msg):
+            self.joints.update(dict(zip(msg.name, msg.position)))
+            if msg.velocity:
+                self.joint_velocities.update(
+                    dict(zip(msg.name, msg.velocity)))
+
         self.node.create_subscription(
-            JointState, '/joint_states',
-            lambda msg: self.joints.update(dict(zip(msg.name, msg.position))),
-            50)
+            JointState, '/joint_states', _on_joint_states, 50)
         from nav_msgs.msg import Odometry
         self.node.create_subscription(
             Odometry, '/odom', self._on_odom, 50)
@@ -556,6 +562,10 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
                     h.cmd_vel_nav_log, nav_ret_t)
                 captured['wheels_after'] = _cmd_summary(
                     h.wheel_cmd_log, nav_ret_t)
+                captured['wheel_vel_final'] = {
+                    name: h.joint_velocities.get(name)
+                    for name in ('base_left_wheel', 'base_back_wheel',
+                                 'base_right_wheel')}
             finally:
                 del listener
 
@@ -565,6 +575,7 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
 
     anyio.run(_bounded)
 
+    captured['body_final'] = _sim_object_xyz(h, 'base_link')
     doc_after = h.world_document()
     assert doc_after.start_location == NAV_LOCATION_NAME, (
         f'world start_location {doc_after.start_location!r} '
@@ -609,7 +620,9 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
         f'cmd_vel={captured["cmd_after"]}; '
         f'cmd_vel_smoothed={captured["smoothed_after"]}; '
         f'cmd_vel_nav={captured["nav_after"]}; '
-        f'wheel_cmd={captured["wheels_after"]}\n'
+        f'wheel_cmd={captured["wheels_after"]}; '
+        f'wheel_vel={captured["wheel_vel_final"]}; '
+        f'body_final={captured["body_final"]}\n'
         f'{_nav_log_tail(h.output)}')
     captured['nav_target_err'] = nav_target_err
     # Independent live TF check captured back-to-back with get_observation from

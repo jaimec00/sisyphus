@@ -29,9 +29,12 @@ import pytest
 from robot_nav.omni_base_controller import (
     BASE_RADIUS,
     body_to_wheel,
+    body_velocity_from_poses,
+    brake_twist,
     ramp_velocity,
     WHEEL_RADIUS,
     WHEEL_SIGN,
+    wrap_pi,
     WZ_SIGN,
 )
 
@@ -238,3 +241,39 @@ def test_ramp_result_is_finite_for_finite_inputs():
     out = ramp_velocity(
         (0.0, 0.0, 0.0), (0.20, 0.10, -0.5), 4.0, 2.0, 0.02)
     assert all(math.isfinite(v) for v in out)
+
+
+def test_wrap_pi_and_body_velocity_from_odom_poses():
+    """Odom pose differences rotate into the body frame at current yaw."""
+    assert wrap_pi(math.pi + 0.1) == pytest.approx(-math.pi + 0.1)
+    assert body_velocity_from_poses(
+        (0.0, 0.0, 0.0), (0.1, 0.0, 0.0), 0.5) == pytest.approx((0.2, 0.0, 0.0))
+    # Facing +y (yaw pi/2), world +y motion is body +x.
+    assert body_velocity_from_poses(
+        (0.0, 0.0, math.pi / 2.0), (0.0, 0.1, math.pi / 2.0),
+        0.5) == pytest.approx((0.2, 0.0, 0.0))
+    assert body_velocity_from_poses(
+        (0.0, 0.0, 0.0), (0.0, 0.0, 0.05), 0.5) == pytest.approx(
+            (0.0, 0.0, 0.1))
+    assert body_velocity_from_poses(
+        (0.0, 0.0, 0.0), (0.1, 0.0, 0.0), 0.0) == (0.0, 0.0, 0.0)
+
+
+def test_brake_twist_engages_opposes_clips_and_uses_hysteresis():
+    """Zero-command brake opposes measured motion with deadband hysteresis."""
+    assert brake_twist((0.0, 0.0, 0.0)) == ((0.0, 0.0, 0.0), False)
+    target, engaged = brake_twist((0.1, -0.04, 0.2))
+    assert engaged is True
+    assert target == pytest.approx((-0.05, 0.02, -0.1))
+    # Clipped to bounded brake caps.
+    target, engaged = brake_twist((2.0, -2.0, 2.0))
+    assert engaged is True
+    assert target == pytest.approx((-0.15, 0.15, -0.30))
+    # Below enter threshold when idle -> no brake.
+    assert brake_twist((0.004, 0.0, 0.0), engaged=False)[1] is False
+    # Already braking -> stays on until below exit threshold.
+    assert brake_twist((0.004, 0.0, 0.0), engaged=True) == (
+        pytest.approx((-0.002, 0.0, 0.0)), True)
+    assert brake_twist((0.002, 0.0, 0.0), engaged=True) == ((0.0, 0.0, 0.0), False)
+    # Non-finite velocity fails safe to zero target.
+    assert brake_twist((float('nan'), 0.0, 0.0)) == ((0.0, 0.0, 0.0), False)
