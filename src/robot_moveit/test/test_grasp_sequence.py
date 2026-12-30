@@ -1052,6 +1052,52 @@ def test_outer_lift_stops_bounded_on_stall_or_max_legs():
     assert len(cap_legs) == gs.LIFT_MAX_LEGS
 
 
+def test_cartesian_goal_param_writes_replay_static_constraints_after_respawn():
+    """Parameter-only writes keep the sequence's search constraints active.
+
+    If the launch respawns ``cartesian_goal`` after a C++ crash, the next
+    parameter write must also replay the pad offset, approach/grasp axes,
+    orientation preference and refinement budget so the node never plans with
+    its defaults mid-sequence. ``clear_goal_constraints`` still drops the
+    replay and restores the defaults.
+    """
+    from rcl_interfaces.msg import ParameterType as PT
+
+    seq = object.__new__(gs.GraspSequencer)
+    seq._hold_ref_joints = None
+    sent = []
+
+    class _FakeParamClient:
+        srv_name = '/fake/set_parameters'
+
+    def _fake_call(client, request, timeout=None):
+        sent.append(request)
+        return type('Resp', (), {
+            'results': [type('R', (), {'successful': True, 'reason': ''})()]})
+
+    seq._client = lambda srv_type, name: _FakeParamClient()
+    seq._call = _fake_call
+    seq.set_goal_constraints()
+    gs.GraspSequencer._set_parameters(seq, gs.CARTESIAN_GOAL_NODE, {
+        'refine_seed': (PT.PARAMETER_DOUBLE_ARRAY, [0.1, 0.2])})
+    names = {p.name for p in sent[-1].parameters}
+    assert {
+        'approach_axis', 'grasp_axis', 'axis_min_dot',
+        'prefer_orientation', 'goal_offset', 'ik_refine_iterations',
+        'refine_seed',
+    } <= names
+    assert seq._cartesian_static_params is not None
+
+    seq.clear_goal_constraints()
+    clear_names = {p.name for p in sent[-1].parameters}
+    assert 'goal_offset' in clear_names
+    assert seq._cartesian_static_params is None
+    # After clear, a later write is no longer merged with stale constraints.
+    gs.GraspSequencer._set_parameters(seq, gs.CARTESIAN_GOAL_NODE, {
+        'refine_seed': (PT.PARAMETER_DOUBLE_ARRAY, [])})
+    assert [p.name for p in sent[-1].parameters] == ['refine_seed']
+
+
 def test_service_call_returns_immediately_when_future_already_done():
     """_call checks done() before spinning so completed replies cost 0 ticks."""
     from types import SimpleNamespace

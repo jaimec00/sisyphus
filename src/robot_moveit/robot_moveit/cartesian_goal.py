@@ -966,34 +966,37 @@ class CartesianGoalNode(Node):
 
     def _moveit_py(self):
         """Return the lazily-built ``MoveItPy``, or ``None`` on failure."""
+        # Hold the lock across construction: the background prewarm thread and
+        # a service request that arrives right after a respawn must not build
+        # two MoveItPy instances in one process concurrently. A caller that
+        # arrives mid-build waits for the one instance instead.
         with self._moveit_lock:
             if self._moveit is not None:
                 return self._moveit
-        try:
-            from moveit.planning import MoveItPy
-        except Exception as exc:  # pragma: no cover - import error path
-            self.get_logger().error('moveit_py unavailable: %s' % exc)
-            return None
-        try:
-            instance = MoveItPy(
-                node_name=self._moveit_node_name,
-                # Explicit empty list: MoveItPy otherwise reads
-                # `--params-file` entries out of *this* process's sys.argv
-                # (moveit.utils.get_launch_params_filepaths) and re-applies the
-                # launch's parameter files to its own node -- which carries a
-                # `qos_overrides` mapping whose string value does not match the
-                # clock subscription's declared type, so the node aborts
-                # ("InvalidParameterValueException: parameter
-                # 'qos_overrides./clock.subscription.durability' could not be
-                # set"). Passing [] makes it use only `config_dict`.
-                launch_params_filepaths=[],
-                config_dict=self._collect_moveit_params())
-        except Exception as exc:
-            self.get_logger().error('MoveItPy init failed: %s' % exc)
-            return None
-        with self._moveit_lock:
+            try:
+                from moveit.planning import MoveItPy
+            except Exception as exc:  # pragma: no cover - import error path
+                self.get_logger().error('moveit_py unavailable: %s' % exc)
+                return None
+            try:
+                instance = MoveItPy(
+                    node_name=self._moveit_node_name,
+                    # Explicit empty list: MoveItPy otherwise reads
+                    # `--params-file` entries out of *this* process's sys.argv
+                    # (moveit.utils.get_launch_params_filepaths) and re-applies
+                    # the launch's parameter files to its own node -- which
+                    # carries a `qos_overrides` mapping whose string value does
+                    # not match the clock subscription's declared type, so the
+                    # node aborts ("InvalidParameterValueException: parameter
+                    # 'qos_overrides./clock.subscription.durability' could not be
+                    # set"). Passing [] makes it use only `config_dict`.
+                    launch_params_filepaths=[],
+                    config_dict=self._collect_moveit_params())
+            except Exception as exc:
+                self.get_logger().error('MoveItPy init failed: %s' % exc)
+                return None
             self._moveit = instance
-        return instance
+            return instance
 
     def _collect_moveit_params(self):
         """Return the MoveIt parameter dict MoveItPy's own node needs.
