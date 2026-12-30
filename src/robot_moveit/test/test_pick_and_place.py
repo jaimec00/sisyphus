@@ -1538,7 +1538,7 @@ def test_retract_after_place_lifts_vertically_with_place_anchor_and_stops_on_cei
         assert ref == expected_ref
 
     # A local IK ceiling stops the best-effort stow without raising.
-    seq, goals = _fake(fail_at=3)
+    seq, goals = _fake(fail_at=2)
     lifted = seq._retract_after_place()
-    assert len(goals) == 3
-    assert lifted == pytest.approx(2 * pp.RETRACT_AFTER_PLACE_STEP_M)
+    assert len(goals) == 2
+    assert lifted == pytest.approx(1 * pp.RETRACT_AFTER_PLACE_STEP_M)
