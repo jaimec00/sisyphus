@@ -68,12 +68,24 @@ class DeadReckoner:
     """Stateful wheel-angle integrator producing planar ``(x, y, yaw)`` odom."""
 
     def __init__(self, *, max_dt_s: float = 0.5,
-                 max_wheel_dq_rad: float = 25.0) -> None:
-        if max_dt_s <= 0.0 or max_wheel_dq_rad <= 0.0:
-            raise ValueError('max_dt_s and max_wheel_dq_rad must be positive')
+                 max_wheel_dq_rad: float = 25.0,
+                 max_wheel_dq_rate_rad_s: float = 0.0) -> None:
+        if (max_dt_s <= 0.0 or max_wheel_dq_rad <= 0.0
+                or max_wheel_dq_rate_rad_s < 0.0):
+            raise ValueError(
+                'max_dt_s and max_wheel_dq_rad must be positive; '
+                'max_wheel_dq_rate_rad_s must be non-negative')
         self._m_inv = np.linalg.inv(wheel_jacobian())
         self._max_dt_s = float(max_dt_s)
         self._max_wheel_dq_rad = float(max_wheel_dq_rad)
+        #: Optional rate-aware wheel-jump guard (rad/s). 0 (default) keeps the
+        #: fixed ``max_wheel_dq_rad`` cap on every sample (unit-pinned). When
+        #: > 0, a stall gap of ``dt`` seconds may legitimately accumulate up to
+        #: ``rate * dt`` wheel rotation, so the cap is
+        #: ``max(max_wheel_dq_rad, rate * dt)`` -- short-sample reset/wrap
+        #: jumps still re-anchor at ``max_wheel_dq_rad`` while long CPU-stall
+        #: intervals integrate their exact measured wheel delta.
+        self._max_wheel_dq_rate_rad_s = float(max_wheel_dq_rate_rad_s)
         self.x = 0.0
         self.y = 0.0
         self.yaw = 0.0
@@ -130,8 +142,11 @@ class DeadReckoner:
 
         dt = stamp - self._prev_stamp
         dq = q - self._prev_q
+        dq_limit = self._max_wheel_dq_rad
+        if self._max_wheel_dq_rate_rad_s > 0.0 and dt > 0.0:
+            dq_limit = max(dq_limit, self._max_wheel_dq_rate_rad_s * dt)
         if (dt <= 0.0 or dt > self._max_dt_s
-                or np.any(np.abs(dq) > self._max_wheel_dq_rad)):
+                or np.any(np.abs(dq) > dq_limit)):
             self.reanchor_count += 1
             self._prev_q, self._prev_stamp = q.copy(), stamp
             return (self.x, self.y, self.yaw)

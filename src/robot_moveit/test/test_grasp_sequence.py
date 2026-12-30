@@ -1571,6 +1571,19 @@ def test_lift_slip_detected_on_jaw_closure_and_low_rise():
     seq.object_world_point = lambda: [0.253, -0.253, 0.6527]
     assert seq._lift_slip_detected(result) is True
 
+    # Relative pad-vs-object rise slip > 10 mm triggers even while the object
+    # rose > 20 mm and the jaw never closed past contact.
+    seq.contact_angle = -0.0813
+    seq.jaw_angle = lambda: -0.0769
+    seq.pad_midpoint_world = lambda: [0.253, -0.253, 0.700]
+    seq.object_world_point = lambda: [0.253, -0.253, 0.675]
+    assert seq._lift_slip_detected(
+        result, (0.253, -0.253, 0.665)) is True
+    # Healthy tracking (~0 relative slip) does not trigger.
+    seq.object_world_point = lambda: [0.253, -0.253, 0.688]
+    assert seq._lift_slip_detected(
+        result, (0.253, -0.253, 0.665)) is False
+
 
 def test_recover_lift_slip_lowers_opens_realigns_and_recloses():
     """Lift-slip recovery lowers to grasp height, opens, aligns, re-closes."""
@@ -1622,3 +1635,91 @@ def test_recover_lift_slip_lowers_opens_realigns_and_recloses():
     assert 'lift_retry_lower_0' in names
     assert 'lift_retry_align' in names
     assert all(ok for _n, ok, _d in result.stages)
+
+
+def test_lift_slip_recoverable_rejects_flat_fallen_part():
+    """Flat-fallen part (z drop > 8 mm) skips the standing regrasp retry."""
+    seq = object.__new__(gs.GraspSequencer)
+    result = gs.GraspResult()
+    result.object_pose_after_close = (
+        (0.253, -0.253, 0.6527), (0.0, 0.0, 0.0, 1.0))
+    seq.object_world_point = lambda: [0.253, -0.253, 0.637]  # flat rest
+    assert seq._lift_slip_recoverable(result) is False
+    seq.object_world_point = lambda: [0.253, -0.253, 0.652]
+    assert seq._lift_slip_recoverable(result) is True
+
+
+def test_lift_pads_stop_on_slip_breaks_after_first_lagging_leg():
+    """stop_on_slip breaks lift early when pads outrun the object."""
+    from types import MethodType
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+    state = {'pad_z': 0.665, 'obj_z': 0.6527}
+    seq.pad_midpoint_world = lambda: [0.253, -0.253, state['pad_z']]
+    seq.object_world_point = lambda: [0.253, -0.253, state['obj_z']]
+
+    def _move(goal, **kwargs):
+        state['pad_z'] = float(goal[2])
+        state['obj_z'] += 0.004  # only 4 mm of the 25 mm pad rise follows
+
+    seq._move_preserving_grip = _move
+    result = gs.GraspResult()
+    result.object_pose_after_close = (
+        (0.253, -0.253, 0.6527), (0.0, 0.0, 0.0, 1.0))
+    history = seq._lift_pads_by_height(
+        result, gs.LIFT_TARGET_RISE_M, (0.253, -0.253, 0.665),
+        velocity_scaling=None, acceleration_scaling=None,
+        stop_on_slip=True)
+    assert len(history) == 1, history
+    assert [s[0] for s in result.stages] == ['lift_0']
+
+
+def test_lift_with_slip_retries_retries_until_recovered_and_skips_flat():
+    """Shared lift helper retries recoverable slip and skips a flat part."""
+    from types import MethodType
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._spin = lambda s: None
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+    seq._trace = lambda label: None
+    seq._lift_pads_by_height = lambda *a, **k: []
+
+    calls = {'lift': 0, 'recover': 0, 'reclose': 0}
+
+    def _detect(result, lift_origin=None):
+        return calls['lift'] == 1
+
+    def _recover(result, lift_origin, base_goal, **kwargs):
+        calls['recover'] += 1
+        return base_goal, lift_origin
+
+    orig_lift = seq._lift_pads_by_height
+
+    def _counted_lift(*a, **k):
+        calls['lift'] += 1
+        return orig_lift(*a, **k)
+
+    seq._lift_with_slip_retries = MethodType(
+        gs.GraspSequencer._lift_with_slip_retries, seq)
+    seq._lift_pads_by_height = _counted_lift
+    seq._lift_slip_detected = _detect
+    seq._lift_slip_recoverable = lambda result: True
+    seq._recover_lift_slip = _recover
+    seq._record_close_verdicts = lambda result: calls.__setitem__(
+        'reclose', calls['reclose'] + 1)
+    result = gs.GraspResult()
+    base, origin = seq._lift_with_slip_retries(
+        result, (0.253, -0.253, 0.665), gs.GRASP_TARGET,
+        on_reclose=lambda: seq._record_close_verdicts(result))
+    assert calls == {'lift': 2, 'recover': 1, 'reclose': 1}, calls
+    assert base == gs.GRASP_TARGET and origin[2] == 0.665
+
+    # Flat-fallen part: one lift, zero recovery attempts.
+    calls.update(lift=0, recover=0, reclose=0)
+    seq._lift_slip_detected = lambda result, lift_origin=None: True
+    seq._lift_slip_recoverable = lambda result: False
+    seq._lift_with_slip_retries(
+        result, (0.253, -0.253, 0.665), gs.GRASP_TARGET,
+        on_reclose=lambda: seq._record_close_verdicts(result))
+    assert calls == {'lift': 1, 'recover': 0, 'reclose': 0}, calls

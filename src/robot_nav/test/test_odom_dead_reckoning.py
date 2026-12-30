@@ -148,3 +148,25 @@ def test_odom_quaternion_xyzw_is_normalized_for_large_yaw():
         assert math.isclose(sum(v * v for v in q), 1.0, abs_tol=1e-12)
         expected = math.atan2(math.sin(yaw), math.cos(yaw))
         assert math.isclose(yaw_from_quaternion(q), expected, abs_tol=1e-12)
+
+
+def test_rate_aware_wheel_jump_guard_integrates_long_stall():
+    """Rate-aware guard integrates long-stall wheel travel, reanchors short jumps."""
+    r = DeadReckoner(
+        max_dt_s=30.0, max_wheel_dq_rad=25.0,
+        max_wheel_dq_rate_rad_s=20.0)
+    r.step((0.0, 0.0, 0.0), 0.0)
+    # 10 s of 0.2 m/s forward travel: wheel delta ~40 rad (> old 25 rad cap)
+    # with rate ~4 rad/s < 20 rad/s -> integrated, zero reanchors.
+    w = np.asarray(body_to_wheel(0.2, 0.0, 0.0))
+    x, y, yaw = r.step(w * 10.0, 10.0)
+    assert r.reanchor_count == 0
+    assert math.isclose(x, 2.0, abs_tol=1e-9), (x, y, yaw)
+
+    # A short-sample reset jump (40 rad in 20 ms) still re-anchors at 25 rad.
+    r2 = DeadReckoner(
+        max_dt_s=30.0, max_wheel_dq_rad=25.0,
+        max_wheel_dq_rate_rad_s=20.0)
+    r2.step((0.0, 0.0, 0.0), 0.0)
+    assert r2.step((40.0, 0.0, 0.0), 0.02) == (0.0, 0.0, 0.0)
+    assert r2.reanchor_count == 1

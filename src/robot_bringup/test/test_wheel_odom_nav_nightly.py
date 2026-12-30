@@ -117,9 +117,23 @@ class _WheelNavStack:
         self.executor = None
         self.odom_latest = None
         self.joint_msgs = 0
+        self.odom_count = 0
+        self.odom_max_gap = 0.0
+        self.odom_last_stamp = None
+        self.odom_gaps_over_half_s = []
+        self.joint_max_gap = 0.0
+        self.joint_last_stamp = None
+        self.joint_gaps_over_half_s = []
 
     def logs(self):
         return ''.join(self.output[-1200:])
+
+    def all_logs(self):
+        return ''.join(self.output)
+
+    def reanchor_lines(self):
+        return [ln.strip()[-180:] for ln in self.output
+                if 're-anchor' in ln]
 
     def __enter__(self):
         import rclpy
@@ -160,9 +174,17 @@ class _WheelNavStack:
         def _on_odom(msg):
             p = msg.pose.pose.position
             yaw = _yaw_from_quat(msg.pose.pose.orientation)
-            self.odom_latest = (
-                float(p.x), float(p.y), yaw,
-                float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9)
+            stamp_s = (float(msg.header.stamp.sec)
+                       + float(msg.header.stamp.nanosec) * 1e-9)
+            self.odom_count += 1
+            if self.odom_last_stamp is not None:
+                gap = stamp_s - self.odom_last_stamp
+                if gap > self.odom_max_gap:
+                    self.odom_max_gap = gap
+                if gap > 0.5:
+                    self.odom_gaps_over_half_s.append(round(gap, 2))
+            self.odom_last_stamp = stamp_s
+            self.odom_latest = (float(p.x), float(p.y), yaw, stamp_s)
 
         self.node.create_subscription(Odometry, '/odom', _on_odom, 20)
         self.node.create_subscription(
@@ -179,7 +201,17 @@ class _WheelNavStack:
         return self
 
     def _count_joint(self, msg):
+        stamp_s = (float(msg.header.stamp.sec)
+                   + float(msg.header.stamp.nanosec) * 1e-9)
         self.joint_msgs += 1
+        if self.joint_last_stamp is not None and stamp_s > 0.0:
+            gap = stamp_s - self.joint_last_stamp
+            if gap > self.joint_max_gap:
+                self.joint_max_gap = gap
+            if gap > 0.5:
+                self.joint_gaps_over_half_s.append(round(gap, 2))
+        if stamp_s > 0.0:
+            self.joint_last_stamp = stamp_s
 
     def __exit__(self, *exc):
         try:
@@ -321,7 +353,10 @@ def test_navigate_to_location_under_wheel_odometry_non_ground_truth():
         client = ActionClient(h.node, NavigateToLocation, '/navigate_to_location')
         try:
             h.wait_until(client.server_is_ready, 'navigate_to_location server', 60.0)
-            gx0, gy0, _gyaw0 = h.body_xy_yaw('base_link')
+            gx0, gy0, gyaw0 = h.body_xy_yaw('base_link')
+            oyaw0 = h.odom_latest[2] if h.odom_latest is not None else 0.0
+            start_yaw_err = abs(_wrap_pi(gyaw0 - oyaw0))
+            t0_drive = time.monotonic()
 
             goal = NavigateToLocation.Goal()
             goal.location = 'kitchen'
@@ -331,9 +366,31 @@ def test_navigate_to_location_under_wheel_odometry_non_ground_truth():
             assert gh is not None and gh.accepted, 'NavigateToLocation goal rejected'
 
             res_fut = gh.get_result_async()
+            samples = []
+            last_sample = [time.monotonic()]
+
+            def _result_done_or_sample():
+                if res_fut.done():
+                    return True
+                now = time.monotonic()
+                if now - last_sample[0] >= 2.0:
+                    last_sample[0] = now
+                    try:
+                        _sgx, _sgy, sgyaw = h.body_xy_yaw('base_link')
+                        soyaw = (h.odom_latest[2]
+                                 if h.odom_latest is not None else 0.0)
+                        samples.append((
+                            round(now - t0_drive, 1),
+                            round(math.degrees(_wrap_pi(sgyaw - gyaw0)), 1),
+                            round(math.degrees(_wrap_pi(soyaw - oyaw0)), 1),
+                            h.joint_msgs))
+                    except Exception:  # noqa: BLE001 - diagnostics only
+                        pass
+                return False
+
             try:
                 h.wait_until(
-                    lambda: res_fut.done(), 'NavigateToLocation result',
+                    _result_done_or_sample, 'NavigateToLocation result',
                     NAV_WALL_TIMEOUT_S)
             except Exception:
                 gh.cancel_goal_async()
@@ -368,6 +425,25 @@ def test_navigate_to_location_under_wheel_odometry_non_ground_truth():
             gt_err_to_target = math.hypot(gx - tx, gy - ty)
             gt_dx = gx - gx0
             gt_dy = gy - gy0
+            gyaw0_deg = math.degrees(gyaw0)
+            oyaw_deg = math.degrees(oyaw)
+            gyaw_deg = math.degrees(gyaw)
+            start_err_deg = math.degrees(start_yaw_err)
+            dyaw_deg = math.degrees(_wrap_pi(gyaw - gyaw0))
+            reanchor_logs = h.reanchor_lines()
+            diag = (
+                f'belief=({ox:.3f},{oy:.3f}) yaw={oyaw_deg:.2f}deg '
+                f'gt=({gx:.3f},{gy:.3f}) yaw0={gyaw0_deg:.2f}deg '
+                f'yaw={gyaw_deg:.2f}deg start_yaw_err={start_err_deg:.2f}deg '
+                f'gt_delta=({gt_dx:.3f},{gt_dy:.3f},{dyaw_deg:.1f}deg) '
+                f'joint_msgs={h.joint_msgs} '
+                f'joint_max_gap={h.joint_max_gap:.2f}s '
+                f'joint_gaps>0.5s={h.joint_gaps_over_half_s[-5:]} '
+                f'odom_msgs={h.odom_count} '
+                f'odom_max_gap={h.odom_max_gap:.2f}s '
+                f'reanchor_warns={len(reanchor_logs)} '
+                f'last_reanchor={reanchor_logs[-3:]} '
+                f'samples={samples[-25:]}')
             print(f'[wheel-odom-nav] belief=({ox:.4f},{oy:.4f}) tf=({tfx:.4f},{tfy:.4f}) '
                   f'gt=({gx:.4f},{gy:.4f}) target=({tx:.4f},{ty:.4f}) '
                   f'loc_err_xy={loc_err_xy:.4f} m loc_err_yaw_deg={math.degrees(loc_err_yaw):.2f} '
@@ -377,13 +453,11 @@ def test_navigate_to_location_under_wheel_odometry_non_ground_truth():
             assert loc_err_xy <= MAX_LOCALIZATION_XY_ERROR_M, (
                 f'wheel-odometry localization drift {loc_err_xy:.4f} m exceeds explicit '
                 f'budget {MAX_LOCALIZATION_XY_ERROR_M} m (odom=({ox:.3f},{oy:.3f}), '
-                f'ground truth=({gx:.3f},{gy:.3f}))')
-            reanchor_logs = [ln.strip()[-180:] for ln in h.logs().splitlines()
-                             if 're-anchored' in ln]
+                f'ground truth=({gx:.3f},{gy:.3f}) {diag})')
             assert loc_err_yaw <= MAX_LOCALIZATION_YAW_ERROR_RAD, (
                 f'wheel-odometry yaw drift {math.degrees(loc_err_yaw):.2f} deg exceeds '
                 f'budget {math.degrees(MAX_LOCALIZATION_YAW_ERROR_RAD):.1f} deg '
-                f'(reanchor_warns={len(reanchor_logs)}, last={reanchor_logs[-3:]})')
+                f'({diag})')
             assert gt_dx >= MIN_GROUND_TRUTH_DX_M, (
                 f'base ground-truth forward motion {gt_dx:.3f} m < {MIN_GROUND_TRUTH_DX_M} m '
                 '(wheels may be spinning without driving base)')

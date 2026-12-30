@@ -147,8 +147,11 @@ def test_nav_yaml_deploys_stall_gap_window_without_changing_defaults():
     assert os.path.isfile(path)
     with open(path, encoding='utf-8') as handle:
         data = yaml.safe_load(handle)
-    max_dt = data['wheel_odom']['ros__parameters']['max_dt_s']
-    assert float(max_dt) == 3.0 and 0.5 < float(max_dt) <= 5.0
+    params = data['wheel_odom']['ros__parameters']
+    max_dt = params['max_dt_s']
+    assert float(max_dt) == 30.0 and float(max_dt) > 5.0
+    assert float(params['max_wheel_dq_rate_rad_s']) > 0.0
+    assert int(params['joint_state_queue_depth']) >= 2000
     # Library default and pinned re-anchor rule unchanged:
     r = DeadReckoner()
     assert r._max_dt_s == 0.5
@@ -157,7 +160,7 @@ def test_nav_yaml_deploys_stall_gap_window_without_changing_defaults():
 
 
 def test_nav_yaml_ekf_queue_and_timeout_tolerate_stalls_keep_budget_fusion():
-    """EKF /wheel_odom buffer >=200 and timeout >=1s while fusing vyaw only."""
+    """EKF buffer >=1500, timeout >=30 s, and only vx/vy/vyaw fused."""
     import os
 
     from ament_index_python.packages import get_package_share_directory
@@ -168,8 +171,8 @@ def test_nav_yaml_ekf_queue_and_timeout_tolerate_stalls_keep_budget_fusion():
     with open(path, encoding='utf-8') as handle:
         data = yaml.safe_load(handle)
     ekf = data['ekf_filter_node']['ros__parameters']
-    assert int(ekf['odom0_queue_size']) >= 200
-    assert float(ekf['sensor_timeout']) >= 1.0
+    assert int(ekf['odom0_queue_size']) >= 1500
+    assert float(ekf['sensor_timeout']) >= 30.0
     cfg = ekf['odom0_config']
     assert len(cfg) == 15 and all(isinstance(v, bool) for v in cfg)
     assert [i for i, v in enumerate(cfg) if v] == [6, 7, 11]
