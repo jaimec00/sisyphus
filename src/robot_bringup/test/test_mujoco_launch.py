@@ -606,7 +606,8 @@ def test_joint_command_moves_sim_state():
     from std_msgs.msg import Float64MultiArray
 
     domain_id = _next_mujoco_domain_id()
-    env = dict(os.environ, ROS_DOMAIN_ID=domain_id)
+    env = dict(os.environ, ROS_DOMAIN_ID=domain_id,
+               FASTDDS_BUILTIN_TRANSPORTS='UDPv4')
     process, group, output, reader = _spawn_launch(env)
     try:
         # The probe must share the launched sim's ROS_DOMAIN_ID (domain_id),
@@ -653,8 +654,12 @@ def test_joint_command_moves_sim_state():
                     c.name == POSITION_CONTROLLER and c.state == 'active'
                     for c in response.controller)
 
-            _wait_until(_position_active, CONTROLLER_ACTIVE_TIMEOUT_S,
-                        'position controller never became active')
+            try:
+                _wait_until(_position_active, CONTROLLER_ACTIVE_TIMEOUT_S,
+                            'position controller never became active')
+            except AssertionError as exc:
+                raise AssertionError('%s\nlaunch tail:\n%s'
+                                     % (exc, ''.join(output[-40:]))) from exc
 
             # -- read current joint position from /joint_states
             joint_state = {}
@@ -800,7 +805,8 @@ def test_gripper_jaws_track_a_full_range_command():
 
     limits = _jaw_limits()
     domain_id = _next_mujoco_domain_id()
-    env = dict(os.environ, ROS_DOMAIN_ID=domain_id)
+    env = dict(os.environ, ROS_DOMAIN_ID=domain_id,
+               FASTDDS_BUILTIN_TRANSPORTS='UDPv4')
     process, group, output, reader = _spawn_launch(env)
     try:
         os.environ['ROS_DOMAIN_ID'] = domain_id
@@ -830,8 +836,12 @@ def test_gripper_jaws_track_a_full_range_command():
                     c.name == POSITION_CONTROLLER and c.state == 'active'
                     for c in response.controller)
 
-            _wait_until(_position_active, CONTROLLER_ACTIVE_TIMEOUT_S,
-                        'position controller never became active')
+            try:
+                _wait_until(_position_active, CONTROLLER_ACTIVE_TIMEOUT_S,
+                            'position controller never became active')
+            except AssertionError as exc:
+                raise AssertionError('%s\nlaunch tail:\n%s'
+                                     % (exc, ''.join(output[-40:]))) from exc
 
             # -- record /joint_states (jaw joints only): the monotonicity and
             #    limit assertions need the *transient*, not just the endpoint.
