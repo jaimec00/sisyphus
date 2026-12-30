@@ -501,8 +501,11 @@ def _is_transient_bringup_failure(text):
         # are the retryable assertions -- a genuine drive/sign failure is
         # reported by the *other* asserts ('rotated', 'drove', 'not a drive',
         # 'spun rather than'), which are deliberately NOT matched here.
+        'map_node never became ACTIVE',
+        'planner_server never became ACTIVE',
         'bt_navigator never became ACTIVE',
         'controller_server never became ACTIVE',
+        'map->base_link TF never became available',
         'base_velocity_controller never became active',
         '/mujoco_get_body_state not available',
         'GetBodyState(base_link) failed',
@@ -818,10 +821,40 @@ def _goal_probe_worker(domain_id, goal=(GOAL_X, GOAL_Y, GOAL_YAW)):
                     return True
             return False
 
-        assert _lifecycle_active('bt_navigator'), (
-            'bt_navigator never became ACTIVE\n%s' % _logs())
+        # The localization map_node runs its own configure/activate events and
+        # publishes /map + map->odom on activation.  Waiting only for the Nav2
+        # lifecycle manager can race it: the goal is then accepted and aborted
+        # instantly with zero motion (full-tier run 52844739740) because the
+        # planner has no map/TF yet.  Wait for the whole readiness ladder:
+        # map_node + planner/controller/bt active, then map->base_link TF.
+        assert _lifecycle_active('map_node'), (
+            'map_node never became ACTIVE\n%s' % _logs())
+        assert _lifecycle_active('planner_server'), (
+            'planner_server never became ACTIVE\n%s' % _logs())
         assert _lifecycle_active('controller_server'), (
             'controller_server never became ACTIVE\n%s' % _logs())
+        assert _lifecycle_active('bt_navigator'), (
+            'bt_navigator never became ACTIVE\n%s' % _logs())
+
+        from rclpy.time import Time
+        from tf2_ros import Buffer, TransformListener
+        tf_buffer = Buffer()
+        TransformListener(tf_buffer, node)
+        tf_deadline = time.monotonic() + LAUNCH_READY_TIMEOUT_S
+        tf_ready = False
+        while time.monotonic() < tf_deadline:
+            if _bringup_aborted():
+                break
+            executor.spin_once(timeout_sec=0.05)
+            try:
+                tf_ready = tf_buffer.can_transform(
+                    'map', 'base_link', Time())
+            except Exception:  # noqa: BLE001 - TF not ready yet
+                tf_ready = False
+            if tf_ready:
+                break
+        assert tf_ready, (
+            'map->base_link TF never became available\n%s' % _logs())
 
         state_client = node.create_client(GetBodyState, '/mujoco_get_body_state')
         assert state_client.wait_for_service(timeout_sec=30.0), (
