@@ -1220,9 +1220,11 @@ class GraspSequencer:
                 elif missing_since is None:
                     missing_since = now
                 elif now - missing_since >= 5.0:
-                    raise SequenceError(
+                    err = SequenceError(
                         '%s server went away (service unavailable for %.1fs)'
                         % (client.srv_name, now - missing_since))
+                    err.server_lost = True
+                    raise err
         if future.done():
             try:
                 result = future.result()
@@ -1235,6 +1237,15 @@ class GraspSequencer:
             return result
         raise SequenceError('%s timed out after %.0fs'
                             % (client.srv_name, timeout))
+
+    def _wait_for_cartesian_goal_service(self, timeout_s=120.0):
+        """Block until the respawned ``cartesian_goal`` advertises its service."""
+        client = self._client(
+            SetParameters, '/%s/set_parameters' % CARTESIAN_GOAL_NODE)
+        if not client.wait_for_service(timeout_sec=float(timeout_s)):
+            raise SequenceError(
+                'cartesian_goal did not return after respawn within %.0fs'
+                % timeout_s)
 
     def _set_parameters(self, node_name, values):
         """Set typed parameters on ``node_name`` and check they landed.
@@ -1274,14 +1285,32 @@ class GraspSequencer:
             else:
                 raise SequenceError('unsupported parameter type %r' % kind)
             request.parameters.append(parameter)
-        response = self._call(
-            self._client(SetParameters, '/%s/set_parameters' % node_name),
-            request, timeout=PARAM_SERVICE_TIMEOUT_S)
+        client = self._client(
+            SetParameters, '/%s/set_parameters' % node_name)
+        try:
+            response = self._call(
+                client, request, timeout=PARAM_SERVICE_TIMEOUT_S)
+        except SequenceError as exc:
+            if (node_name != CARTESIAN_GOAL_NODE
+                    or not getattr(exc, 'server_lost', False)):
+                raise
+            self._log('cartesian_goal died during parameter write (%s); '
+                      'waiting for respawn and resending' % exc)
+            self._wait_for_cartesian_goal_service()
+            response = self._call(
+                client, request, timeout=PARAM_SERVICE_TIMEOUT_S)
         refused = [result.reason for result in response.results
                    if not result.successful]
         if refused:
             raise SequenceError('%s refused parameters: %r'
                                 % (node_name, refused))
+        if node_name == CARTESIAN_GOAL_NODE:
+            # Cumulative live parameter set, so a replay after a mid-sequence
+            # respawn restores orientation hold / local seed / tolerance /
+            # scaling too, not just the keys written by the latest request.
+            live = dict(getattr(self, '_last_cartesian_params', None) or {})
+            live.update(values)
+            self._last_cartesian_params = live
 
     # -- stack-facing primitives -------------------------------------------
 
@@ -1308,15 +1337,35 @@ class GraspSequencer:
         elif (not _params_prepared
               and getattr(self, '_cartesian_static_params', None)):
             self._set_parameters(CARTESIAN_GOAL_NODE, {})
-        request = CartesianGoal.Request()
-        request.arm = self._side
-        request.use_target_pose = True
-        request.target_pose.position.x = float(point[0])
-        request.target_pose.position.y = float(point[1])
-        request.target_pose.position.z = float(point[2])
-        request.target_pose.orientation.w = 1.0
-        response = self._call(
-            self._client(CartesianGoal, CARTESIAN_GOAL_SERVICE), request)
+
+        def _goal_request():
+            request = CartesianGoal.Request()
+            request.arm = self._side
+            request.use_target_pose = True
+            request.target_pose.position.x = float(point[0])
+            request.target_pose.position.y = float(point[1])
+            request.target_pose.position.z = float(point[2])
+            request.target_pose.orientation.w = 1.0
+            return request
+
+        client = self._client(CartesianGoal, CARTESIAN_GOAL_SERVICE)
+        response = None
+        for attempt in (1, 2):
+            try:
+                response = self._call(client, _goal_request())
+                break
+            except SequenceError as exc:
+                if (attempt == 2
+                        or not getattr(exc, 'server_lost', False)):
+                    raise
+                self._log(
+                    'cartesian_goal died during goal %s (%s); waiting for '
+                    'respawn, restoring parameters and retrying once'
+                    % (tuple(round(float(v), 4) for v in point), exc))
+                self._wait_for_cartesian_goal_service()
+                last = getattr(self, '_last_cartesian_params', None)
+                if last:
+                    self._set_parameters(CARTESIAN_GOAL_NODE, dict(last))
         if not response.success:
             raise SequenceError(
                 'goal %s failed: status=%d %s'
