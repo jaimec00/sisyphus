@@ -1554,11 +1554,15 @@ def test_lift_slip_detected_on_jaw_closure_and_low_rise():
     result.object_pose_after_close = (
         (0.253, -0.253, 0.6527), (0.0, 0.0, 0.0, 1.0))
 
-    # Run 52623683571: jaw closed to -0.0583 vs contact -0.0785 during lift.
+    # Severe jaw escape (>25 mrad past contact) during lift triggers.
     seq.contact_angle = -0.0785
-    seq.jaw_angle = lambda: -0.0583
+    seq.jaw_angle = lambda: -0.0500
     seq.object_world_point = lambda: [0.253, -0.253, 0.715]
     assert seq._lift_slip_detected(result) is True
+    # Benign lift jaw compliance up to ~20 mrad with the part tracking does
+    # not trigger (run 52703842856 +18.3 mrad, 52623683571 +20.2 mrad).
+    seq.jaw_angle = lambda: -0.0583
+    assert seq._lift_slip_detected(result) is False
 
     # Healthy press: jaw stays near contact and object rose ~60 mm.
     seq.contact_angle = -0.0813
@@ -1570,6 +1574,15 @@ def test_lift_slip_detected_on_jaw_closure_and_low_rise():
     seq.jaw_angle = lambda: -0.080
     seq.object_world_point = lambda: [0.253, -0.253, 0.6527]
     assert seq._lift_slip_detected(result) is True
+
+    # Benign lift jaw compliance (+13 mrad) with the part tracking is below
+    # the 18 mrad threshold (run 52699586474 false positive).
+    seq.contact_angle = -0.0823
+    seq.jaw_angle = lambda: -0.0693
+    seq.pad_midpoint_world = lambda: [0.253, -0.253, 0.700]
+    seq.object_world_point = lambda: [0.253, -0.253, 0.688]
+    assert seq._lift_slip_detected(
+        result, (0.253, -0.253, 0.665)) is False
 
     # Relative pad-vs-object rise slip > 10 mm triggers even while the object
     # rose > 20 mm and the jaw never closed past contact.
@@ -1638,7 +1651,7 @@ def test_recover_lift_slip_lowers_opens_realigns_and_recloses():
 
 
 def test_lift_slip_recoverable_rejects_flat_fallen_part():
-    """Flat-fallen, shifted or tilted parts skip the standing regrasp retry."""
+    """Flat/tilted parts skip retry; xy guard uses relative pad-object slip."""
     seq = object.__new__(gs.GraspSequencer)
     seq._log = lambda *a, **k: None
     result = gs.GraspResult()
@@ -1647,17 +1660,23 @@ def test_lift_slip_recoverable_rejects_flat_fallen_part():
     seq.object_world_pose = lambda: (
         (0.253, -0.253, 0.637), (0.0, 0.0, 0.0, 1.0))  # flat rest
     assert seq._lift_slip_recoverable(result) is False
-    seq.object_world_pose = lambda: (
-        (0.270, -0.253, 0.654), (0.0, 0.0, 0.0, 1.0))  # 17 mm xy shift
-    assert seq._lift_slip_recoverable(result) is False
     qz = math.sin(math.radians(15.0))
     qw = math.cos(math.radians(15.0))
     seq.object_world_pose = lambda: (
         (0.253, -0.253, 0.654), (0.0, 0.0, qz, qw))  # 30 deg tilt
     assert seq._lift_slip_recoverable(result) is False
+    # Relative xy slip: pads held still while part moved 25 mm.
+    seq.pad_midpoint_world = lambda: [0.253, -0.253, 0.700]
     seq.object_world_pose = lambda: (
-        (0.253, -0.253, 0.712), (0.0, 0.0, 0.0, 1.0))  # held upright
-    assert seq._lift_slip_recoverable(result) is True
+        (0.278, -0.253, 0.690), (0.0, 0.0, 0.0, 1.0))
+    assert seq._lift_slip_recoverable(
+        result, (0.253, -0.253, 0.665)) is False
+    # Natural arm drift in xy (pads + part move together) is still held.
+    seq.pad_midpoint_world = lambda: [0.270, -0.237, 0.700]
+    seq.object_world_pose = lambda: (
+        (0.270, -0.237, 0.690), (0.0, 0.0, 0.0, 1.0))
+    assert seq._lift_slip_recoverable(
+        result, (0.253, -0.253, 0.665)) is True
 
 
 def test_lift_pads_stop_on_slip_breaks_after_first_lagging_leg():
@@ -1717,7 +1736,7 @@ def test_lift_with_slip_retries_retries_until_recovered_and_skips_flat():
         gs.GraspSequencer._lift_with_slip_retries, seq)
     seq._lift_pads_by_height = _counted_lift
     seq._lift_slip_detected = _detect
-    seq._lift_slip_recoverable = lambda result: True
+    seq._lift_slip_recoverable = lambda result, lift_origin=None: True
     seq._recover_lift_slip = _recover
     seq._record_close_verdicts = lambda result: calls.__setitem__(
         'reclose', calls['reclose'] + 1)
@@ -1731,7 +1750,7 @@ def test_lift_with_slip_retries_retries_until_recovered_and_skips_flat():
     # Flat-fallen part: one lift, zero recovery attempts.
     calls.update(lift=0, recover=0, reclose=0)
     seq._lift_slip_detected = lambda result, lift_origin=None: True
-    seq._lift_slip_recoverable = lambda result: False
+    seq._lift_slip_recoverable = lambda result, lift_origin=None: False
     seq._lift_with_slip_retries(
         result, (0.253, -0.253, 0.665), gs.GRASP_TARGET,
         on_reclose=lambda: seq._record_close_verdicts(result))
@@ -1813,3 +1832,16 @@ def test_record_close_verdicts_handles_closed_on_air_without_raising():
     assert result.stages[0][1] is False
     assert 'closed on air' in result.stages[0][2]
     assert result.pad_bearing == (False, 'no bearing')
+
+
+def test_closed_loop_carry_start_ref_aim_continues_past_after_close_aim():
+    """Carry keeps moving until displacement from original start meets aim."""
+    seq, result, state = _fake_closed_carry_seq(move_frac=1.0)
+    start_ref = (0.235, -0.253, 0.652)
+    history = seq._carry_object_closed_loop(result, start_ref=start_ref)
+    final = state['obj']
+    assert math.dist(final, start_ref) >= gs.CARRY_START_DISP_AIM_M
+    assert (math.dist(final, result.object_pose_after_close[0])
+            >= gs.CARRY_DISP_AIM_M)
+    # Default after-close-only aim stops at 5 legs; shifted start ref needs 6.
+    assert len(history) == 6, history

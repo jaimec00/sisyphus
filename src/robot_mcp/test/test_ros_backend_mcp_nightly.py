@@ -18,6 +18,7 @@ Never skips on missing sim packages (`anti-skip` guard): nightly CI builds the
 stack, so absence is a real failure with launch log tail.
 """
 
+from collections import deque
 import json
 import math
 import os
@@ -64,6 +65,32 @@ NAV_LOCATION_POS = (1.2, 0.0)
 #: 1.2 m from start, so require >0.7 m displacement (well above zero, robust
 #: to semantic_nav neighborhood tolerance) and base staying upright.
 MIN_NAV_DISPLACEMENT_M = 0.7
+
+
+def _nav_log_tail(output, max_chars=4000):
+    """Return recent navigation-stack log lines for failure diagnostics."""
+    tokens = ('semantic_nav', 'ground_truth_odom', 'map_node', 'omni_base',
+              'controller_server', 'planner_server', 'bt_navigator',
+              'velocity_smoother', 'collision_monitor', 'world_query',
+              'lifecycle_manager', 'controller_manager', 'ros2_control')
+    lines_in = output.splitlines() if isinstance(output, str) else output
+    lines = [line for line in lines_in
+             if any(token in line for token in tokens)]
+    return '\n'.join(lines[-60:])[-max_chars:]
+
+
+def _cmd_summary(log, since_t):
+    """Return a compact summary of command messages received after ``since_t``."""
+    entries = [(t, vals) for t, vals in log if t >= since_t]
+    if not entries:
+        return 'none'
+    nonzero = sum(
+        1 for _t, vals in entries if any(abs(v) > 1e-6 for v in vals))
+    max_abs = max(max(abs(v) for v in vals) for _t, vals in entries)
+    last = entries[-1][1]
+    last_text = ','.join('%.3f' % v for v in last)
+    return (f'n={len(entries)} nonzero={nonzero} max_abs={max_abs:.3f} '
+            f'last=({last_text})')
 
 
 def _fixture_path():
@@ -179,13 +206,44 @@ class _StackHarness:
         self.node = Node('mcp_ros_accept_probe', context=self.ctx)
         self.executor = SingleThreadedExecutor(context=self.ctx)
         self.executor.add_node(self.node)
+        self.joint_velocities = {}
+
+        def _on_joint_states(msg):
+            self.joints.update(dict(zip(msg.name, msg.position)))
+            if msg.velocity:
+                self.joint_velocities.update(
+                    dict(zip(msg.name, msg.velocity)))
+
         self.node.create_subscription(
-            JointState, '/joint_states',
-            lambda msg: self.joints.update(dict(zip(msg.name, msg.position))),
-            50)
+            JointState, '/joint_states', _on_joint_states, 50)
         from nav_msgs.msg import Odometry
         self.node.create_subscription(
             Odometry, '/odom', self._on_odom, 50)
+        from geometry_msgs.msg import Twist
+        from std_msgs.msg import Float64MultiArray
+        self.cmd_vel_log = deque(maxlen=4000)
+        self.cmd_vel_smoothed_log = deque(maxlen=4000)
+        self.cmd_vel_nav_log = deque(maxlen=4000)
+        self.wheel_cmd_log = deque(maxlen=4000)
+
+        def _twist_cb(log):
+            def _cb(msg):
+                log.append((time.monotonic(), (
+                    float(msg.linear.x), float(msg.linear.y),
+                    float(msg.angular.z))))
+            return _cb
+
+        for topic, log in (
+                ('/cmd_vel', self.cmd_vel_log),
+                ('/cmd_vel_smoothed', self.cmd_vel_smoothed_log),
+                ('/cmd_vel_nav', self.cmd_vel_nav_log)):
+            self.node.create_subscription(
+                Twist, topic, _twist_cb(log), 100)
+        self.node.create_subscription(
+            Float64MultiArray, '/base_velocity_controller/commands',
+            lambda msg: self.wheel_cmd_log.append(
+                (time.monotonic(), tuple(float(v) for v in msg.data))),
+            100)
         return self
 
     def _on_odom(self, msg):
@@ -354,6 +412,8 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
             assert set(before_obs['known_locations']) == set(doc_before.locations.keys())
             base_before = before_obs['robot']['pose']['position']
             bx0, by0 = float(base_before['x']), float(base_before['y'])
+            captured['bx0'] = bx0
+            captured['by0'] = by0
 
             # reset is refused at MCP router (hardware-safe ros mode).
             denied = await client.call_tool('reset', {})
@@ -399,18 +459,42 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
                     lambda: bool(buf.can_transform('map', 'base_link', Time())),
                     'map->base_link TF in listener buffer', 30.0)
                 odom_start = h.odom_latest
-
+                st_before = buf.lookup_transform('map', 'base_link', Time())
+                rot_before = st_before.transform.rotation
+                captured['nav_x0'] = float(st_before.transform.translation.x)
+                captured['nav_y0'] = float(st_before.transform.translation.y)
+                captured['nav_up_z0'] = (
+                    1.0 - 2.0 * (float(rot_before.x) ** 2
+                                 + float(rot_before.y) ** 2))
+                captured['odom_start'] = (float(odom_start[0]),
+                                          float(odom_start[1]))
+                nav_t0 = time.monotonic()
                 nav_res = await client.call_tool(
                     'navigate_to', {'location': NAV_LOCATION_NAME})
+                nav_ret_t = time.monotonic()
+                captured['nav_elapsed'] = nav_ret_t - nav_t0
+                captured['nav_ret_t'] = nav_ret_t
                 nav_body = payload(nav_res)
                 assert nav_body['status'] == 'ok', (
-                    f'{nav_body}\n{h.logs()[-6000:]}')
+                    f'{nav_body}\n{_nav_log_tail(h.output)}')
+                try:
+                    st_ret = buf.lookup_transform('map', 'base_link', Time())
+                    captured['nav_ret_x'] = float(
+                        st_ret.transform.translation.x)
+                    captured['nav_ret_y'] = float(
+                        st_ret.transform.translation.y)
+                except Exception as exc:  # noqa: BLE001 - diagnostic only
+                    captured['nav_ret_x'] = float('nan')
+                    captured['nav_ret_y'] = float('nan')
+                    captured['nav_ret_err'] = str(exc)
+                captured['odom_ret'] = h.odom_latest
 
                 # Let base ramp down and settle before comparing observations,
                 # measured in SIM time on fresh transform stamps (not wall
                 # iterations that can re-read one cached async ground_truth
                 # transform while a GetBodyState response is still pending).
-                settle_deadline = time.monotonic() + 20.0
+                settle_t0 = time.monotonic()
+                settle_deadline = settle_t0 + 20.0
                 last_stamp = None
                 win_xy = None
                 win_stamp = None
@@ -434,6 +518,7 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
                     elif (stamp_s - float(win_stamp)) >= 1.5:
                         break  # <3 mm motion across >=1.5 s of fresh sim stamps
 
+                captured['settle_elapsed'] = time.monotonic() - settle_t0
                 # Read MCP get_observation and live TF back-to-back from the
                 # SAME warm buffer before any GetWorld service wait or sleep
                 # (run 52583976633 had 5.1 cm discrepancy caused by reading TF
@@ -451,6 +536,8 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
                 captured['tf_x'] = float(st_after.transform.translation.x)
                 captured['tf_y'] = float(st_after.transform.translation.y)
                 odom_end = h.odom_latest
+                captured['odom_end'] = (float(odom_end[0]),
+                                        float(odom_end[1]))
                 obs_ids = {o['object_id'] for o in after_obs['objects']}
                 doc_now = h.world_document()
                 assert obs_ids == {o.object_id for o in doc_now.objects}, (
@@ -460,6 +547,21 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
                     odom_end[0] - odom_start[0], odom_end[1] - odom_start[1])
                 captured['dx'] = float(ap['x']) - bx0
                 captured['dy'] = float(ap['y']) - by0
+                captured['post_nav_move'] = math.hypot(
+                    captured['obs_x'] - captured['nav_ret_x'],
+                    captured['obs_y'] - captured['nav_ret_y'])
+                captured['cmd_after'] = _cmd_summary(
+                    h.cmd_vel_log, nav_ret_t)
+                captured['smoothed_after'] = _cmd_summary(
+                    h.cmd_vel_smoothed_log, nav_ret_t)
+                captured['nav_after'] = _cmd_summary(
+                    h.cmd_vel_nav_log, nav_ret_t)
+                captured['wheels_after'] = _cmd_summary(
+                    h.wheel_cmd_log, nav_ret_t)
+                captured['wheel_vel_final'] = {
+                    name: h.joint_velocities.get(name)
+                    for name in ('base_left_wheel', 'base_back_wheel',
+                                 'base_right_wheel')}
             finally:
                 del listener
 
@@ -469,11 +571,17 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
 
     anyio.run(_bounded)
 
+    captured['body_final'] = _sim_object_xyz(h, 'base_link')
     doc_after = h.world_document()
     assert doc_after.start_location == NAV_LOCATION_NAME, (
         f'world start_location {doc_after.start_location!r} '
         f'not updated to {NAV_LOCATION_NAME}')
     assert NAV_LOCATION_NAME in doc_after.locations
+    assert captured['nav_up_z0'] > 0.98, (
+        f'base not upright before nav after pick_and_place '
+        f'(nav_up_z0={captured["nav_up_z0"]:.3f}, '
+        f'nav0=({captured["nav_x0"]:.3f},{captured["nav_y0"]:.3f}))\n'
+        f'{_nav_log_tail(h.output)}')
     # Real non-teleport base motion verified on /odom change and displacement:
     assert captured['odom_delta'] > MIN_NAV_DISPLACEMENT_M, (
         f'/odom displacement {captured["odom_delta"]:.3f} m below '
@@ -481,7 +589,24 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
     # Base stayed physically upright (catches tip-over on furniture/pads):
     assert captured['up_z'] > 0.98, (
         f'base not upright after nav (up_z={captured["up_z"]:.3f}, '
-        f'dx={captured["dx"]:.3f} dy={captured["dy"]:.3f})')
+        f'dx={captured["dx"]:.3f} dy={captured["dy"]:.3f}; '
+        f'before=({captured["bx0"]:.3f},{captured["by0"]:.3f}), '
+        f'nav0=({captured["nav_x0"]:.3f},{captured["nav_y0"]:.3f}) '
+        f'up_z0={captured["nav_up_z0"]:.3f}, '
+        f'obs=({captured["obs_x"]:.3f},{captured["obs_y"]:.3f}), '
+        f'tf=({captured["tf_x"]:.3f},{captured["tf_y"]:.3f}), '
+        f'ret=({captured["nav_ret_x"]:.3f},{captured["nav_ret_y"]:.3f}) '
+        f'post_move={captured["post_nav_move"]:.3f} '
+        f'odom=({captured["odom_start"][0]:.3f},{captured["odom_start"][1]:.3f})'
+        f'->({captured["odom_end"][0]:.3f},{captured["odom_end"][1]:.3f}) '
+        f'delta={captured["odom_delta"]:.3f}, '
+        f'nav_elapsed={captured["nav_elapsed"]:.2f}s '
+        f'settle={captured["settle_elapsed"]:.2f}s; '
+        f'cmd_vel={captured["cmd_after"]}; '
+        f'wheel_cmd={captured["wheels_after"]}; '
+        f'wheel_vel={captured["wheel_vel_final"]}; '
+        f'body_final={captured["body_final"]})\n'
+        f'{_nav_log_tail(h.output)}')
     # Independent live TF check captured back-to-back with get_observation from
     # the same warm buffer (stored in captured; no delayed re-query after
     # service calls / sleeps so both refer to the same settled base pose).

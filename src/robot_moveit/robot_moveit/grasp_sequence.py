@@ -310,6 +310,10 @@ LIFT_STEPS = (0.023, 0.023, 0.023)
 #: blind assumptions: target pad height = origin + LIFT_TARGET_RISE_M, stop
 #: within LIFT_STOP_TOL_M (0.07 - 0.012 = 0.058 m minimum pad rise vs 0.03 m
 #: acceptance floor), bounded by LIFT_MAX_LEGS and LIFT_STALL_LEGS stalls.
+#: Do not extend this target/tolerance: 8-leg lifts (run 52738796415) added
+#: extra time under load and slipped the part further in the pinch (jaw
+#: compliance reached +24 mrad, object-pad dz grew to -17 mm, carry drift
+#: 0.0278 m > 0.025 m).  The carry yaw-anchor ramp below is the clearance fix.
 LIFT_TARGET_RISE_M = 0.07
 LIFT_LEG_STEP_M = 0.012
 LIFT_STOP_TOL_M = 0.012
@@ -334,8 +338,14 @@ LIFT_SLIP_MAX_RETRIES = 2
 #: its after-close orientation has toppled/slid away from the standing grasp
 #: pose; the open/lower/re-align retry cannot re-grasp it and would only risk
 #: knocking it flat, so it is skipped and the run fails honestly.
-LIFT_SLIP_XY_LIMIT_M = 0.012
+LIFT_SLIP_XY_LIMIT_M = 0.020
 LIFT_SLIP_MAX_TILT_DEG = math.radians(15.0)
+#: Post-lift jaw closure past contact treated as a real escape/tilt signal.
+#: Healthy held lifts show up to ~0.018-0.020 rad of soft-contact jaw
+#: compliance with zero relative pad-object slip (runs 52703842856 +0.0183,
+#: 52799586474 +0.0130); retrying on those shifted the part and hurt carry.
+#: 0.025 rad keeps real severe escape while ignoring benign compliance.
+LIFT_JAW_ESCAPE_RAD = 0.025
 #: Five 25 mm legs (125 mm requested): four legs measured 75-91 mm of world x
 #: travel and left the acceptance's 0.10 m displacement (measured from the
 #: fixture) marginal at 0.089-0.098 m. The extra leg buys the margin. M25 tried
@@ -380,7 +390,8 @@ CARRY_STALL_LEGS = 3
 CARRY_IK_CEILING_STALL_LEGS = 2
 #: Pure -x step cap (m) for a carry leg retrying after a local IK ceiling miss.
 CARRY_IK_RETRY_STEP_M = 0.016
-#: Internal carry 3D-displacement aim (m) — 6 mm above MIN_PART_DISPLACEMENT_M
+#: Internal carry 3D-displacement aim (m) from the after-close pose — 6 mm
+#: above MIN_PART_DISPLACEMENT_M
 #: (0.10 m floor NEVER lowered). The acceptance floor is checked both from the
 #: after-close pose (sequencer verdict) and independently from the fixture pose
 #: (test): close/align can shift the part ~1-2 mm, so a 1 mm aim margin landed
@@ -388,6 +399,24 @@ CARRY_IK_RETRY_STEP_M = 0.016
 #: that offset while the saturation stop (after_disp >= 0.10 and -x progress
 #: < 0.008 m) and the first ceiling NO_IK stop still prevent wall-pocket grind.
 CARRY_DISP_AIM_M = 0.106
+#: Carry 3D-displacement aim (m) measured from the object's pose at sequence
+#: start (fixture). A lift-slip retry can re-grasp the part a few mm closer to
+#: the carry direction, so after-close displacement alone can hit 0.106 m while
+#: fixture displacement is only 0.0958 m (run 52703835925). Same 6 mm margin
+#: above the unchanged 0.10 m floor as ``CARRY_DISP_AIM_M``: measured
+#: fixture-vs-sim start offsets (1-2 mm) can otherwise leave the independent
+#: fixture displacement just under 0.10 m.
+CARRY_START_DISP_AIM_M = 0.106
+#: Carry orientation-anchor yaw ramp, mirroring pick_and_place's proven
+#: placement carry: without it the fixed flat-jaw arm configuration meets the
+#: remote's back end against the right-arm links around object x ~= 0.178,
+#: where the part stops while the pads keep sliding (run 52734101926 fixture
+#: displacement 0.0979 m, run 52738796415 drift 0.0278 m > 0.025 limit).
+#: Rotating the hold anchor by -15 deg over the first 4 carry legs keeps the
+#: jaw plates horizontal (orientation cone <= 10 deg/leg) and lets the same
+#: arm carry to x ~= 0.15, giving the fixture-referenced floor real margin.
+CARRY_ANCHOR_YAW_RAD = math.radians(-15.0)
+CARRY_ANCHOR_YAW_RAMP_LEGS = 4
 #: Unique cartesian_goal NO_IK_SOLUTION message fragment for local reach ceiling.
 NO_IK_SOLUTION_MSG_FRAGMENT = 'no arm configuration puts the gripper within'
 #: If the measured object height falls back to within ``0.015 m`` of its
@@ -475,10 +504,15 @@ CLOSE_TRACK_ERROR_RAD = 0.006
 #: retried with one clean reopen + walk-in.
 CLOSE_OVERTRAVEL_RAD = 0.05
 
-#: Actual jaw closing further than ``contact + CLOSE_SLIP_ESCAPE_RAD`` during
-#: the press means the part tilted/escaped past the pads (2.4 mm geometric).
-#: Only then does ``close_on_object`` reopen and walk in for one clean retry.
-CLOSE_SLIP_ESCAPE_RAD = 0.012
+#: Actual jaw closing further than ``contact + CLOSE_SLIP_ESCAPE_RAD`` means
+#: the part tilted/escaped past the pads (~3.5 mm geometric). Only then does
+#: ``close_on_object`` reopen and walk in for one clean retry, and lift slip
+#: checks treat jaw closure as a slip signal. Close-press squeeze-out outlier
+#: 52613385022 measured +0.0267 rad; healthy close +0.0009 rad. Raised from
+#: 0.012 to 0.018 after main nightly 52699586474 misclassified benign lift jaw
+#: compliance (+0.0130 rad with zero relative object-pad slip) as a slip,
+#: aborting a healthy lift early and leaving carry rise 0.0294 m (<0.03).
+CLOSE_SLIP_ESCAPE_RAD = 0.018
 
 #: Never command the jaw further closed than this. ``_jaw_gap`` at -0.025 rad
 #: is ~0.0088 m (M27: the M20 pad rotation is cleared by moving the pads 4 mm
@@ -521,6 +555,18 @@ GRIP_ORIENTATION_HOLD_RAD = math.radians(10.0)  # 10 deg from anchor
 #: placing at fixed target (0.150, -0.2558) requires the PREFER-family measured
 #: lift seed branch (first-lift achieved joints), not this branch.
 GRIP_REFERENCE_JOINTS = (0.26, 1.025, 1.727, -0.527, -0.021)
+
+
+def yaw_rotated_anchor_joints(psi_rad, base_joints=GRIP_REFERENCE_JOINTS):
+    """Return ``base_joints`` with the orientation anchor yawed by ``psi_rad``.
+
+    Joint 0 rotates about world ``-z`` in base frame (vertical shoulder pan),
+    so shifting ``q0`` by ``-psi_rad`` rotates the held tool orientation by
+    exact ``rot_z(psi_rad)``, leaving jaw_z/axis quality unchanged.
+    """
+    q0 = float(base_joints[0]) - float(psi_rad)
+    return (q0,) + tuple(float(v) for v in base_joints[1:])
+
 
 #: How long the pinch settles before the arm moves (R2(b)).
 #: RULING M26 (a): 2.0 -> 0.3. The close walk ends with its own 0.12 s step
@@ -1671,8 +1717,8 @@ class GraspSequencer:
         after ``LIFT_MAX_LEGS`` legs, after ``LIFT_STALL_LEGS`` consecutive legs
         with less than ``LIFT_MIN_LEG_PROGRESS_M`` progress, or -- with
         ``stop_on_slip=True`` -- as soon as relative pad-vs-object rise slip
-        exceeds ``LIFT_SLIP_RELATIVE_LIMIT_M`` or the jaw closes past contact
-        so recovery can catch the part while still upright. Stage labels stay
+        exceeds ``LIFT_SLIP_RELATIVE_LIMIT_M`` so recovery can catch the part
+        while still upright. Stage labels stay
         ``lift_<n>`` continuing from ``start_index`` (contiguous across slip
         retries so the feedback stream never duplicates or drops a leg index).
         Returns ``[(index, vertical_progress_m), ...]`` history.
@@ -1702,23 +1748,12 @@ class GraspSequencer:
             stalls = stalls + 1 if progress < LIFT_MIN_LEG_PROGRESS_M else 0
             if stop_on_slip:
                 slip = self._lift_relative_slip(result, lift_origin)
-                jaw_slipped = False
-                try:
-                    jaw_slipped = _close_slipped_past_contact(
-                        getattr(self, 'contact_angle', None),
-                        float(self.jaw_angle()))
-                except SequenceError:
-                    jaw_slipped = False
-                if ((slip is not None
-                     and slip > LIFT_SLIP_RELATIVE_LIMIT_M)
-                        or jaw_slipped):
+                if slip is not None and slip > LIFT_SLIP_RELATIVE_LIMIT_M:
                     self._log(
                         'lift leg %d slip detected (pads rose %.4f m, '
-                        'relative slip %s m, jaw_slipped=%s); stopping lift '
-                        'early'
+                        'relative slip %.4f m > %.3f m); stopping lift early'
                         % (stage_no + 1, after_z - float(lift_origin[2]),
-                           ('%.4f' % slip if slip is not None else 'n/a'),
-                           jaw_slipped))
+                           slip, LIFT_SLIP_RELATIVE_LIMIT_M))
                     break
             if stalls >= LIFT_STALL_LEGS:
                 self._log('lift stop after %d leg(s): no vertical progress '
@@ -1735,9 +1770,10 @@ class GraspSequencer:
         except SequenceError:
             jaw = None
         contact = getattr(self, 'contact_angle', None)
-        if jaw is not None and _close_slipped_past_contact(contact, jaw):
+        if (jaw is not None and contact is not None
+                and jaw - contact > LIFT_JAW_ESCAPE_RAD):
             self._log('lift slip: jaw %.4f closed > %.3f rad past contact %s'
-                      % (jaw, CLOSE_SLIP_ESCAPE_RAD, contact))
+                      % (jaw, LIFT_JAW_ESCAPE_RAD, contact))
             return True
         if lift_origin is not None:
             slip = self._lift_relative_slip(result, lift_origin)
@@ -1759,8 +1795,8 @@ class GraspSequencer:
             return True
         return False
 
-    def _lift_slip_recoverable(self, result):
-        """Return True if the part is upright and still near its grasp pose."""
+    def _lift_slip_recoverable(self, result, lift_origin=None):
+        """Return True if the part is upright and still held near its grasp pose."""
         if result.object_pose_after_close is None:
             return True
         try:
@@ -1775,13 +1811,22 @@ class GraspSequencer:
             self._log('lift slip: part dropped %.4f m below grasp height; '
                       'skipping standing re-grasp retry' % (-dz))
             return False
-        dx = float(pos1[0]) - float(pos0[0])
-        dy = float(pos1[1]) - float(pos0[1])
-        xy_shift = math.hypot(dx, dy)
-        if xy_shift > LIFT_SLIP_XY_LIMIT_M:
-            self._log('lift slip: part shifted %.4f m in xy from grasp pose; '
-                      'skipping standing re-grasp retry' % xy_shift)
-            return False
+        if lift_origin is not None:
+            try:
+                pad = self.pad_midpoint_world()
+            except SequenceError:
+                pad = None
+            if pad is not None:
+                rel0_x = float(pos0[0]) - float(lift_origin[0])
+                rel0_y = float(pos0[1]) - float(lift_origin[1])
+                rel1_x = float(pos1[0]) - float(pad[0])
+                rel1_y = float(pos1[1]) - float(pad[1])
+                xy_shift = math.hypot(rel1_x - rel0_x, rel1_y - rel0_y)
+                if xy_shift > LIFT_SLIP_XY_LIMIT_M:
+                    self._log('lift slip: part shifted %.4f m relative to pads '
+                              'in xy; skipping standing re-grasp retry'
+                              % xy_shift)
+                    return False
         dot = abs(sum(float(quat0[i]) * float(quat1[i])
                       for i in range(4)))
         tilt_deg = math.degrees(2.0 * math.acos(min(1.0, dot)))
@@ -1899,7 +1944,7 @@ class GraspSequencer:
         retries = 0
         while (retries < LIFT_SLIP_MAX_RETRIES
                and self._lift_slip_detected(result, lift_origin)):
-            if not self._lift_slip_recoverable(result):
+            if not self._lift_slip_recoverable(result, lift_origin):
                 self._log('lift slip: part fell flat on support (drop > %.3f '
                           'm); skipping standing re-grasp retry'
                           % LIFT_FALLEN_DROP_M)
@@ -2194,7 +2239,13 @@ class GraspSequencer:
         """
         result = GraspResult()
         base = GRASP_TARGET
+        start_pose_for_carry = None
         try:
+            try:
+                start_pose_for_carry = tuple(
+                    float(v) for v in self.object_world_point())
+            except Exception:  # noqa: BLE001 - diagnostic reference only
+                start_pose_for_carry = None
             self._stage(result, 'set_goal_constraints',
                         self.set_goal_constraints)
             self._stage(result, 'exclude_from_scene',
@@ -2277,7 +2328,8 @@ class GraspSequencer:
             base, lift_origin = self._lift_with_slip_retries(
                 result, lift_origin, base, flat_jaw_anchor=True,
                 on_reclose=lambda: self._record_close_verdicts(result))
-            self._carry_object_closed_loop(result)
+            self._carry_object_closed_loop(
+                result, start_ref=start_pose_for_carry)
             # RULING M26 (b): post-carry settle 1.0 -> 0.0 (time under load).
             self._stage(result, 'settle', lambda: self._spin(0.0))
             result.relative_after_carry = self._stage(
@@ -2349,7 +2401,7 @@ class GraspSequencer:
                 return None
             raise
 
-    def _carry_object_closed_loop(self, result):
+    def _carry_object_closed_loop(self, result, start_ref=None):
         """Carry the held object -x by ``CARRY_TARGET_DX_M`` in measured legs.
 
         Each leg commands pads a bounded step (<= ``CARRY_LEG_STEP_M`` = 18 mm)
@@ -2361,16 +2413,19 @@ class GraspSequencer:
         fighting it shears the part in the jaws (run 52607508359 drift 30.9 mm).
 
         Stops cleanly (never aborting the sequence on local reach ceiling) when:
-        * measured 3D displacement from after-close reaches ``CARRY_DISP_AIM_M``
-          (1 mm above the unchanged 0.10 m acceptance floor — never over-push
-          a satisfied carry into the -x wall pocket);
-        * 3D displacement is already >= 0.10 m floor AND either local IK hits
-          its ceiling (``_carry_leg_once`` returns None) or a leg's -x progress
+        * measured 3D displacements from after-close AND sequence start reach
+          ``CARRY_DISP_AIM_M`` / ``CARRY_START_DISP_AIM_M`` (6 mm above the
+          unchanged 0.10 m acceptance floor — never over-push a satisfied carry
+          into the -x wall pocket);
+        * 3D displacement is already >= 0.10 m floor (and the start-ref aim is
+          met when a start pose was supplied) AND either local IK hits its
+          ceiling (``_carry_leg_once`` returns None) or a leg's -x progress
           falls below ``CARRY_SATURATION_PROGRESS_M`` (saturation, no grinding);
         * below the 0.10 m floor, local 6D IK ceiling persists after bounded
           ``CARRY_IK_CEILING_STALL_LEGS`` small pure ``-x`` retries
           (``CARRY_IK_RETRY_STEP_M``);
-        * target xy neighbourhood reached with ``cur_disp >= 0.10 m``;
+        * target xy neighbourhood reached with ``cur_disp >= 0.10 m`` and the
+          start-ref aim met;
         * ``CARRY_STALL_LEGS`` consecutive legs with -x progress below
           ``CARRY_MIN_PROGRESS_M``;
         * drop-back guard sees object z fall below after-close rest + guard;
@@ -2379,13 +2434,24 @@ class GraspSequencer:
         Returns ``[(index, (x, y, z)), ...]`` of measured post-leg object poses.
         """
         start_obj = tuple(float(v) for v in self.object_world_point())
-        target_x = float(start_obj[0]) - CARRY_TARGET_DX_M
+        # Anchor the -x target on the earlier of the start-ref (fixture) x and
+        # the measured carry-start x: a lift-slip retry can re-grasp the part
+        # shifted +x, and anchoring only on the shifted pose would stop before
+        # the fixture-referenced displacement aim is reachable.
+        anchor_x = min(float(start_obj[0]),
+                       float(start_ref[0]) if start_ref is not None
+                       else float(start_obj[0]))
+        target_x = anchor_x - CARRY_TARGET_DX_M
         target_y = float(start_obj[1])
         rest_z = (float(result.object_pose_after_close[0][2])
                   if result.object_pose_after_close is not None else None)
         ref_pt = (tuple(float(v) for v in result.object_pose_after_close[0])
                   if result.object_pose_after_close is not None else start_obj)
-        pad0_y = float(self.pad_midpoint_world()[1])
+        start_ref_pt = (tuple(float(v) for v in start_ref)
+                        if start_ref is not None else ref_pt)
+        pad0 = self.pad_midpoint_world()
+        pad0_y = float(pad0[1])
+        hold_pad_z = float(pad0[2])
         slip_ref_y = float(start_obj[1]) - pad0_y
         history = []
         y_bias = 0.0
@@ -2398,10 +2464,14 @@ class GraspSequencer:
             if index:
                 obj = tuple(float(v) for v in self.object_world_point())
             cur_disp = math.dist(obj, ref_pt)
-            if cur_disp >= CARRY_DISP_AIM_M:
+            start_disp = math.dist(obj, start_ref_pt)
+            if (cur_disp >= CARRY_DISP_AIM_M
+                    and start_disp >= CARRY_START_DISP_AIM_M):
                 self._log(
-                    'carry displacement aim reached: %.4f m (aim %.3f m, '
-                    'floor unchanged)' % (cur_disp, CARRY_DISP_AIM_M))
+                    'carry displacement aim reached: after-close %.4f m '
+                    '(aim %.3f), start-ref %.4f m (aim %.3f, floor unchanged)'
+                    % (cur_disp, CARRY_DISP_AIM_M, start_disp,
+                       CARRY_START_DISP_AIM_M))
                 break
             if rest_z is not None and obj[2] < rest_z + CARRY_DROP_STOP_RISE_M:
                 self._log(
@@ -2413,7 +2483,9 @@ class GraspSequencer:
             ex_rem = obj[0] - target_x  # > 0 while object still needs -x travel
             ey = target_y - obj[1]
             if (abs(ex_rem) <= CARRY_REACH_TOL_M and abs(ey) <= CARRY_REACH_TOL_M
-                    and cur_disp >= MIN_PART_DISPLACEMENT_M):
+                    and cur_disp >= MIN_PART_DISPLACEMENT_M
+                    and (start_ref is None
+                         or start_disp >= CARRY_START_DISP_AIM_M)):
                 self._log('carry reached target neighbourhood after %d leg(s): '
                           'object at %s' % (index, tuple(round(v, 5) for v in obj)))
                 break
@@ -2424,7 +2496,7 @@ class GraspSequencer:
                 # (no lateral coupling) before declaring the carry ceiling.
                 delta_x = -min(CARRY_IK_RETRY_STEP_M, max(0.004, ex_rem))
                 goal = (float(cur_p[0]) + delta_x,
-                        float(cur_p[1]), float(cur_p[2]))
+                        float(cur_p[1]), hold_pad_z)
             else:
                 delta_x = (-min(CARRY_LEG_STEP_M, max(0.004, ex_rem))
                            if ex_rem > 0.0
@@ -2434,15 +2506,24 @@ class GraspSequencer:
                              min(CARRY_Y_BIAS_MAX_M,
                                  y_bias + CARRY_Y_BIAS_GAIN * slip_y))
                 goal = (float(cur_p[0]) + delta_x,
-                        float(cur_p[1]) + y_bias, float(cur_p[2]))
-            staged = self._carry_leg_once(result, leg_seq, goal, delta_x)
+                        float(cur_p[1]) + y_bias, hold_pad_z)
+            frac = min(1.0, float(leg_seq + 1)
+                       / float(CARRY_ANCHOR_YAW_RAMP_LEGS))
+            leg_ref = yaw_rotated_anchor_joints(
+                CARRY_ANCHOR_YAW_RAD * frac)
+            staged = self._carry_leg_once(
+                result, leg_seq, goal, delta_x,
+                hold_ref_joints=leg_ref)
             if staged is None:
-                if cur_disp >= MIN_PART_DISPLACEMENT_M:
+                if (cur_disp >= MIN_PART_DISPLACEMENT_M
+                        and (start_ref is None
+                             or start_disp >= CARRY_START_DISP_AIM_M)):
                     self._log(
                         'carry clean local IK ceiling at object x=%.5f with '
-                        'displacement %.4f m already >= %.2f m floor; '
-                        'stopping without wall grind'
-                        % (float(obj[0]), cur_disp, MIN_PART_DISPLACEMENT_M))
+                        'displacement %.4f m already >= %.2f m floor and '
+                        'start-ref %.4f m >= aim; stopping without wall grind'
+                        % (float(obj[0]), cur_disp, MIN_PART_DISPLACEMENT_M,
+                           start_disp))
                     break
                 ceiling_stalls += 1
                 if ceiling_stalls >= CARRY_IK_CEILING_STALL_LEGS:

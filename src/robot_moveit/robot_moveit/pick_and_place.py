@@ -285,6 +285,15 @@ LOWER_XY_SETTLE_MIN_GAIN_M = 0.001
 PLACE_ANCHOR_YAW_RAD = math.radians(-15.0)
 PLACE_ANCHOR_YAW_RAMP_LEGS = 4
 
+#: Best-effort post-place vertical stow of the open right gripper before
+#: returning (so a subsequent base navigation does not drive with the open
+#: fingers grazing the placed part / its support pad at placement height).
+#: Two 25 mm measured vertical steps (50 mm total: clear of the 50 mm standing
+#: remote and its support pad) keep the extra loaded arm-motion exposure short;
+#: stops early on a local IK ceiling (placement is already measured/released).
+RETRACT_AFTER_PLACE_STEP_M = 0.025
+RETRACT_AFTER_PLACE_MAX_LEGS = 2
+
 #: The upright ``remote`` stands on its 0.18 x 0.02 m edge, so its centre is
 #: half its 0.05 m face height (local +y) above the support it rests on
 #: (``REMOTE_DIMS[1] / 2`` = 0.025 m; the fixture document's z is 15 mm low and
@@ -767,6 +776,8 @@ class PickAndPlaceSequencer(GraspSequencer):
                 result, 'gripper_open',
                 lambda: result.jaw_angle_after_place,
                 lambda angle: gripper_open_verdict(angle))
+            self._stage(result, 'retract_after_place',
+                        self._retract_after_place)
         except SequenceError as exc:
             result.stages.append(('aborted', False, str(exc)))
         finally:
@@ -1227,6 +1238,41 @@ class PickAndPlaceSequencer(GraspSequencer):
         self._log('place settle: object z=%.5f stable=%s'
                   % (previous, stable))
         return previous
+
+    def _retract_after_place(self):
+        """Lift the open gripper clear of the placed part/support (best effort).
+
+        Measured vertical stow in ``RETRACT_AFTER_PLACE_STEP_M`` legs while
+        holding the placement yaw anchor, so a later base navigation does not
+        drive with the open fingertips at placement height grazing the placed
+        part or its support pad. Placement is already measured and released;
+        a local IK ceiling stops the stow early with a log and never fails the
+        already-completed placement. Returns the measured vertical lift (m).
+        """
+        place_ref = yaw_rotated_anchor_joints(PLACE_ANCHOR_YAW_RAD)
+        try:
+            start_z = float(self.pad_midpoint_world()[2])
+        except SequenceError as exc:
+            self._log('post-place retract skipped: cannot measure pads (%s)'
+                      % exc)
+            return 0.0
+        for index in range(RETRACT_AFTER_PLACE_MAX_LEGS):
+            try:
+                cur = self.pad_midpoint_world()
+                goal = (float(cur[0]), float(cur[1]),
+                        float(cur[2]) + RETRACT_AFTER_PLACE_STEP_M)
+                self._move_preserving_grip(
+                    goal, hold_ref_joints=place_ref,
+                    velocity_scaling=LIFT_VELOCITY_SCALING,
+                    acceleration_scaling=LIFT_ACCELERATION_SCALING)
+            except SequenceError as exc:
+                self._log('post-place retract stopped at leg %d: %s'
+                          % (index, exc))
+                break
+        try:
+            return float(self.pad_midpoint_world()[2]) - start_z
+        except SequenceError:
+            return 0.0
 
     def _measure_after_place(self, result):
         """Take a fresh sim pose and jaw angle after open + settle (R-C5)."""
