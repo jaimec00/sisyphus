@@ -1493,6 +1493,37 @@ def test_carry_leg_once_ik_ceiling_stops_cleanly_without_failed_stage():
     assert [s[0] for s in result.stages] == ['carry_0', 'carry_1']
 
 
+def test_carry_leg_once_retries_goal_state_invalid_with_half_step():
+    """GOAL_STATE_INVALID retries a half x step without lateral bias."""
+    from types import MethodType
+
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+    goals = []
+
+    def _move(goal, **kwargs):
+        goals.append(tuple(goal))
+        if len(goals) == 1:
+            raise gs.SequenceError(
+                'goal failed: status=3 plan failed: error_code=-27, '
+                'contacts=0 (GOAL_STATE_INVALID)')
+        return None
+
+    seq._move_preserving_grip = _move
+    seq.pad_midpoint_world = lambda: [0.20, -0.25, 0.72]
+    seq.object_world_point = lambda: [0.195, -0.25, 0.71]
+    result = gs.GraspResult()
+    out = seq._carry_leg_once(result, 0, (0.182, -0.265, 0.726), -0.018)
+    assert out is not None
+    assert len(goals) == 2
+    assert goals[1][0] == pytest.approx(0.20 - 0.009)
+    assert goals[1][1] == pytest.approx(-0.25)
+    assert goals[1][2] == pytest.approx(0.726)
+    assert result.stages and result.stages[-1][0] == 'carry_0'
+    assert result.stages[-1][1] is True
+
+
 def test_carry_leg_once_non_ik_error_still_fails_stage_and_raises():
     seq = object.__new__(gs.GraspSequencer)
     seq._log = lambda *a, **k: None

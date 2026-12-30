@@ -2508,10 +2508,37 @@ class GraspSequencer:
         name = 'carry_%d' % index
 
         def _action():
-            self._move_preserving_grip(
-                goal, velocity_scaling=LIFT_VELOCITY_SCALING,
-                acceleration_scaling=LIFT_ACCELERATION_SCALING,
-                hold_ref_joints=hold_ref_joints)
+            attempt_goal = tuple(float(v) for v in goal)
+            attempt_delta = float(delta_x)
+            for attempt in range(3):
+                try:
+                    self._move_preserving_grip(
+                        attempt_goal, velocity_scaling=LIFT_VELOCITY_SCALING,
+                        acceleration_scaling=LIFT_ACCELERATION_SCALING,
+                        hold_ref_joints=hold_ref_joints)
+                    break
+                except SequenceError as exc:
+                    msg = str(exc)
+                    # OMPL can reject a seeded local goal state as invalid even
+                    # when the same target was valid a leg earlier (full-tier
+                    # run 52859275360: carry_2 GOAL_STATE_INVALID, zero motion).
+                    # Retrying the identical target generally reproduces it;
+                    # take a half step from the measured current pads with no
+                    # lateral bias, which changes the local basin toward the
+                    # same direction and re-solves a fresh goal state.
+                    if (('error_code=-27' not in msg
+                         and 'GOAL_STATE_INVALID' not in msg)
+                            or attempt == 2
+                            or abs(attempt_delta) < 0.002):
+                        raise
+                    pads = self.pad_midpoint_world()
+                    attempt_delta *= 0.5
+                    attempt_goal = (float(pads[0]) + attempt_delta,
+                                    float(pads[1]),
+                                    float(attempt_goal[2]))
+                    self._log(
+                        '%s goal state invalid (%s); retrying with a half '
+                        'step and no lateral bias' % (name, exc))
             after_pt = self.object_world_point()
             return (float(after_pt[0]), float(after_pt[1]),
                     float(after_pt[2]), float(delta_x))
