@@ -387,10 +387,11 @@ class OmniBaseController(Node):
         self._zeroed = True
         #: Active zero-command brake state (odometry-in-the-loop station hold).
         self._odom_pose = None
-        self._odom_pose_time = None
+        self._odom_pose_stamp = None
         self._odom_msg_time = None
         self._odom_velocity = (0.0, 0.0, 0.0)
         self._braking = False
+        self._zero_since = None
 
         self._publisher = self.create_publisher(
             Float64MultiArray, command_topic, 10)
@@ -425,35 +426,47 @@ class OmniBaseController(Node):
         yaw = math.atan2(
             2.0 * (q.w * q.z + q.x * q.y),
             1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw)):
+        stamp = msg.header.stamp
+        stamp_s = float(stamp.sec) + float(stamp.nanosec) * 1e-9
+        if not (math.isfinite(x) and math.isfinite(y)
+                and math.isfinite(yaw) and math.isfinite(stamp_s)):
             return
         if self._odom_pose is None:
             self._odom_pose = (x, y, yaw)
-            self._odom_pose_time = now
+            self._odom_pose_stamp = stamp_s
             return
         px, py, pyaw = self._odom_pose
         if (abs(x - px) <= 1e-7 and abs(y - py) <= 1e-7
                 and abs(wrap_pi(yaw - pyaw)) <= 1e-7):
-            still = ((now - self._odom_pose_time).nanoseconds * 1e-9
-                     if self._odom_pose_time is not None else 0.0)
-            if still > 0.12:
+            if (self._odom_pose_stamp is not None
+                    and stamp_s - self._odom_pose_stamp > 0.12):
                 self._odom_velocity = (0.0, 0.0, 0.0)
             return
-        age = ((now - self._odom_pose_time).nanoseconds * 1e-9
-               if self._odom_pose_time is not None else 0.0)
+        age = (stamp_s - self._odom_pose_stamp
+               if self._odom_pose_stamp is not None else 0.0)
         if 1e-3 <= age <= 1.0:
             inst = body_velocity_from_poses(
                 self._odom_pose, (x, y, yaw), age)
-            alpha = 0.5
+            inst = (max(-0.5, min(0.5, inst[0])),
+                    max(-0.5, min(0.5, inst[1])),
+                    max(-2.0, min(2.0, inst[2])))
+            alpha = 0.35
             self._odom_velocity = tuple(
                 (1.0 - alpha) * self._odom_velocity[i] + alpha * inst[i]
                 for i in range(3))
         self._odom_pose = (x, y, yaw)
-        self._odom_pose_time = now
+        self._odom_pose_stamp = stamp_s
 
     def _active_brake_target(self, now):
-        """Return the odom-feedback brake body twist for a zero command."""
-        if self._odom_msg_time is None:
+        """Return the odom-feedback linear brake twist for a zero command.
+
+        Only the linear axes are braked: a zero-command coast is a translational
+        creep and correcting a noisy yaw-rate estimate at rest was found to spin
+        and topple the tall base (full-tier run 52724467392).  The command is
+        delayed until the zero target has persisted briefly so a transient
+        zero tick in an active navigation goal is not braked against.
+        """
+        if self._odom_msg_time is None or self._zero_since is None:
             self._braking = False
             return (0.0, 0.0, 0.0)
         age = (now - self._odom_msg_time).nanoseconds * 1e-9
@@ -462,8 +475,20 @@ class OmniBaseController(Node):
                 self.get_logger().info('active base brake released: odom stale')
             self._braking = False
             return (0.0, 0.0, 0.0)
+        zero_age = (now - self._zero_since).nanoseconds * 1e-9
+        if zero_age < 0.08:
+            self._braking = False
+            return (0.0, 0.0, 0.0)
         target, engaged = brake_twist(
-            self._odom_velocity, engaged=self._braking)
+            (self._odom_velocity[0], self._odom_velocity[1], 0.0),
+            gain=DEFAULT_BRAKE_GAIN,
+            max_linear=DEFAULT_BRAKE_MAX_LINEAR,
+            max_angular=0.0,
+            enter_linear=DEFAULT_BRAKE_ENTER_LINEAR,
+            exit_linear=DEFAULT_BRAKE_EXIT_LINEAR,
+            enter_angular=math.inf,
+            exit_angular=math.inf,
+            engaged=self._braking)
         if engaged and not self._braking:
             self.get_logger().info(
                 'active base brake engaged: odom v=(%.3f, %.3f, %.3f)'
@@ -500,8 +525,11 @@ class OmniBaseController(Node):
             target = (0.0, 0.0, 0.0)
 
         if all(abs(v) <= 1e-9 for v in target):
+            if self._zero_since is None:
+                self._zero_since = now
             target = self._active_brake_target(now)
         else:
+            self._zero_since = None
             self._braking = False
         self._cur = ramp_velocity(
             self._cur, target, self._max_accel, self._max_angular_accel,
