@@ -599,10 +599,17 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
         f'up_z0={captured["nav_up_z0"]:.3f}, '
         f'obs=({captured["obs_x"]:.3f},{captured["obs_y"]:.3f}), '
         f'tf=({captured["tf_x"]:.3f},{captured["tf_y"]:.3f}), '
+        f'ret=({captured["nav_ret_x"]:.3f},{captured["nav_ret_y"]:.3f}) '
+        f'post_move={captured["post_nav_move"]:.3f} '
         f'odom=({captured["odom_start"][0]:.3f},{captured["odom_start"][1]:.3f})'
         f'->({captured["odom_end"][0]:.3f},{captured["odom_end"][1]:.3f}) '
         f'delta={captured["odom_delta"]:.3f}, '
-        f'nav_elapsed={captured["nav_elapsed"]:.2f}s)\n'
+        f'nav_elapsed={captured["nav_elapsed"]:.2f}s '
+        f'settle={captured["settle_elapsed"]:.2f}s; '
+        f'cmd_vel={captured["cmd_after"]}; '
+        f'wheel_cmd={captured["wheels_after"]}; '
+        f'wheel_vel={captured["wheel_vel_final"]}; '
+        f'body_final={captured["body_final"]})\n'
         f'{_nav_log_tail(h.output)}')
     # Base ended at the named location (catches overshoot/runaway):
     nav_target_err = math.hypot(

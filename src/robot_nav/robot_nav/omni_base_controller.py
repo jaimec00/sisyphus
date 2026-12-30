@@ -211,6 +211,12 @@ DEFAULT_MAX_ANGULAR_ACCEL = DEFAULT_MAX_ACCEL / BASE_RADIUS
 DEFAULT_BRAKE_GAIN = 0.5
 DEFAULT_BRAKE_MAX_LINEAR = 0.15
 DEFAULT_BRAKE_MAX_ANGULAR = 0.30
+#: Brake ramp acceleration (m/s^2): stay inside the provisional moving cap of
+#: docs/design/stability-envelope.md #186 (<= 0.5 m/s^2 when arms are not at
+#: both_zero; dynamic cells only verified to 1.0 m/s^2 and > 1.0 m/s^2 was
+#: explicitly not claimed).  A 4 m/s^2 stop with the post-place arm pose was
+#: measured toppling the base in full-tier runs 52729361283 / 52729409608.
+DEFAULT_BRAKE_MAX_ACCEL = 0.5
 DEFAULT_BRAKE_ENTER_LINEAR = 0.006
 DEFAULT_BRAKE_EXIT_LINEAR = 0.003
 DEFAULT_BRAKE_ENTER_ANGULAR = 0.015
@@ -524,16 +530,18 @@ class OmniBaseController(Node):
                     f'no cmd_vel for {age:.2f}s; zeroing the wheels')
             target = (0.0, 0.0, 0.0)
 
-        if all(abs(v) <= 1e-9 for v in target):
+        zero_target = all(abs(v) <= 1e-9 for v in target)
+        if zero_target:
             if self._zero_since is None:
                 self._zero_since = now
             target = self._active_brake_target(now)
         else:
             self._zero_since = None
             self._braking = False
+        accel = (min(self._max_accel, DEFAULT_BRAKE_MAX_ACCEL)
+                 if zero_target else self._max_accel)
         self._cur = ramp_velocity(
-            self._cur, target, self._max_accel, self._max_angular_accel,
-            self._dt)
+            self._cur, target, accel, self._max_angular_accel, self._dt)
         wheels = body_to_wheel(*self._cur)
 
         msg = Float64MultiArray()
