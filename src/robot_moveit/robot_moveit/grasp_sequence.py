@@ -308,11 +308,17 @@ LIFT_STEPS = (0.023, 0.023, 0.023)
 #: (5/10 mm gates caused carry_1 status=3 aborts), while measuring achieved
 #: pad height after each small step corrects shortfalls without chaining
 #: blind assumptions: target pad height = origin + LIFT_TARGET_RISE_M, stop
-#: within LIFT_STOP_TOL_M (0.07 - 0.012 = 0.058 m minimum pad rise vs 0.03 m
+#: within LIFT_STOP_TOL_M (0.075 - 0.004 = 0.071 m minimum pad rise vs 0.03 m
 #: acceptance floor), bounded by LIFT_MAX_LEGS and LIFT_STALL_LEGS stalls.
-LIFT_TARGET_RISE_M = 0.07
+#: The earlier 0.07 target / 0.012 stop tolerance allowed lifts as low as
+#: 0.058 m; full-tier run 52734101926 then reached the carry aim at object
+#: rise only 0.055 m and fixture displacement 0.0979 m (2 mm short) right as
+#: the carried remote reached the arm's -x self-clearance limit near x=0.178.
+#: Raising the achieved lift to >= 0.071 m adds the needed fixture-referenced
+#: 3D margin (without moving the acceptance bounds) and stops carry earlier.
+LIFT_TARGET_RISE_M = 0.075
 LIFT_LEG_STEP_M = 0.012
-LIFT_STOP_TOL_M = 0.012
+LIFT_STOP_TOL_M = 0.004
 LIFT_MAX_LEGS = 16
 LIFT_STALL_LEGS = 2
 LIFT_MIN_LEG_PROGRESS_M = 0.002

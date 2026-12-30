@@ -217,10 +217,14 @@ DEFAULT_BRAKE_MAX_ANGULAR = 0.30
 #: explicitly not claimed).  A 4 m/s^2 stop with the post-place arm pose was
 #: measured toppling the base in full-tier runs 52729361283 / 52729409608.
 DEFAULT_BRAKE_MAX_ACCEL = 0.5
+#: Angular brake ramp acceleration (rad/s^2): inside the 2.0 rad/s^2 yaw
+#: transient cell verified in the same stability envelope (#186), so a residual
+#: arrival yaw rate is arrested without tipping the tall base.
+DEFAULT_BRAKE_MAX_ANGULAR_ACCEL = 1.0
 DEFAULT_BRAKE_ENTER_LINEAR = 0.006
 DEFAULT_BRAKE_EXIT_LINEAR = 0.003
-DEFAULT_BRAKE_ENTER_ANGULAR = 0.015
-DEFAULT_BRAKE_EXIT_ANGULAR = 0.006
+DEFAULT_BRAKE_ENTER_ANGULAR = 0.010
+DEFAULT_BRAKE_EXIT_ANGULAR = 0.004
 DEFAULT_ODOM_STALE_S = 0.5
 
 
@@ -464,13 +468,13 @@ class OmniBaseController(Node):
         self._odom_pose_stamp = stamp_s
 
     def _active_brake_target(self, now):
-        """Return the odom-feedback linear brake twist for a zero command.
+        """Return the odom-feedback brake body twist for a zero command.
 
-        Only the linear axes are braked: a zero-command coast is a translational
-        creep and correcting a noisy yaw-rate estimate at rest was found to spin
-        and topple the tall base (full-tier run 52724467392).  The command is
-        delayed until the zero target has persisted briefly so a transient
-        zero tick in an active navigation goal is not braked against.
+        Both linear and angular residual velocities are arrested from the
+        stamped-pose velocity estimate; the rotation is ramped at the gentler
+        ``DEFAULT_BRAKE_MAX_ANGULAR_ACCEL`` (inside the certified yaw envelope)
+        and the command is delayed until the zero target persisted briefly so
+        a transient zero tick inside a navigation goal is not braked against.
         """
         if self._odom_msg_time is None or self._zero_since is None:
             self._braking = False
@@ -486,14 +490,14 @@ class OmniBaseController(Node):
             self._braking = False
             return (0.0, 0.0, 0.0)
         target, engaged = brake_twist(
-            (self._odom_velocity[0], self._odom_velocity[1], 0.0),
+            self._odom_velocity,
             gain=DEFAULT_BRAKE_GAIN,
             max_linear=DEFAULT_BRAKE_MAX_LINEAR,
-            max_angular=0.0,
+            max_angular=DEFAULT_BRAKE_MAX_ANGULAR,
             enter_linear=DEFAULT_BRAKE_ENTER_LINEAR,
             exit_linear=DEFAULT_BRAKE_EXIT_LINEAR,
-            enter_angular=math.inf,
-            exit_angular=math.inf,
+            enter_angular=DEFAULT_BRAKE_ENTER_ANGULAR,
+            exit_angular=DEFAULT_BRAKE_EXIT_ANGULAR,
             engaged=self._braking)
         if engaged and not self._braking:
             self.get_logger().info(
@@ -540,8 +544,11 @@ class OmniBaseController(Node):
             self._braking = False
         accel = (min(self._max_accel, DEFAULT_BRAKE_MAX_ACCEL)
                  if zero_target else self._max_accel)
+        angular_accel = (
+            min(self._max_angular_accel, DEFAULT_BRAKE_MAX_ANGULAR_ACCEL)
+            if zero_target else self._max_angular_accel)
         self._cur = ramp_velocity(
-            self._cur, target, accel, self._max_angular_accel, self._dt)
+            self._cur, target, accel, angular_accel, self._dt)
         wheels = body_to_wheel(*self._cur)
 
         msg = Float64MultiArray()
