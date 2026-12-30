@@ -307,8 +307,12 @@ class OmniBaseController(Node):
 
     def _on_cmd_vel(self, msg: Twist) -> None:
         """Record the incoming Twist as the ramp *target* and remember the time."""
+        was_zero = all(abs(v) <= 1e-9 for v in self._target)
         self._target = (msg.linear.x, msg.linear.y, msg.angular.z)
         self._last_cmd_time = self.get_clock().now()
+        is_zero = all(abs(v) <= 1e-9 for v in self._target)
+        if is_zero and not was_zero:
+            self.get_logger().info('cmd_vel zero received; stopping base')
         if self._zeroed:
             self._zeroed = False
             self.get_logger().info('cmd_vel received; base control engaged')

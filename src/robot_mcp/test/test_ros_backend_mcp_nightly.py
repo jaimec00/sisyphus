@@ -18,6 +18,7 @@ Never skips on missing sim packages (`anti-skip` guard): nightly CI builds the
 stack, so absence is a real failure with launch log tail.
 """
 
+from collections import deque
 import json
 import math
 import os
@@ -76,9 +77,24 @@ def _nav_log_tail(output, max_chars=4000):
               'controller_server', 'planner_server', 'bt_navigator',
               'velocity_smoother', 'collision_monitor', 'world_query',
               'lifecycle_manager')
-    lines = [line for line in output.splitlines()
+    lines_in = output.splitlines() if isinstance(output, str) else output
+    lines = [line for line in lines_in
              if any(token in line for token in tokens)]
     return '\n'.join(lines[-60:])[-max_chars:]
+
+
+def _cmd_summary(log, since_t):
+    """Return a compact summary of command messages received after ``since_t``."""
+    entries = [(t, vals) for t, vals in log if t >= since_t]
+    if not entries:
+        return 'none'
+    nonzero = sum(
+        1 for _t, vals in entries if any(abs(v) > 1e-6 for v in vals))
+    max_abs = max(max(abs(v) for v in vals) for _t, vals in entries)
+    last = entries[-1][1]
+    last_text = ','.join('%.3f' % v for v in last)
+    return (f'n={len(entries)} nonzero={nonzero} max_abs={max_abs:.3f} '
+            f'last=({last_text})')
 
 
 def _fixture_path():
@@ -201,6 +217,31 @@ class _StackHarness:
         from nav_msgs.msg import Odometry
         self.node.create_subscription(
             Odometry, '/odom', self._on_odom, 50)
+        from geometry_msgs.msg import Twist
+        from std_msgs.msg import Float64MultiArray
+        self.cmd_vel_log = deque(maxlen=4000)
+        self.cmd_vel_smoothed_log = deque(maxlen=4000)
+        self.cmd_vel_nav_log = deque(maxlen=4000)
+        self.wheel_cmd_log = deque(maxlen=4000)
+
+        def _twist_cb(log):
+            def _cb(msg):
+                log.append((time.monotonic(), (
+                    float(msg.linear.x), float(msg.linear.y),
+                    float(msg.angular.z))))
+            return _cb
+
+        for topic, log in (
+                ('/cmd_vel', self.cmd_vel_log),
+                ('/cmd_vel_smoothed', self.cmd_vel_smoothed_log),
+                ('/cmd_vel_nav', self.cmd_vel_nav_log)):
+            self.node.create_subscription(
+                Twist, topic, _twist_cb(log), 100)
+        self.node.create_subscription(
+            Float64MultiArray, '/base_velocity_controller/commands',
+            lambda msg: self.wheel_cmd_log.append(
+                (time.monotonic(), tuple(float(v) for v in msg.data))),
+            100)
         return self
 
     def _on_odom(self, msg):
@@ -428,16 +469,30 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
                 nav_t0 = time.monotonic()
                 nav_res = await client.call_tool(
                     'navigate_to', {'location': NAV_LOCATION_NAME})
-                captured['nav_elapsed'] = time.monotonic() - nav_t0
+                nav_ret_t = time.monotonic()
+                captured['nav_elapsed'] = nav_ret_t - nav_t0
+                captured['nav_ret_t'] = nav_ret_t
                 nav_body = payload(nav_res)
                 assert nav_body['status'] == 'ok', (
-                    f'{nav_body}\n{_nav_log_tail(h.logs())}')
+                    f'{nav_body}\n{_nav_log_tail(h.output)}')
+                try:
+                    st_ret = buf.lookup_transform('map', 'base_link', Time())
+                    captured['nav_ret_x'] = float(
+                        st_ret.transform.translation.x)
+                    captured['nav_ret_y'] = float(
+                        st_ret.transform.translation.y)
+                except Exception as exc:  # noqa: BLE001 - diagnostic only
+                    captured['nav_ret_x'] = float('nan')
+                    captured['nav_ret_y'] = float('nan')
+                    captured['nav_ret_err'] = str(exc)
+                captured['odom_ret'] = h.odom_latest
 
                 # Let base ramp down and settle before comparing observations,
                 # measured in SIM time on fresh transform stamps (not wall
                 # iterations that can re-read one cached async ground_truth
                 # transform while a GetBodyState response is still pending).
-                settle_deadline = time.monotonic() + 20.0
+                settle_t0 = time.monotonic()
+                settle_deadline = settle_t0 + 20.0
                 last_stamp = None
                 win_xy = None
                 win_stamp = None
@@ -461,6 +516,7 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
                     elif (stamp_s - float(win_stamp)) >= 1.5:
                         break  # <3 mm motion across >=1.5 s of fresh sim stamps
 
+                captured['settle_elapsed'] = time.monotonic() - settle_t0
                 # Read MCP get_observation and live TF back-to-back from the
                 # SAME warm buffer before any GetWorld service wait or sleep
                 # (run 52583976633 had 5.1 cm discrepancy caused by reading TF
@@ -489,6 +545,17 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
                     odom_end[0] - odom_start[0], odom_end[1] - odom_start[1])
                 captured['dx'] = float(ap['x']) - bx0
                 captured['dy'] = float(ap['y']) - by0
+                captured['post_nav_move'] = math.hypot(
+                    captured['obs_x'] - captured['nav_ret_x'],
+                    captured['obs_y'] - captured['nav_ret_y'])
+                captured['cmd_after'] = _cmd_summary(
+                    h.cmd_vel_log, nav_ret_t)
+                captured['smoothed_after'] = _cmd_summary(
+                    h.cmd_vel_smoothed_log, nav_ret_t)
+                captured['nav_after'] = _cmd_summary(
+                    h.cmd_vel_nav_log, nav_ret_t)
+                captured['wheels_after'] = _cmd_summary(
+                    h.wheel_cmd_log, nav_ret_t)
             finally:
                 del listener
 
@@ -507,7 +574,7 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
         f'base not upright before nav after pick_and_place '
         f'(nav_up_z0={captured["nav_up_z0"]:.3f}, '
         f'nav0=({captured["nav_x0"]:.3f},{captured["nav_y0"]:.3f}))\n'
-        f'{_nav_log_tail(h.logs())}')
+        f'{_nav_log_tail(h.output)}')
     # Real non-teleport base motion verified on /odom change and displacement:
     assert captured['odom_delta'] > MIN_NAV_DISPLACEMENT_M, (
         f'/odom displacement {captured["odom_delta"]:.3f} m below '
@@ -525,7 +592,7 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
         f'->({captured["odom_end"][0]:.3f},{captured["odom_end"][1]:.3f}) '
         f'delta={captured["odom_delta"]:.3f}, '
         f'nav_elapsed={captured["nav_elapsed"]:.2f}s)\n'
-        f'{_nav_log_tail(h.logs())}')
+        f'{_nav_log_tail(h.output)}')
     # Base ended at the named location (catches overshoot/runaway):
     nav_target_err = math.hypot(
         captured['obs_x'] - NAV_LOCATION_POS[0],
@@ -535,7 +602,15 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
         f'{NAV_LOCATION_POS} (limit {MAX_NAV_TARGET_ERROR_M:.2f} m); '
         f'obs=({captured["obs_x"]:.3f},{captured["obs_y"]:.3f}), '
         f'nav0=({captured["nav_x0"]:.3f},{captured["nav_y0"]:.3f}), '
-        f'nav_elapsed={captured["nav_elapsed"]:.2f}s')
+        f'ret=({captured["nav_ret_x"]:.3f},{captured["nav_ret_y"]:.3f}) '
+        f'post_move={captured["post_nav_move"]:.3f} '
+        f'nav_elapsed={captured["nav_elapsed"]:.2f}s '
+        f'settle={captured["settle_elapsed"]:.2f}s; '
+        f'cmd_vel={captured["cmd_after"]}; '
+        f'cmd_vel_smoothed={captured["smoothed_after"]}; '
+        f'cmd_vel_nav={captured["nav_after"]}; '
+        f'wheel_cmd={captured["wheels_after"]}\n'
+        f'{_nav_log_tail(h.output)}')
     captured['nav_target_err'] = nav_target_err
     # Independent live TF check captured back-to-back with get_observation from
     # the same warm buffer (stored in captured; no delayed re-query after
