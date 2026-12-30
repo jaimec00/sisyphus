@@ -358,8 +358,8 @@ def test_grasp_holds_through_lift_and_carry(observation):
 
     assert displacement >= MIN_OBJECT_DISPLACEMENT_M, (
         'the object only moved %.4f m from its fixture pose (need >= %.2f m); '
-        'it was left behind rather than carried'
-        % (displacement, MIN_OBJECT_DISPLACEMENT_M))
+        'it was left behind rather than carried\n%s'
+        % (displacement, MIN_OBJECT_DISPLACEMENT_M, _stage_report(result)))
     assert carried[0][2] > fixture_z + 0.03, (
         'the object is back at its resting height (z=%.4f vs fixture %.4f): it '
         'was dropped through the lift' % (carried[0][2], fixture_z))

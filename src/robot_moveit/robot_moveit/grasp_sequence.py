@@ -380,12 +380,14 @@ CARRY_STALL_LEGS = 3
 CARRY_IK_CEILING_STALL_LEGS = 2
 #: Pure -x step cap (m) for a carry leg retrying after a local IK ceiling miss.
 CARRY_IK_RETRY_STEP_M = 0.016
-#: Internal carry 3D-displacement aim (m) — 1 mm above MIN_PART_DISPLACEMENT_M
-#: (0.10 m floor NEVER lowered; GetBodyState precision <0.1 mm so +1 mm is >10x
-#: noise, while stopping BEFORE wall-pocket grinding slips the part — run
-#: 52607508359 pushed past 0.1018 m toward 0.108 m aim and sheared eef drift
-#: from ~7 mm to 30.9 mm vs 25 mm limit).
-CARRY_DISP_AIM_M = 0.101
+#: Internal carry 3D-displacement aim (m) — 6 mm above MIN_PART_DISPLACEMENT_M
+#: (0.10 m floor NEVER lowered). The acceptance floor is checked both from the
+#: after-close pose (sequencer verdict) and independently from the fixture pose
+#: (test): close/align can shift the part ~1-2 mm, so a 1 mm aim margin landed
+#: at 0.0997 m fixture displacement on PR #253 run 52678686005. 6 mm covers
+#: that offset while the saturation stop (after_disp >= 0.10 and -x progress
+#: < 0.008 m) and the first ceiling NO_IK stop still prevent wall-pocket grind.
+CARRY_DISP_AIM_M = 0.106
 #: Unique cartesian_goal NO_IK_SOLUTION message fragment for local reach ceiling.
 NO_IK_SOLUTION_MSG_FRAGMENT = 'no arm configuration puts the gripper within'
 #: If the measured object height falls back to within ``0.015 m`` of its

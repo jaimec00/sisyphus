@@ -247,6 +247,13 @@ def _spawner(*names, params_file=None):
     # controller-free PR8b bringup never hit it because it starts 3 spawners
     # against an idle sim.)
     arguments += ['--controller-manager-timeout', '120.0']
+    # Per-call budgets: spawner defaults are service-call 10 s / switch 5 s.
+    # Under full-tier CPU load the embedded CM can exceed those while loading
+    # and activating the five controllers, making the spawner exit 1 and leave
+    # later controllers (e.g. arm_gripper_position_controller) unloaded
+    # forever (run 52682362587: controller never became active in 120 s).
+    arguments += ['--service-call-timeout', '60.0',
+                  '--switch-timeout', '60.0']
     return Node(
         package='controller_manager',
         executable='spawner',

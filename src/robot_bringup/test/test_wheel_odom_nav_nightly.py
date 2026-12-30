@@ -11,13 +11,13 @@ Launches `robot_bringup/mujoco.launch.py` with `localization:=wheel_odom` and
 omniwheel `DeadReckoner` — **never reading sim ground-truth body pose**;
 `ground_truth_odom` proven absent from the ROS graph below).
 
-Drives the public `/navigate_to_location` action to `'kitchen'` and checks:
-1. action `success` and world store `start_location == 'kitchen'` (semantic contract);
+Drives the public `/navigate_to_location` action to `nav_hall` and checks:
+1. action `success` and world store `start_location == 'nav_hall'` (semantic contract);
 2. localization belief (`/odom` pose, and `map -> base_link` TF within tolerance
    of it) vs **verifier-only** ground truth (`GetBodyState('base_link')` read
    solely by this test — never published to the robot) stays within the explicit
    pre-registered wheel-slip uncertainty budget below;
-3. ground-truth base physically translated toward kitchen (never passing on a
+3. ground-truth base physically translated toward nav_hall (never passing on a
    stalled base whose wheels merely spun).
 
 Budgets are explicit constants (never silently loosened). Run with
@@ -33,6 +33,7 @@ import time
 
 import pytest
 from robot_nav_interfaces.action import NavigateToLocation
+from robot_world import WorldDocument
 from robot_world.storage import default_seed_document, document_text
 from robot_world_ros_interfaces.srv import GetWorld
 
@@ -54,7 +55,7 @@ NAV_WALL_TIMEOUT_S = 300.0
 MAX_LOCALIZATION_XY_ERROR_M = 0.60
 MAX_LOCALIZATION_YAW_ERROR_RAD = math.radians(35.0)
 
-#: Ground-truth minimum physical forward displacement toward kitchen (m):
+#: Ground-truth minimum physical forward displacement toward nav_hall (m):
 #: proves the base itself drove, not merely wheel encoders believing so.
 MIN_GROUND_TRUTH_DX_M = 0.80
 
@@ -62,6 +63,28 @@ MIN_GROUND_TRUTH_DX_M = 0.80
 MAX_TOPIC_TF_DIFF_M = 0.10
 
 STATUS_SUCCEEDED = 4
+
+#: Open-corridor named location added to the test world copy (same safe spot
+#: used by the MCP ROS acceptance test). At (1.2, 0.0) there are no overhead
+#: support slabs; driving to default 'kitchen' (2.0, 0.0) lets semantic_nav's
+#: goal neighbourhood (|y| up to ~0.3) bring the base/mast near the derived
+#: floating slab under mug_1 (y[0.36,0.60], z[1.0,1.1]), which physically
+#: deflects the base ~45 deg (measured main nightly 52674966651: zero
+#: /joint_states gaps, zero re-anchors, ground-truth yaw jumped 4.2 -> 47 deg
+#: while odom yaw stayed ~0.4 deg). Acceptance budgets below are unchanged.
+TARGET_LOCATION = 'nav_hall'
+TARGET_POSITION = (1.2, 0.0)
+
+
+def _test_world_text():
+    """Return the seed world text plus open-corridor ``nav_hall`` location."""
+    doc = default_seed_document().to_dict()
+    nx, ny = TARGET_POSITION
+    doc['locations'][TARGET_LOCATION] = {
+        'position': {'x': nx, 'y': ny, 'z': 0.0},
+        'orientation': {'x': 0.0, 'y': 0.0, 'z': 0.0, 'w': 1.0},
+    }
+    return document_text(WorldDocument.from_dict(doc))
 
 
 def _yaw_from_quat(q) -> float:
@@ -145,7 +168,7 @@ class _WheelNavStack:
 
         os.makedirs(os.path.join(os.path.expanduser('~'), '.ros'), exist_ok=True)
         with open(self.world_path, 'w', encoding='utf-8') as handle:
-            handle.write(document_text(default_seed_document()))
+            handle.write(_test_world_text())
 
         env = dict(os.environ, ROS_DOMAIN_ID=self.domain_id,
                    PYTHONUNBUFFERED='1', FASTDDS_BUILTIN_TRANSPORTS='UDPv4')
@@ -310,9 +333,9 @@ def test_navigate_to_location_under_wheel_odometry_non_ground_truth():
 
         h.wait_until(h._world_client.service_is_ready, 'GetWorld service', 60.0)
         doc0 = h.read_world()
-        assert 'kitchen' in doc0.locations
-        tx = float(doc0.locations['kitchen'].position.x)
-        ty = float(doc0.locations['kitchen'].position.y)
+        assert TARGET_LOCATION in doc0.locations
+        tx = float(doc0.locations[TARGET_LOCATION].position.x)
+        ty = float(doc0.locations[TARGET_LOCATION].position.y)
 
         h.wait_until(lambda: h.odom_latest is not None and h.joint_msgs >= 5,
                      'wheel odom /odom stream and /joint_states', 60.0)
@@ -359,7 +382,7 @@ def test_navigate_to_location_under_wheel_odometry_non_ground_truth():
             t0_drive = time.monotonic()
 
             goal = NavigateToLocation.Goal()
-            goal.location = 'kitchen'
+            goal.location = TARGET_LOCATION
             send_fut = client.send_goal_async(goal)
             h.wait_until(lambda: send_fut.done(), 'NavigateToLocation goal handle', 60.0)
             gh = send_fut.result()
@@ -400,12 +423,13 @@ def test_navigate_to_location_under_wheel_odometry_non_ground_truth():
             h.spin_for(1.0)
 
             assert wrapped.status == STATUS_SUCCEEDED and res.success, (
-                f"NavigateToLocation('kitchen') failed on wheel_odom: status={wrapped.status} "
-                f'success={res.success} error={res.error!r}\n{h.logs()[-3000:]}')
+                f'NavigateToLocation({TARGET_LOCATION!r}) failed on wheel_odom: '
+                f'status={wrapped.status} success={res.success} '
+                f'error={res.error!r}\n{h.logs()[-3000:]}')
 
             doc_after = h.read_world()
-            assert doc_after.start_location == 'kitchen', (
-                f'world start_location {doc_after.start_location!r} != kitchen')
+            assert doc_after.start_location == TARGET_LOCATION, (
+                f'world start_location {doc_after.start_location!r} != {TARGET_LOCATION}')
 
             # Measure localization error against verifier-only ground truth.
             h.spin_for(0.5)
