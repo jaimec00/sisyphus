@@ -475,10 +475,15 @@ CLOSE_TRACK_ERROR_RAD = 0.006
 #: retried with one clean reopen + walk-in.
 CLOSE_OVERTRAVEL_RAD = 0.05
 
-#: Actual jaw closing further than ``contact + CLOSE_SLIP_ESCAPE_RAD`` during
-#: the press means the part tilted/escaped past the pads (2.4 mm geometric).
-#: Only then does ``close_on_object`` reopen and walk in for one clean retry.
-CLOSE_SLIP_ESCAPE_RAD = 0.012
+#: Actual jaw closing further than ``contact + CLOSE_SLIP_ESCAPE_RAD`` means
+#: the part tilted/escaped past the pads (~3.5 mm geometric). Only then does
+#: ``close_on_object`` reopen and walk in for one clean retry, and lift slip
+#: checks treat jaw closure as a slip signal. Close-press squeeze-out outlier
+#: 52613385022 measured +0.0267 rad; healthy close +0.0009 rad. Raised from
+#: 0.012 to 0.018 after main nightly 52699586474 misclassified benign lift jaw
+#: compliance (+0.0130 rad with zero relative object-pad slip) as a slip,
+#: aborting a healthy lift early and leaving carry rise 0.0294 m (<0.03).
+CLOSE_SLIP_ESCAPE_RAD = 0.018
 
 #: Never command the jaw further closed than this. ``_jaw_gap`` at -0.025 rad
 #: is ~0.0088 m (M27: the M20 pad rotation is cleared by moving the pads 4 mm
@@ -1759,8 +1764,8 @@ class GraspSequencer:
             return True
         return False
 
-    def _lift_slip_recoverable(self, result):
-        """Return True if the part is upright and still near its grasp pose."""
+    def _lift_slip_recoverable(self, result, lift_origin=None):
+        """Return True if the part is upright and still held near its grasp pose."""
         if result.object_pose_after_close is None:
             return True
         try:
@@ -1775,13 +1780,22 @@ class GraspSequencer:
             self._log('lift slip: part dropped %.4f m below grasp height; '
                       'skipping standing re-grasp retry' % (-dz))
             return False
-        dx = float(pos1[0]) - float(pos0[0])
-        dy = float(pos1[1]) - float(pos0[1])
-        xy_shift = math.hypot(dx, dy)
-        if xy_shift > LIFT_SLIP_XY_LIMIT_M:
-            self._log('lift slip: part shifted %.4f m in xy from grasp pose; '
-                      'skipping standing re-grasp retry' % xy_shift)
-            return False
+        if lift_origin is not None:
+            try:
+                pad = self.pad_midpoint_world()
+            except SequenceError:
+                pad = None
+            if pad is not None:
+                rel0_x = float(pos0[0]) - float(lift_origin[0])
+                rel0_y = float(pos0[1]) - float(lift_origin[1])
+                rel1_x = float(pos1[0]) - float(pad[0])
+                rel1_y = float(pos1[1]) - float(pad[1])
+                xy_shift = math.hypot(rel1_x - rel0_x, rel1_y - rel0_y)
+                if xy_shift > LIFT_SLIP_XY_LIMIT_M:
+                    self._log('lift slip: part shifted %.4f m relative to pads '
+                              'in xy; skipping standing re-grasp retry'
+                              % xy_shift)
+                    return False
         dot = abs(sum(float(quat0[i]) * float(quat1[i])
                       for i in range(4)))
         tilt_deg = math.degrees(2.0 * math.acos(min(1.0, dot)))
@@ -1899,7 +1913,7 @@ class GraspSequencer:
         retries = 0
         while (retries < LIFT_SLIP_MAX_RETRIES
                and self._lift_slip_detected(result, lift_origin)):
-            if not self._lift_slip_recoverable(result):
+            if not self._lift_slip_recoverable(result, lift_origin):
                 self._log('lift slip: part fell flat on support (drop > %.3f '
                           'm); skipping standing re-grasp retry'
                           % LIFT_FALLEN_DROP_M)
