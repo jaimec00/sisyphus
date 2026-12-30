@@ -308,17 +308,15 @@ LIFT_STEPS = (0.023, 0.023, 0.023)
 #: (5/10 mm gates caused carry_1 status=3 aborts), while measuring achieved
 #: pad height after each small step corrects shortfalls without chaining
 #: blind assumptions: target pad height = origin + LIFT_TARGET_RISE_M, stop
-#: within LIFT_STOP_TOL_M (0.075 - 0.004 = 0.071 m minimum pad rise vs 0.03 m
+#: within LIFT_STOP_TOL_M (0.07 - 0.012 = 0.058 m minimum pad rise vs 0.03 m
 #: acceptance floor), bounded by LIFT_MAX_LEGS and LIFT_STALL_LEGS stalls.
-#: The earlier 0.07 target / 0.012 stop tolerance allowed lifts as low as
-#: 0.058 m; full-tier run 52734101926 then reached the carry aim at object
-#: rise only 0.055 m and fixture displacement 0.0979 m (2 mm short) right as
-#: the carried remote reached the arm's -x self-clearance limit near x=0.178.
-#: Raising the achieved lift to >= 0.071 m adds the needed fixture-referenced
-#: 3D margin (without moving the acceptance bounds) and stops carry earlier.
-LIFT_TARGET_RISE_M = 0.075
+#: Do not extend this target/tolerance: 8-leg lifts (run 52738796415) added
+#: extra time under load and slipped the part further in the pinch (jaw
+#: compliance reached +24 mrad, object-pad dz grew to -17 mm, carry drift
+#: 0.0278 m > 0.025 m).  The carry yaw-anchor ramp below is the clearance fix.
+LIFT_TARGET_RISE_M = 0.07
 LIFT_LEG_STEP_M = 0.012
-LIFT_STOP_TOL_M = 0.004
+LIFT_STOP_TOL_M = 0.012
 LIFT_MAX_LEGS = 16
 LIFT_STALL_LEGS = 2
 LIFT_MIN_LEG_PROGRESS_M = 0.002
@@ -409,6 +407,16 @@ CARRY_DISP_AIM_M = 0.106
 #: fixture-vs-sim start offsets (1-2 mm) can otherwise leave the independent
 #: fixture displacement just under 0.10 m.
 CARRY_START_DISP_AIM_M = 0.106
+#: Carry orientation-anchor yaw ramp, mirroring pick_and_place's proven
+#: placement carry: without it the fixed flat-jaw arm configuration meets the
+#: remote's back end against the right-arm links around object x ~= 0.178,
+#: where the part stops while the pads keep sliding (run 52734101926 fixture
+#: displacement 0.0979 m, run 52738796415 drift 0.0278 m > 0.025 limit).
+#: Rotating the hold anchor by -15 deg over the first 4 carry legs keeps the
+#: jaw plates horizontal (orientation cone <= 10 deg/leg) and lets the same
+#: arm carry to x ~= 0.15, giving the fixture-referenced floor real margin.
+CARRY_ANCHOR_YAW_RAD = math.radians(-15.0)
+CARRY_ANCHOR_YAW_RAMP_LEGS = 4
 #: Unique cartesian_goal NO_IK_SOLUTION message fragment for local reach ceiling.
 NO_IK_SOLUTION_MSG_FRAGMENT = 'no arm configuration puts the gripper within'
 #: If the measured object height falls back to within ``0.015 m`` of its
@@ -547,6 +555,18 @@ GRIP_ORIENTATION_HOLD_RAD = math.radians(10.0)  # 10 deg from anchor
 #: placing at fixed target (0.150, -0.2558) requires the PREFER-family measured
 #: lift seed branch (first-lift achieved joints), not this branch.
 GRIP_REFERENCE_JOINTS = (0.26, 1.025, 1.727, -0.527, -0.021)
+
+
+def yaw_rotated_anchor_joints(psi_rad, base_joints=GRIP_REFERENCE_JOINTS):
+    """Return ``base_joints`` with the orientation anchor yawed by ``psi_rad``.
+
+    Joint 0 rotates about world ``-z`` in base frame (vertical shoulder pan),
+    so shifting ``q0`` by ``-psi_rad`` rotates the held tool orientation by
+    exact ``rot_z(psi_rad)``, leaving jaw_z/axis quality unchanged.
+    """
+    q0 = float(base_joints[0]) - float(psi_rad)
+    return (q0,) + tuple(float(v) for v in base_joints[1:])
+
 
 #: How long the pinch settles before the arm moves (R2(b)).
 #: RULING M26 (a): 2.0 -> 0.3. The close walk ends with its own 0.12 s step
@@ -2429,7 +2449,9 @@ class GraspSequencer:
                   if result.object_pose_after_close is not None else start_obj)
         start_ref_pt = (tuple(float(v) for v in start_ref)
                         if start_ref is not None else ref_pt)
-        pad0_y = float(self.pad_midpoint_world()[1])
+        pad0 = self.pad_midpoint_world()
+        pad0_y = float(pad0[1])
+        hold_pad_z = float(pad0[2])
         slip_ref_y = float(start_obj[1]) - pad0_y
         history = []
         y_bias = 0.0
@@ -2474,7 +2496,7 @@ class GraspSequencer:
                 # (no lateral coupling) before declaring the carry ceiling.
                 delta_x = -min(CARRY_IK_RETRY_STEP_M, max(0.004, ex_rem))
                 goal = (float(cur_p[0]) + delta_x,
-                        float(cur_p[1]), float(cur_p[2]))
+                        float(cur_p[1]), hold_pad_z)
             else:
                 delta_x = (-min(CARRY_LEG_STEP_M, max(0.004, ex_rem))
                            if ex_rem > 0.0
@@ -2484,8 +2506,14 @@ class GraspSequencer:
                              min(CARRY_Y_BIAS_MAX_M,
                                  y_bias + CARRY_Y_BIAS_GAIN * slip_y))
                 goal = (float(cur_p[0]) + delta_x,
-                        float(cur_p[1]) + y_bias, float(cur_p[2]))
-            staged = self._carry_leg_once(result, leg_seq, goal, delta_x)
+                        float(cur_p[1]) + y_bias, hold_pad_z)
+            frac = min(1.0, float(leg_seq + 1)
+                       / float(CARRY_ANCHOR_YAW_RAMP_LEGS))
+            leg_ref = yaw_rotated_anchor_joints(
+                CARRY_ANCHOR_YAW_RAD * frac)
+            staged = self._carry_leg_once(
+                result, leg_seq, goal, delta_x,
+                hold_ref_joints=leg_ref)
             if staged is None:
                 if (cur_disp >= MIN_PART_DISPLACEMENT_M
                         and (start_ref is None

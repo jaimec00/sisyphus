@@ -211,12 +211,12 @@ DEFAULT_MAX_ANGULAR_ACCEL = DEFAULT_MAX_ACCEL / BASE_RADIUS
 DEFAULT_BRAKE_GAIN = 0.5
 DEFAULT_BRAKE_MAX_LINEAR = 0.15
 DEFAULT_BRAKE_MAX_ANGULAR = 0.30
-#: Brake ramp acceleration (m/s^2): stay inside the provisional moving cap of
-#: docs/design/stability-envelope.md #186 (<= 0.5 m/s^2 when arms are not at
-#: both_zero; dynamic cells only verified to 1.0 m/s^2 and > 1.0 m/s^2 was
-#: explicitly not claimed).  A 4 m/s^2 stop with the post-place arm pose was
-#: measured toppling the base in full-tier runs 52729361283 / 52729409608.
-DEFAULT_BRAKE_MAX_ACCEL = 0.5
+#: Brake ramp acceleration (m/s^2): the -1.0 m/s^2 braking / reverse cell was
+#: verified upright at both column 0.3/1.2 m with arms both_reach and 0.25 kg
+#: payload in docs/design/stability-envelope.md #186; > 1.0 m/s^2 was not
+#: claimed, and a 4 m/s^2 stop with the post-place arm pose was measured
+#: toppling the base in full-tier runs 52729361283 / 52729409608.
+DEFAULT_BRAKE_MAX_ACCEL = 1.0
 #: Angular brake ramp acceleration (rad/s^2): inside the 2.0 rad/s^2 yaw
 #: transient cell verified in the same stability envelope (#186), so a residual
 #: arrival yaw rate is arrested without tipping the tall base.
