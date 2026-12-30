@@ -1658,6 +1658,8 @@ def test_lift_pads_stop_on_slip_breaks_after_first_lagging_leg():
     state = {'pad_z': 0.665, 'obj_z': 0.6527}
     seq.pad_midpoint_world = lambda: [0.253, -0.253, state['pad_z']]
     seq.object_world_point = lambda: [0.253, -0.253, state['obj_z']]
+    seq.contact_angle = -0.080
+    seq.jaw_angle = lambda: -0.078
 
     def _move(goal, **kwargs):
         state['pad_z'] = float(goal[2])
@@ -1723,3 +1725,61 @@ def test_lift_with_slip_retries_retries_until_recovered_and_skips_flat():
         result, (0.253, -0.253, 0.665), gs.GRASP_TARGET,
         on_reclose=lambda: seq._record_close_verdicts(result))
     assert calls == {'lift': 1, 'recover': 0, 'reclose': 0}, calls
+
+
+def test_lift_with_slip_retries_stage_names_stay_contiguous():
+    """Retry lift legs continue lift_N numbering so feedback has no gaps."""
+    from types import MethodType
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq._spin = lambda s: None
+    seq._trace = lambda label: None
+    seq._stage = MethodType(gs.GraspSequencer._stage, seq)
+    seq._lift_relative_slip = MethodType(
+        gs.GraspSequencer._lift_relative_slip, seq)
+    seq._lift_pads_by_height = MethodType(
+        gs.GraspSequencer._lift_pads_by_height, seq)
+    seq._lift_slip_detected = MethodType(
+        gs.GraspSequencer._lift_slip_detected, seq)
+    seq._lift_with_slip_retries = MethodType(
+        gs.GraspSequencer._lift_with_slip_retries, seq)
+    state = {'pad_z': 0.665, 'obj_z': 0.6527, 'lift_calls': 0, 'recover': 0}
+    seq.pad_midpoint_world = lambda: [0.253, -0.253, state['pad_z']]
+    seq.object_world_point = lambda: [0.253, -0.253, state['obj_z']]
+    seq.contact_angle = -0.080
+    seq.jaw_angle = lambda: -0.078
+    result = gs.GraspResult()
+    result.object_pose_after_close = (
+        (0.253, -0.253, 0.6527), (0.0, 0.0, 0.0, 1.0))
+
+    def _move(goal, **kwargs):
+        # First lift call: object lags (slip stops leg 0); afterwards track 1:1.
+        if state['lift_calls'] <= 1:
+            state['obj_z'] += 0.002
+        else:
+            state['obj_z'] += float(goal[2]) - state['pad_z']
+        state['pad_z'] = float(goal[2])
+
+    def _stage_wrap(result_, name, action):
+        if name.startswith('lift_') and name[5:].isdigit():
+            state['lift_calls'] += 1
+        return gs.GraspSequencer._stage(seq, result_, name, action)
+
+    seq._stage = _stage_wrap
+    seq._move_preserving_grip = _move
+
+    def _recover(result_, lift_origin, base_goal, **kwargs):
+        state['recover'] += 1
+        state['obj_z'] = 0.6527
+        state['pad_z'] = 0.665
+        return base_goal, lift_origin
+
+    seq._recover_lift_slip = _recover
+    seq._lift_with_slip_retries(
+        result, (0.253, -0.253, 0.665), gs.GRASP_TARGET)
+    assert state['recover'] == 1, state
+    lift_names = [n for n in (s[0] for s in result.stages)
+                  if n.startswith('lift_') and n[5:].isdigit()]
+    indices = [int(n[5:]) for n in lift_names]
+    assert indices == list(range(len(indices))), lift_names
+    assert len(indices) >= 2, lift_names
