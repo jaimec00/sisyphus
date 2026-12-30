@@ -164,6 +164,12 @@ def _launch_setup(context, *args, **kwargs):
         executable='move_group',
         name='move_group',
         output='screen',
+        # A C++ segmentation fault in the MoveIt stack must not leave the
+        # long-lived execution stack service-less for the rest of a full-tier
+        # test (a rare cartesian_goal segfault killed the node during align in
+        # run 52788703624 and every later call waited on a dead service).
+        respawn=True,
+        respawn_delay=2.0,
         parameters=[
             move_group_params,
             {'use_sim_time': use_sim_time},
@@ -211,6 +217,11 @@ def _launch_setup(context, *args, **kwargs):
         executable='cartesian_goal',
         name='cartesian_goal',
         output='screen',
+        # MoveItPy is C++ and can rarely segfault under full-tier load; respawn
+        # restores the cartesian_goal service instead of hanging every caller
+        # (run 52788703624: exit -11 during align).
+        respawn=True,
+        respawn_delay=2.0,
         parameters=[
             moveit_config.to_dict(),
             {'moveit_controller_manager':
