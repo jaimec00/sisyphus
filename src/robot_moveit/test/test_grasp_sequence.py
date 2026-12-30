@@ -1638,14 +1638,25 @@ def test_recover_lift_slip_lowers_opens_realigns_and_recloses():
 
 
 def test_lift_slip_recoverable_rejects_flat_fallen_part():
-    """Flat-fallen part (z drop > 8 mm) skips the standing regrasp retry."""
+    """Flat-fallen, shifted or tilted parts skip the standing regrasp retry."""
     seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
     result = gs.GraspResult()
     result.object_pose_after_close = (
         (0.253, -0.253, 0.6527), (0.0, 0.0, 0.0, 1.0))
-    seq.object_world_point = lambda: [0.253, -0.253, 0.637]  # flat rest
+    seq.object_world_pose = lambda: (
+        (0.253, -0.253, 0.637), (0.0, 0.0, 0.0, 1.0))  # flat rest
     assert seq._lift_slip_recoverable(result) is False
-    seq.object_world_point = lambda: [0.253, -0.253, 0.652]
+    seq.object_world_pose = lambda: (
+        (0.270, -0.253, 0.654), (0.0, 0.0, 0.0, 1.0))  # 17 mm xy shift
+    assert seq._lift_slip_recoverable(result) is False
+    qz = math.sin(math.radians(15.0))
+    qw = math.cos(math.radians(15.0))
+    seq.object_world_pose = lambda: (
+        (0.253, -0.253, 0.654), (0.0, 0.0, qz, qw))  # 30 deg tilt
+    assert seq._lift_slip_recoverable(result) is False
+    seq.object_world_pose = lambda: (
+        (0.253, -0.253, 0.712), (0.0, 0.0, 0.0, 1.0))  # held upright
     assert seq._lift_slip_recoverable(result) is True
 
 
@@ -1783,3 +1794,20 @@ def test_lift_with_slip_retries_stage_names_stay_contiguous():
     indices = [int(n[5:]) for n in lift_names]
     assert indices == list(range(len(indices))), lift_names
     assert len(indices) >= 2, lift_names
+
+
+def test_record_close_verdicts_handles_closed_on_air_without_raising():
+    """contact_angle=None + detected=False records a False verdict, no raise."""
+    seq = object.__new__(gs.GraspSequencer)
+    seq._log = lambda *a, **k: None
+    seq.contact_angle = None
+    seq.contact_detected = False
+    seq.pad_bearing = lambda geometry: (False, 'no bearing')
+    result = gs.GraspResult()
+    result.grip_geometry = 'geom'
+    seq._record_close_verdicts(result)
+    assert [s[0] for s in result.stages] == [
+        'jaws_stalled_on_part', 'pad_bearing']
+    assert result.stages[0][1] is False
+    assert 'closed on air' in result.stages[0][2]
+    assert result.pad_bearing == (False, 'no bearing')

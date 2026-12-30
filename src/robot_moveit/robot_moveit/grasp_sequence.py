@@ -311,9 +311,9 @@ LIFT_STEPS = (0.023, 0.023, 0.023)
 #: within LIFT_STOP_TOL_M (0.07 - 0.012 = 0.058 m minimum pad rise vs 0.03 m
 #: acceptance floor), bounded by LIFT_MAX_LEGS and LIFT_STALL_LEGS stalls.
 LIFT_TARGET_RISE_M = 0.07
-LIFT_LEG_STEP_M = 0.025
+LIFT_LEG_STEP_M = 0.012
 LIFT_STOP_TOL_M = 0.012
-LIFT_MAX_LEGS = 8
+LIFT_MAX_LEGS = 16
 LIFT_STALL_LEGS = 2
 LIFT_MIN_LEG_PROGRESS_M = 0.002
 #: Post-lift object rise (m) below which the grasp is treated as slipped-out
@@ -330,6 +330,12 @@ LIFT_SLIP_RELATIVE_LIMIT_M = 0.010
 LIFT_FALLEN_DROP_M = 0.008
 #: Bounded real-contact lift-slip recovery attempts.
 LIFT_SLIP_MAX_RETRIES = 2
+#: Recovery-only guards: a part shifted >12 mm in xy or tilted >15 deg from
+#: its after-close orientation has toppled/slid away from the standing grasp
+#: pose; the open/lower/re-align retry cannot re-grasp it and would only risk
+#: knocking it flat, so it is skipped and the run fails honestly.
+LIFT_SLIP_XY_LIMIT_M = 0.012
+LIFT_SLIP_MAX_TILT_DEG = math.radians(15.0)
 #: Five 25 mm legs (125 mm requested): four legs measured 75-91 mm of world x
 #: travel and left the acceptance's 0.10 m displacement (measured from the
 #: fixture) marginal at 0.089-0.098 m. The extra leg buys the margin. M25 tried
@@ -1752,15 +1758,36 @@ class GraspSequencer:
         return False
 
     def _lift_slip_recoverable(self, result):
-        """Return True unless the object fell flat on its support (drop > limit)."""
+        """Return True if the part is upright and still near its grasp pose."""
         if result.object_pose_after_close is None:
             return True
         try:
-            obj_z = float(self.object_world_point()[2])
+            pose = self.object_world_pose()
         except SequenceError:
             return True
-        z0 = float(result.object_pose_after_close[0][2])
-        return obj_z >= z0 - LIFT_FALLEN_DROP_M
+        pos0, quat0 = result.object_pose_after_close
+        pos1, quat1 = pose
+        z0 = float(pos0[2])
+        dz = float(pos1[2]) - z0
+        if dz < -LIFT_FALLEN_DROP_M:
+            self._log('lift slip: part dropped %.4f m below grasp height; '
+                      'skipping standing re-grasp retry' % (-dz))
+            return False
+        dx = float(pos1[0]) - float(pos0[0])
+        dy = float(pos1[1]) - float(pos0[1])
+        xy_shift = math.hypot(dx, dy)
+        if xy_shift > LIFT_SLIP_XY_LIMIT_M:
+            self._log('lift slip: part shifted %.4f m in xy from grasp pose; '
+                      'skipping standing re-grasp retry' % xy_shift)
+            return False
+        dot = abs(sum(float(quat0[i]) * float(quat1[i])
+                      for i in range(4)))
+        tilt_deg = math.degrees(2.0 * math.acos(min(1.0, dot)))
+        if tilt_deg > math.degrees(LIFT_SLIP_MAX_TILT_DEG):
+            self._log('lift slip: part tilted %.1f deg from grasp orientation; '
+                      'skipping standing re-grasp retry' % tilt_deg)
+            return False
+        return True
 
     def _recover_lift_slip(self, result, lift_origin, base_goal, *,
                            flat_jaw_anchor=True, prefix='lift_retry_'):
@@ -1834,9 +1861,9 @@ class GraspSequencer:
             result, 'jaws_stalled_on_part',
             lambda: (self.contact_angle, self.contact_detected),
             lambda value: (
-                value[1] is not None,
+                bool(value[1]) and value[0] is not None,
                 'jaw stalled at %.4f' % value[0]
-                if value[1] is not None else
+                if bool(value[1]) and value[0] is not None else
                 'the jaw reached the commanded angle without stalling -- '
                 'it closed on air'))
         result.pad_bearing = self._verdict(
@@ -2211,22 +2238,7 @@ class GraspSequencer:
             # every later "the part tracked the gripper" number would be about a
             # part lying on its support. Recorded as a verdict, not a stage, so
             # the run still produces the lift/carry evidence.
-            self._verdict(
-                result, 'jaws_stalled_on_part',
-                lambda: (self.contact_angle, self.contact_detected),
-                lambda value: (
-                    value[1] is not None,
-                    'jaw stalled at %.4f' % value[0]
-                    if value[1] is not None else
-                    'the jaw reached the commanded angle without stalling -- '
-                    'it closed on air'))
-            # Both plates have to be on the part *before* it is loaded: a close
-            # that rode over the top face presses nothing, and the lift then
-            # leaves the part on its support.
-            result.pad_bearing = self._verdict(
-                result, 'pad_bearing',
-                lambda: self.pad_bearing(result.grip_geometry),
-                lambda value: (value[0], _describe(value)))
+            self._record_close_verdicts(result)
             self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
             # The lift/carry offsets are measured from where the fingers
             # *actually are*, not from the alignment's returned goal point.
@@ -2742,7 +2754,13 @@ class GraspSequencer:
             result.stages.append((name, False, str(exc)))
             self._log('verdict %s: FAIL (could not measure: %s)' % (name, exc))
             return None
-        ok, detail = acceptable(value)
+        try:
+            ok, detail = acceptable(value)
+        except Exception as exc:  # noqa: BLE001 - a bad check must not crash
+            result.stages.append(
+                (name, False, 'verdict check failed: %s' % exc))
+            self._log('verdict %s: FAIL (check failed: %s)' % (name, exc))
+            return value
         result.stages.append((name, bool(ok), str(detail)))
         self._log('verdict %s: %s (%s)'
                   % (name, 'ok' if ok else 'FAIL', detail))
