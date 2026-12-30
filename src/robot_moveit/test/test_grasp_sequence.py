@@ -1098,6 +1098,78 @@ def test_cartesian_goal_param_writes_replay_static_constraints_after_respawn():
     assert [p.name for p in sent[-1].parameters] == ['refine_seed']
 
 
+def test_param_write_retries_once_after_goal_server_respawn():
+    """A cartesian_goal crash during SetParameters retries on the respawn."""
+    from types import SimpleNamespace
+
+    seq = object.__new__(gs.GraspSequencer)
+    seq._cartesian_static_params = None
+    seq._log = lambda *a, **k: None
+    waits = []
+    seq._wait_for_cartesian_goal_service = lambda timeout_s=120.0: waits.append(
+        timeout_s)
+    calls = {'n': 0}
+
+    class _FakeParamClient:
+        srv_name = '/cartesian_goal/set_parameters'
+
+    seq._client = lambda srv_type, name: _FakeParamClient()
+
+    def _call(client, request, timeout=None):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            exc = gs.SequenceError('server went away')
+            exc.server_lost = True
+            raise exc
+        return SimpleNamespace(results=[
+            SimpleNamespace(successful=True, reason='')])
+
+    seq._call = _call
+    seq._set_parameters(gs.CARTESIAN_GOAL_NODE, {
+        'refine_seed': (gs.ParameterType.PARAMETER_DOUBLE_ARRAY, [0.1])})
+    assert calls['n'] == 2 and len(waits) == 1
+    assert 'refine_seed' in seq._last_cartesian_params
+
+
+def test_move_to_retries_once_after_goal_server_respawn():
+    """A crash during a CartesianGoal call retries after replaying params."""
+    from types import SimpleNamespace
+
+    seq = object.__new__(gs.GraspSequencer)
+    seq._side = 'right'
+    seq._cartesian_static_params = None
+    seq._last_cartesian_params = {
+        'prefer_local_seed_goal': (
+            gs.ParameterType.PARAMETER_BOOL, True)}
+    seq._log = lambda *a, **k: None
+    waits = []
+    seq._wait_for_cartesian_goal_service = lambda timeout_s=120.0: waits.append(
+        timeout_s)
+    replays = []
+    seq._set_parameters = lambda node_name, values: replays.append(
+        (node_name, dict(values)))
+    calls = {'n': 0}
+
+    class _FakeGoalClient:
+        srv_name = '/cartesian_goal/cartesian_goal'
+
+    seq._client = lambda srv_type, name: _FakeGoalClient()
+
+    def _call(client, request, timeout=None):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            exc = gs.SequenceError('server went away')
+            exc.server_lost = True
+            raise exc
+        return SimpleNamespace(success=True, status=0, message='ok')
+
+    seq._call = _call
+    response = seq.move_to((0.2, -0.1, 0.7))
+    assert response.success and calls['n'] == 2 and len(waits) == 1
+    assert replays and replays[0][0] == gs.CARTESIAN_GOAL_NODE
+    assert 'prefer_local_seed_goal' in replays[0][1]
+
+
 def test_service_call_returns_immediately_when_future_already_done():
     """_call checks done() before spinning so completed replies cost 0 ticks."""
     from types import SimpleNamespace

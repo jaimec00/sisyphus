@@ -219,9 +219,12 @@ def _launch_setup(context, *args, **kwargs):
         output='screen',
         # MoveItPy is C++ and can rarely segfault under full-tier load; respawn
         # restores the cartesian_goal service instead of hanging every caller
-        # (run 52788703624: exit -11 during align).
+        # (run 52788703624: exit -11 during align; run 52828075922: crash
+        # during lower_xy_0). The 8 s delay keeps the service visibly absent
+        # long enough for the sequence client's server-loss watch (5 s) to
+        # detect the crash and retry the interrupted goal after respawn.
         respawn=True,
-        respawn_delay=2.0,
+        respawn_delay=8.0,
         parameters=[
             moveit_config.to_dict(),
             {'moveit_controller_manager':
