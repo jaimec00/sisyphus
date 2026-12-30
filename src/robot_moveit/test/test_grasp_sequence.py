@@ -1626,7 +1626,7 @@ def test_recover_lift_slip_lowers_opens_realigns_and_recloses():
     base, origin = seq._recover_lift_slip(
         result, (0.253, -0.253, 0.667), gs.GRASP_TARGET)
     assert base == (0.252, -0.253, 0.667)
-    assert abs(origin[2] - 0.667) < 1e-6, origin
+    assert abs(origin[2] - 0.667) <= gs.LIFT_STOP_TOL_M + 1e-6, origin
     assert state['jaws'] == [gs.PRE_CLOSE_RAD]
     assert state['align_calls'] == 1
     assert state['closed'] == [True]
@@ -1674,7 +1674,7 @@ def test_lift_pads_stop_on_slip_breaks_after_first_lagging_leg():
 
     def _move(goal, **kwargs):
         state['pad_z'] = float(goal[2])
-        state['obj_z'] += 0.004  # only 4 mm of the 25 mm pad rise follows
+        state['obj_z'] += 0.001  # only 1 mm of the 12 mm pad rise follows
 
     seq._move_preserving_grip = _move
     result = gs.GraspResult()
@@ -1757,6 +1757,8 @@ def test_lift_with_slip_retries_stage_names_stay_contiguous():
     state = {'pad_z': 0.665, 'obj_z': 0.6527, 'lift_calls': 0, 'recover': 0}
     seq.pad_midpoint_world = lambda: [0.253, -0.253, state['pad_z']]
     seq.object_world_point = lambda: [0.253, -0.253, state['obj_z']]
+    seq.object_world_pose = lambda: (
+        (0.253, -0.253, state['obj_z']), (0.0, 0.0, 0.0, 1.0))
     seq.contact_angle = -0.080
     seq.jaw_angle = lambda: -0.078
     result = gs.GraspResult()
@@ -1766,7 +1768,7 @@ def test_lift_with_slip_retries_stage_names_stay_contiguous():
     def _move(goal, **kwargs):
         # First lift call: object lags (slip stops leg 0); afterwards track 1:1.
         if state['lift_calls'] <= 1:
-            state['obj_z'] += 0.002
+            state['obj_z'] += 0.0005
         else:
             state['obj_z'] += float(goal[2]) - state['pad_z']
         state['pad_z'] = float(goal[2])
