@@ -1652,7 +1652,7 @@ class GraspSequencer:
 
     def _lift_pads_by_height(self, result, target_rise_m, lift_origin, *,
                              velocity_scaling, acceleration_scaling,
-                             stop_on_slip=False):
+                             stop_on_slip=False, start_index=0):
         """Lift pads to ``lift_origin[2] + target_rise_m`` in measured outer loop.
 
         Each leg commands a small bounded step from current measured pads
@@ -1663,26 +1663,28 @@ class GraspSequencer:
         after ``LIFT_MAX_LEGS`` legs, after ``LIFT_STALL_LEGS`` consecutive legs
         with less than ``LIFT_MIN_LEG_PROGRESS_M`` progress, or -- with
         ``stop_on_slip=True`` -- as soon as relative pad-vs-object rise slip
-        exceeds ``LIFT_SLIP_RELATIVE_LIMIT_M`` so recovery can catch the part
-        while still upright. Stage labels stay ``lift_0``, ``lift_1``, ...
-        (contiguous from 0 for feedback).
+        exceeds ``LIFT_SLIP_RELATIVE_LIMIT_M`` or the jaw closes past contact
+        so recovery can catch the part while still upright. Stage labels stay
+        ``lift_<n>`` continuing from ``start_index`` (contiguous across slip
+        retries so the feedback stream never duplicates or drops a leg index).
         Returns ``[(index, vertical_progress_m), ...]`` history.
         """
         target_z = float(lift_origin[2]) + float(target_rise_m)
         stalls = 0
         history = []
         for index in range(LIFT_MAX_LEGS):
+            stage_no = start_index + index
             cur = self.pad_midpoint_world()
             remaining = target_z - float(cur[2])
             if remaining <= LIFT_STOP_TOL_M:
                 self._log('lift target reached after %d leg(s): pads z=%.5f '
-                          'target z=%.5f' % (index, cur[2], target_z))
+                          'target z=%.5f' % (stage_no, cur[2], target_z))
                 break
             step_z = min(remaining, LIFT_LEG_STEP_M)
             goal = _offset(cur, (0.0, 0.0, step_z))
             before_z = float(cur[2])
             self._stage(
-                result, 'lift_%d' % index,
+                result, 'lift_%d' % stage_no,
                 lambda goal=goal: self._move_preserving_grip(
                     goal, velocity_scaling=velocity_scaling,
                     acceleration_scaling=acceleration_scaling))
@@ -1692,17 +1694,28 @@ class GraspSequencer:
             stalls = stalls + 1 if progress < LIFT_MIN_LEG_PROGRESS_M else 0
             if stop_on_slip:
                 slip = self._lift_relative_slip(result, lift_origin)
-                if slip is not None and slip > LIFT_SLIP_RELATIVE_LIMIT_M:
+                jaw_slipped = False
+                try:
+                    jaw_slipped = _close_slipped_past_contact(
+                        getattr(self, 'contact_angle', None),
+                        float(self.jaw_angle()))
+                except SequenceError:
+                    jaw_slipped = False
+                if ((slip is not None
+                     and slip > LIFT_SLIP_RELATIVE_LIMIT_M)
+                        or jaw_slipped):
                     self._log(
                         'lift leg %d slip detected (pads rose %.4f m, '
-                        'relative slip %.4f m > %.3f m); stopping lift early'
-                        % (index + 1, after_z - float(lift_origin[2]), slip,
-                           LIFT_SLIP_RELATIVE_LIMIT_M))
+                        'relative slip %s m, jaw_slipped=%s); stopping lift '
+                        'early'
+                        % (stage_no + 1, after_z - float(lift_origin[2]),
+                           ('%.4f' % slip if slip is not None else 'n/a'),
+                           jaw_slipped))
                     break
             if stalls >= LIFT_STALL_LEGS:
                 self._log('lift stop after %d leg(s): no vertical progress '
                           '(pads z=%.5f target z=%.5f)'
-                          % (index + 1, after_z, target_z))
+                          % (stage_no + 1, after_z, target_z))
                 break
         return history
 
@@ -1845,11 +1858,13 @@ class GraspSequencer:
         retry and fails honestly under the unchanged acceptance bounds.
         Returns ``(base_goal, lift_origin)``.
         """
-        self._lift_pads_by_height(
+        lift_index = 0
+        history = self._lift_pads_by_height(
             result, LIFT_TARGET_RISE_M, lift_origin,
             velocity_scaling=LIFT_VELOCITY_SCALING,
             acceleration_scaling=LIFT_ACCELERATION_SCALING,
-            stop_on_slip=True)
+            stop_on_slip=True, start_index=lift_index)
+        lift_index += len(history)
         self._stage(result, 'trace_after_lift',
                     lambda: self._trace('after_lift'))
         retries = 0
@@ -1865,16 +1880,18 @@ class GraspSequencer:
                       % (retries, LIFT_SLIP_MAX_RETRIES))
             base_goal, lift_origin = self._recover_lift_slip(
                 result, lift_origin, base_goal,
-                flat_jaw_anchor=flat_jaw_anchor)
+                flat_jaw_anchor=flat_jaw_anchor,
+                prefix='lift_retry%d_' % retries)
             if on_reclose is not None:
                 on_reclose()
             self._stage(result, 'settle', lambda: self._spin(
                 PRE_LIFT_SETTLE_S))
-            self._lift_pads_by_height(
+            history = self._lift_pads_by_height(
                 result, LIFT_TARGET_RISE_M, lift_origin,
                 velocity_scaling=LIFT_VELOCITY_SCALING,
                 acceleration_scaling=LIFT_ACCELERATION_SCALING,
-                stop_on_slip=True)
+                stop_on_slip=True, start_index=lift_index)
+            lift_index += len(history)
             self._stage(result, 'trace_after_lift',
                         lambda: self._trace('after_lift'))
         return base_goal, lift_origin
