@@ -1185,13 +1185,41 @@ class GraspSequencer:
                                     % client.srv_name)
         future = client.call_async(request)
         deadline = time.monotonic() + timeout
+        # A C++ crash of the goal node leaves ``call_async``'s future pending
+        # forever, so a caller that only watches the future waits the whole
+        # 240 s call budget. Watch service availability too: once the server
+        # has been gone for a few seconds the call is dead and fails fast
+        # (launch respawns the node for the next call).
+        ready_check = getattr(client, 'service_is_ready', None)
+        missing_since = None
+        next_ready_check = time.monotonic() + 0.25
         # Check completion before sleeping and poll at 10 ms (was an
         # unconditional 50 ms sleep before the first done() check, so every
         # service round-trip cost >=50 ms while a pinch held its load).
         while not future.done() and time.monotonic() < deadline:
             self._spin(0.01)
+            now = time.monotonic()
+            if (callable(ready_check) and not future.done()
+                    and now >= next_ready_check):
+                next_ready_check = now + 0.25
+                try:
+                    ready = ready_check()
+                except Exception:  # noqa: BLE001 - treat unknown as ready
+                    ready = True
+                if ready:
+                    missing_since = None
+                elif missing_since is None:
+                    missing_since = now
+                elif now - missing_since >= 5.0:
+                    raise SequenceError(
+                        '%s server went away (service unavailable for %.1fs)'
+                        % (client.srv_name, now - missing_since))
         if future.done():
-            result = future.result()
+            try:
+                result = future.result()
+            except Exception as exc:  # noqa: BLE001 - surface as call failure
+                raise SequenceError('%s call failed: %s'
+                                    % (client.srv_name, exc))
             if result is None:
                 raise SequenceError('%s returned no response'
                                     % client.srv_name)
@@ -1200,7 +1228,24 @@ class GraspSequencer:
                             % (client.srv_name, timeout))
 
     def _set_parameters(self, node_name, values):
-        """Set typed parameters on ``node_name`` and check they landed."""
+        """Set typed parameters on ``node_name`` and check they landed.
+
+        While a grasp/pick-and-place sequence is active, every write to
+        ``cartesian_goal`` carries the sequence's static search constraints
+        (approach/grasp axes, orientation preference, pad offset, refinement
+        budget) in the same request. The launch respawns ``cartesian_goal``
+        after a rare C++ crash; without replaying these on the respawned node
+        the next goal would plan with the node defaults (notably no pad
+        offset) and move the wrist where the pads were asked to go. Merging
+        costs no extra round-trip, and explicit entries in ``values`` still
+        win (so ``clear_goal_constraints`` restores the defaults).
+        """
+        if node_name == CARTESIAN_GOAL_NODE:
+            static = getattr(self, '_cartesian_static_params', None)
+            if static:
+                merged = dict(static)
+                merged.update(values)
+                values = merged
         request = SetParameters.Request()
         for name, (kind, value) in values.items():
             parameter = ParameterMsg()
@@ -1231,17 +1276,29 @@ class GraspSequencer:
 
     # -- stack-facing primitives -------------------------------------------
 
-    def move_to(self, point, velocity_scaling=None, acceleration_scaling=None):
-        """Plan and execute an arm goal at ``point`` (base frame) via MoveIt."""
-        if velocity_scaling is not None or acceleration_scaling is not None:
-            scaling = {}
-            if velocity_scaling is not None:
-                scaling['max_velocity_scaling_factor'] = (
-                    ParameterType.PARAMETER_DOUBLE, velocity_scaling)
-            if acceleration_scaling is not None:
-                scaling['max_acceleration_scaling_factor'] = (
-                    ParameterType.PARAMETER_DOUBLE, acceleration_scaling)
+    def move_to(self, point, velocity_scaling=None, acceleration_scaling=None,
+                _params_prepared=False):
+        """Plan and execute an arm goal at ``point`` (base frame) via MoveIt.
+
+        ``_params_prepared`` is internal: ``_move_preserving_grip`` has just
+        sent one batched parameter write (which includes the active static
+        constraints) and must not spend a second round-trip before a loaded
+        leg. Every other move while a sequence is active replays the static
+        constraints first, so a goal sent to a respawned ``cartesian_goal``
+        node still plans with the sequence's search settings.
+        """
+        scaling = {}
+        if velocity_scaling is not None:
+            scaling['max_velocity_scaling_factor'] = (
+                ParameterType.PARAMETER_DOUBLE, velocity_scaling)
+        if acceleration_scaling is not None:
+            scaling['max_acceleration_scaling_factor'] = (
+                ParameterType.PARAMETER_DOUBLE, acceleration_scaling)
+        if scaling:
             self._set_parameters(CARTESIAN_GOAL_NODE, scaling)
+        elif (not _params_prepared
+              and getattr(self, '_cartesian_static_params', None)):
+            self._set_parameters(CARTESIAN_GOAL_NODE, {})
         request = CartesianGoal.Request()
         request.arm = self._side
         request.use_target_pose = True
@@ -1288,6 +1345,21 @@ class GraspSequencer:
                 ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'prefer_local_seed_goal': (ParameterType.PARAMETER_BOOL, False),
         })
+        # Replayed on every later cartesian_goal parameter write / unprepared
+        # move so a respawned node never plans without the pad offset/search
+        # constraints (see _set_parameters).
+        self._cartesian_static_params = {
+            'approach_axis': (ParameterType.PARAMETER_DOUBLE_ARRAY,
+                              APPROACH_AXIS),
+            'grasp_axis': (ParameterType.PARAMETER_DOUBLE_ARRAY, GRASP_AXIS),
+            'axis_min_dot': (ParameterType.PARAMETER_DOUBLE, AXIS_MIN_DOT),
+            'prefer_orientation': (ParameterType.PARAMETER_DOUBLE_ARRAY,
+                                   PREFER_ORIENTATION),
+            'goal_offset': (ParameterType.PARAMETER_DOUBLE_ARRAY,
+                            PAD_MID_OFFSET),
+            'ik_refine_iterations': (ParameterType.PARAMETER_INTEGER,
+                                     REFINE_ITERATIONS),
+        }
         self._hold_ref_joints = None
 
     def clear_goal_constraints(self):
@@ -1302,6 +1374,7 @@ class GraspSequencer:
         shipped with. The defaults are imported from ``cartesian_goal`` so
         they cannot drift from the declarations.
         """
+        self._cartesian_static_params = None
         self._set_parameters(CARTESIAN_GOAL_NODE, {
             'approach_axis': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
             'grasp_axis': (ParameterType.PARAMETER_DOUBLE_ARRAY, []),
@@ -1655,7 +1728,8 @@ class GraspSequencer:
         return self._goal_in_base(world_point)
 
     def move_to_world(self, world_point, velocity_scaling=None,
-                      acceleration_scaling=None, *, allow_nominal_fallback=True):
+                      acceleration_scaling=None, *, allow_nominal_fallback=True,
+                      _params_prepared=False):
         """Plan/execute an arm goal at a *world* point, base-compensated (R5).
 
         The goal is re-expressed in the sim's actual base frame (see
@@ -1676,7 +1750,8 @@ class GraspSequencer:
         failure than execute an uncontrolled loaded jump.
         """
         scaling = {'velocity_scaling': velocity_scaling,
-                   'acceleration_scaling': acceleration_scaling}
+                   'acceleration_scaling': acceleration_scaling,
+                   '_params_prepared': _params_prepared}
         try:
             return self.move_to(self._goal_point(world_point), **scaling)
         except SequenceError as exc:
@@ -1689,6 +1764,7 @@ class GraspSequencer:
             self._log('base-compensated goal %s failed (%s); retrying in the '
                       'nominal base frame'
                       % (tuple(round(float(v), 4) for v in world_point), exc))
+            scaling['_params_prepared'] = False
             return self.move_to(tuple(world_point), **scaling)
 
     def _lift_relative_slip(self, result, lift_origin):
@@ -2032,7 +2108,7 @@ class GraspSequencer:
         self._log('grip-preserving move to %s'
                   % (tuple(round(float(v), 5) for v in world_point),))
         response = self.move_to_world(
-            world_point, allow_nominal_fallback=False)
+            world_point, allow_nominal_fallback=False, _params_prepared=True)
         self._log('grip-preserving move timing: params %.2fs move %.2fs'
                   % (t_params - t_start, time.monotonic() - t_params))
         # No sim-body queries in per-leg logging: each GetBodyState round
