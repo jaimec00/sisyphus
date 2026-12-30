@@ -378,6 +378,15 @@ CARRY_LEG_STEP_M = 0.018
 #: push and shears the remote between jaws if fought).
 CARRY_Y_BIAS_GAIN = 0.5
 CARRY_Y_BIAS_MAX_M = 0.012
+#: Once BOTH 3D displacements already clear the unchanged 0.10 m acceptance
+#: floor, only a few millimetres remain to reach the internal 0.106 m aim.
+#: Driving the full 18 mm / target-x step then folds the arm into an extreme
+#: inward configuration near the held part's back end (full-tier run
+#: 52814978232: carry_4 dropped the part while pushing object x 0.168 -> 0.153
+#: after the floor was already met at 0.104 m). Top-up in gentle 4 mm steps
+#: instead: it reaches the same 0.106 m aim with the arm barely moving and
+#: never changes the 0.10 m acceptance floor.
+CARRY_TOPOFF_STEP_M = 0.004
 CARRY_MAX_LEGS = 12
 CARRY_MIN_PROGRESS_M = 0.001
 #: Per-leg -x object progress (m) below which carry stops once the 0.10 m 3D
@@ -2567,6 +2576,11 @@ class GraspSequencer:
                 break
             cur_p = self.pad_midpoint_world()
             delta_x = 0.0
+            floor_met = (
+                cur_disp >= MIN_PART_DISPLACEMENT_M
+                and (start_ref is None
+                     or start_disp >= MIN_PART_DISPLACEMENT_M))
+            topup = floor_met and ex_rem > 0.0
             if pure_x_retry and ex_rem > 0.0:
                 # Retry one local IK ceiling miss with a smaller pure -x step
                 # (no lateral coupling) before declaring the carry ceiling.
@@ -2574,9 +2588,14 @@ class GraspSequencer:
                 goal = (float(cur_p[0]) + delta_x,
                         float(cur_p[1]), hold_pad_z)
             else:
-                delta_x = (-min(CARRY_LEG_STEP_M, max(0.004, ex_rem))
-                           if ex_rem > 0.0
-                           else min(CARRY_LEG_STEP_M, max(0.0, -ex_rem)))
+                if topup:
+                    delta_x = -min(
+                        CARRY_TOPOFF_STEP_M, max(0.002, ex_rem))
+                else:
+                    delta_x = (-min(CARRY_LEG_STEP_M, max(0.004, ex_rem))
+                               if ex_rem > 0.0
+                               else min(CARRY_LEG_STEP_M,
+                                        max(0.0, -ex_rem)))
                 slip_y = (float(obj[1]) - float(cur_p[1])) - slip_ref_y
                 y_bias = max(-CARRY_Y_BIAS_MAX_M,
                              min(CARRY_Y_BIAS_MAX_M,
@@ -2619,7 +2638,8 @@ class GraspSequencer:
             leg_seq += 1
             leg_progress_x = float(obj[0]) - after[0]
             after_disp = math.dist(after, ref_pt)
-            if (after_disp >= MIN_PART_DISPLACEMENT_M
+            if (not topup
+                    and after_disp >= MIN_PART_DISPLACEMENT_M
                     and leg_progress_x < CARRY_SATURATION_PROGRESS_M):
                 self._log(
                     'carry -x saturation stop at disp %.4f m (>= %.2f floor), '

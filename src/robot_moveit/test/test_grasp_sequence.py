@@ -1889,5 +1889,23 @@ def test_closed_loop_carry_start_ref_aim_continues_past_after_close_aim():
     assert math.dist(final, start_ref) >= gs.CARRY_START_DISP_AIM_M
     assert (math.dist(final, result.object_pose_after_close[0])
             >= gs.CARRY_DISP_AIM_M)
-    # Default after-close-only aim stops at 5 legs; shifted start ref needs 6.
-    assert len(history) == 6, history
+    # Default after-close-only aim stops at 5 legs; shifted start ref needs 6
+    # full legs plus one gentle top-up once the floor is already met.
+    assert len(history) == 7, history
+    deltas = [abs(d[3]) for n, _ok, d in result.stages
+              if n.startswith('carry_')]
+    assert any(0.0 < d <= gs.CARRY_TOPOFF_STEP_M for d in deltas), deltas
+
+
+def test_closed_loop_carry_topfills_gently_once_floor_met():
+    """Once the 0.10 m floor is met, finish the aim in 4 mm steps."""
+    seq, result, state = _fake_closed_carry_seq(move_frac=1.0)
+    history = seq._carry_object_closed_loop(result)
+    deltas = [abs(d[3]) for n, _ok, d in result.stages
+              if n.startswith('carry_')]
+    assert len(history) == len(deltas) == 6, (history, deltas)
+    assert all(d == pytest.approx(gs.CARRY_LEG_STEP_M) for d in deltas[:4])
+    assert all(0.002 <= d <= gs.CARRY_TOPOFF_STEP_M for d in deltas[4:])
+    ref = result.object_pose_after_close[0]
+    assert math.dist(state['obj'], ref) >= gs.CARRY_DISP_AIM_M
+    assert gs.CARRY_TOPOFF_STEP_M < gs.CARRY_LEG_STEP_M
