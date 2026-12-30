@@ -288,10 +288,11 @@ PLACE_ANCHOR_YAW_RAMP_LEGS = 4
 #: Best-effort post-place vertical stow of the open right gripper before
 #: returning (so a subsequent base navigation does not drive with the open
 #: fingers grazing the placed part / its support pad at placement height).
-#: Same 25 mm measured vertical step as the lowering loop; stops early on a
-#: local IK ceiling (placement is already measured and released).
+#: Two 25 mm measured vertical steps (50 mm total: clear of the 50 mm standing
+#: remote and its support pad) keep the extra loaded arm-motion exposure short;
+#: stops early on a local IK ceiling (placement is already measured/released).
 RETRACT_AFTER_PLACE_STEP_M = 0.025
-RETRACT_AFTER_PLACE_MAX_LEGS = 5
+RETRACT_AFTER_PLACE_MAX_LEGS = 2
 
 #: The upright ``remote`` stands on its 0.18 x 0.02 m edge, so its centre is
 #: half its 0.05 m face height (local +y) above the support it rests on

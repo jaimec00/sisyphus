@@ -118,23 +118,17 @@ from __future__ import annotations
 import math
 
 from geometry_msgs.msg import Twist
-from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Float64MultiArray
 
-__all__ = [
-    'COMMAND_TOPIC', 'OmniBaseController', 'WHEEL_SIGN', 'WZ_SIGN',
-    'body_to_wheel', 'body_velocity_from_poses', 'brake_twist',
-    'ramp_velocity', 'wrap_pi',
-]
+__all__ = ['COMMAND_TOPIC', 'OmniBaseController', 'WHEEL_SIGN',
+           'WZ_SIGN', 'body_to_wheel', 'ramp_velocity']
 
 #: The velocity group controller's command topic (PR8b ``controllers.yaml``).
 COMMAND_TOPIC = '/base_velocity_controller/commands'
 #: The Twist topic Nav2's controller server publishes on.
 CMD_VEL_TOPIC = 'cmd_vel'
-#: Odometry topic used only for active zero-command station holding.
-ODOM_TOPIC = '/odom'
 
 #: Signed **translational** convention for the vx/vy columns: ``+1.0`` uses the
 #: LeRobot matrix as-is, ``-1.0`` negates it (the URDF/MJCF joint-axis
@@ -202,96 +196,6 @@ DEFAULT_MAX_ACCEL = 4.0
 #: than an arbitrary number.
 DEFAULT_MAX_ANGULAR_ACCEL = DEFAULT_MAX_ACCEL / BASE_RADIUS
 
-#: Active zero-command brake parameters.  A zero wheel-velocity command does not
-#: immediately kill the free-jointed base's residual motion (measured full-tier
-#: run 52719023897: after Nav2 success and 20 s of zero wheel commands the base
-#: had still crept ~0.44 m and never settled).  When the commanded body twist is
-#: zero, the controller now drives a bounded opposite body velocity derived from
-#: the measured odometry velocity until the base is actually at rest.
-DEFAULT_BRAKE_GAIN = 0.5
-DEFAULT_BRAKE_MAX_LINEAR = 0.15
-DEFAULT_BRAKE_MAX_ANGULAR = 0.30
-#: Brake ramp acceleration (m/s^2): stay at the provisional <= 0.5 m/s^2
-#: moving cap of docs/design/stability-envelope.md #186 when arms are not at
-#: both_zero.  A 4 m/s^2 stop with the post-place arm pose was measured
-#: toppling the base (runs 52729361283 / 52729409608), and 1.0 m/s^2 still
-#: toppled the post-place MCP arm pose in run 52744094666 while 0.5 m/s^2
-#: passed the MCP navigation checks on both nightlies.
-DEFAULT_BRAKE_MAX_ACCEL = 0.5
-#: Angular brake ramp acceleration (rad/s^2): inside the 2.0 rad/s^2 yaw
-#: transient cell verified in the same stability envelope (#186), so a residual
-#: arrival yaw rate is arrested without tipping the tall base.
-DEFAULT_BRAKE_MAX_ANGULAR_ACCEL = 1.0
-DEFAULT_BRAKE_ENTER_LINEAR = 0.006
-DEFAULT_BRAKE_EXIT_LINEAR = 0.003
-DEFAULT_BRAKE_ENTER_ANGULAR = 0.010
-DEFAULT_BRAKE_EXIT_ANGULAR = 0.004
-DEFAULT_ODOM_STALE_S = 0.5
-
-
-def wrap_pi(angle: float) -> float:
-    """Wrap an angle (rad) into ``[-pi, pi]``."""
-    return math.atan2(math.sin(angle), math.cos(angle))
-
-
-def body_velocity_from_poses(previous, current, dt: float):
-    """Return body-frame ``(vx, vy, wz)`` from two ``(x, y, yaw)`` odom poses.
-
-    ``previous`` and ``current`` are ``(x, y, yaw)`` in the odom frame; ``dt``
-    is seconds between them.  The world/odom displacement is rotated into the
-    current base frame by the current yaw.  A non-positive/NaN ``dt`` returns
-    a zero twist.
-    """
-    if not math.isfinite(dt) or dt <= 0.0:
-        return (0.0, 0.0, 0.0)
-    dx = float(current[0]) - float(previous[0])
-    dy = float(current[1]) - float(previous[1])
-    dyaw = wrap_pi(float(current[2]) - float(previous[2]))
-    if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dyaw)):
-        return (0.0, 0.0, 0.0)
-    yaw = float(current[2])
-    c, s = math.cos(yaw), math.sin(yaw)
-    return ((c * dx + s * dy) / dt,
-            (-s * dx + c * dy) / dt,
-            dyaw / dt)
-
-
-def brake_twist(velocity, *,
-                gain: float = DEFAULT_BRAKE_GAIN,
-                max_linear: float = DEFAULT_BRAKE_MAX_LINEAR,
-                max_angular: float = DEFAULT_BRAKE_MAX_ANGULAR,
-                enter_linear: float = DEFAULT_BRAKE_ENTER_LINEAR,
-                exit_linear: float = DEFAULT_BRAKE_EXIT_LINEAR,
-                enter_angular: float = DEFAULT_BRAKE_ENTER_ANGULAR,
-                exit_angular: float = DEFAULT_BRAKE_EXIT_ANGULAR,
-                engaged: bool = False):
-    """Return ``(body_twist_target, engaged)`` for a zero-command station hold.
-
-    Pure function (unit-testable without a graph).  ``velocity`` is the
-    measured body-frame ``(vx, vy, wz)``.  When not already braking, motion
-    below the enter thresholds yields zero; once engaged, small hysteresis
-    keeps braking until the base is below the exit thresholds.  Above the
-    threshold the target is a bounded opposite velocity (``-gain * velocity``)
-    that actively arrests the residual motion before the wheels are zeroed.
-    """
-    vx, vy, wz = (float(velocity[0]), float(velocity[1]), float(velocity[2]))
-    if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(wz)):
-        return (0.0, 0.0, 0.0), False
-    speed = math.hypot(vx, vy)
-    if engaged:
-        if speed <= exit_linear and abs(wz) <= exit_angular:
-            return (0.0, 0.0, 0.0), False
-    elif speed <= enter_linear and abs(wz) <= enter_angular:
-        return (0.0, 0.0, 0.0), False
-
-    def _clamp(value, limit):
-        return max(-limit, min(limit, value))
-
-    target = (_clamp(-gain * vx, max_linear),
-              _clamp(-gain * vy, max_linear),
-              _clamp(-gain * wz, max_angular))
-    return target, True
-
 
 def ramp_velocity(current: tuple[float, float, float],
                   target: tuple[float, float, float],
@@ -343,8 +247,6 @@ class OmniBaseController(Node):
     * ``cmd_vel_topic`` (string, default ``cmd_vel``) -- the Twist topic.
     * ``command_topic`` (string, default
       ``/base_velocity_controller/commands``) -- the wheel command topic.
-    * ``odom_topic`` (string, default ``/odom``) -- odometry used for the
-      active zero-command brake / station hold.
     """
 
     def __init__(self) -> None:
@@ -356,7 +258,6 @@ class OmniBaseController(Node):
         self.declare_parameter('max_angular_accel', DEFAULT_MAX_ANGULAR_ACCEL)
         self.declare_parameter('cmd_vel_topic', CMD_VEL_TOPIC)
         self.declare_parameter('command_topic', COMMAND_TOPIC)
-        self.declare_parameter('odom_topic', ODOM_TOPIC)
 
         rate = self.get_parameter('publish_rate').get_parameter_value().double_value
         if rate <= 0.0:
@@ -384,9 +285,6 @@ class OmniBaseController(Node):
         command_topic = (
             self.get_parameter('command_topic').get_parameter_value().string_value
             or COMMAND_TOPIC)
-        odom_topic = (
-            self.get_parameter('odom_topic').get_parameter_value().string_value
-            or ODOM_TOPIC)
 
         #: Nominal period of the keep-alive timer; the ramp steps per tick.
         self._dt = 1.0 / rate
@@ -396,18 +294,10 @@ class OmniBaseController(Node):
         self._cur = (0.0, 0.0, 0.0)
         self._last_cmd_time = None
         self._zeroed = True
-        #: Active zero-command brake state (odometry-in-the-loop station hold).
-        self._odom_pose = None
-        self._odom_pose_stamp = None
-        self._odom_msg_time = None
-        self._odom_velocity = (0.0, 0.0, 0.0)
-        self._braking = False
-        self._zero_since = None
 
         self._publisher = self.create_publisher(
             Float64MultiArray, command_topic, 10)
         self.create_subscription(Twist, cmd_topic, self._on_cmd_vel, 10)
-        self.create_subscription(Odometry, odom_topic, self._on_odom, 50)
         self._timer = self.create_timer(1.0 / rate, self._publish_wheels)
         self.get_logger().info(
             f'omni_base_controller up: {cmd_topic} -> {command_topic} '
@@ -417,99 +307,11 @@ class OmniBaseController(Node):
 
     def _on_cmd_vel(self, msg: Twist) -> None:
         """Record the incoming Twist as the ramp *target* and remember the time."""
-        was_zero = all(abs(v) <= 1e-9 for v in self._target)
         self._target = (msg.linear.x, msg.linear.y, msg.angular.z)
         self._last_cmd_time = self.get_clock().now()
-        is_zero = all(abs(v) <= 1e-9 for v in self._target)
-        if is_zero and not was_zero:
-            self.get_logger().info('cmd_vel zero received; stopping base')
         if self._zeroed:
             self._zeroed = False
             self.get_logger().info('cmd_vel received; base control engaged')
-
-    def _on_odom(self, msg: Odometry) -> None:
-        """Track measured body velocity from consecutive odometry poses."""
-        now = self.get_clock().now()
-        self._odom_msg_time = now
-        p = msg.pose.pose.position
-        q = msg.pose.pose.orientation
-        x, y = float(p.x), float(p.y)
-        yaw = math.atan2(
-            2.0 * (q.w * q.z + q.x * q.y),
-            1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-        stamp = msg.header.stamp
-        stamp_s = float(stamp.sec) + float(stamp.nanosec) * 1e-9
-        if not (math.isfinite(x) and math.isfinite(y)
-                and math.isfinite(yaw) and math.isfinite(stamp_s)):
-            return
-        if self._odom_pose is None:
-            self._odom_pose = (x, y, yaw)
-            self._odom_pose_stamp = stamp_s
-            return
-        px, py, pyaw = self._odom_pose
-        if (abs(x - px) <= 1e-7 and abs(y - py) <= 1e-7
-                and abs(wrap_pi(yaw - pyaw)) <= 1e-7):
-            if (self._odom_pose_stamp is not None
-                    and stamp_s - self._odom_pose_stamp > 0.30):
-                self._odom_velocity = (0.0, 0.0, 0.0)
-            return
-        age = (stamp_s - self._odom_pose_stamp
-               if self._odom_pose_stamp is not None else 0.0)
-        if 1e-3 <= age <= 1.0:
-            inst = body_velocity_from_poses(
-                self._odom_pose, (x, y, yaw), age)
-            inst = (max(-0.5, min(0.5, inst[0])),
-                    max(-0.5, min(0.5, inst[1])),
-                    max(-2.0, min(2.0, inst[2])))
-            alpha = 0.35
-            self._odom_velocity = tuple(
-                (1.0 - alpha) * self._odom_velocity[i] + alpha * inst[i]
-                for i in range(3))
-        self._odom_pose = (x, y, yaw)
-        self._odom_pose_stamp = stamp_s
-
-    def _active_brake_target(self, now):
-        """Return the odom-feedback brake body twist for a zero command.
-
-        Both linear and angular residual velocities are arrested from the
-        stamped-pose velocity estimate; the rotation is ramped at the gentler
-        ``DEFAULT_BRAKE_MAX_ANGULAR_ACCEL`` (inside the certified yaw envelope)
-        and the command is delayed until the zero target persisted briefly so
-        a transient zero tick inside a navigation goal is not braked against.
-        """
-        if self._odom_msg_time is None or self._zero_since is None:
-            self._braking = False
-            return (0.0, 0.0, 0.0)
-        age = (now - self._odom_msg_time).nanoseconds * 1e-9
-        if age < 0.0 or age > DEFAULT_ODOM_STALE_S:
-            if self._braking:
-                self.get_logger().info('active base brake released: odom stale')
-            self._braking = False
-            return (0.0, 0.0, 0.0)
-        zero_age = (now - self._zero_since).nanoseconds * 1e-9
-        if zero_age < 0.08:
-            self._braking = False
-            return (0.0, 0.0, 0.0)
-        target, engaged = brake_twist(
-            self._odom_velocity,
-            gain=DEFAULT_BRAKE_GAIN,
-            max_linear=DEFAULT_BRAKE_MAX_LINEAR,
-            max_angular=DEFAULT_BRAKE_MAX_ANGULAR,
-            enter_linear=DEFAULT_BRAKE_ENTER_LINEAR,
-            exit_linear=DEFAULT_BRAKE_EXIT_LINEAR,
-            enter_angular=DEFAULT_BRAKE_ENTER_ANGULAR,
-            exit_angular=DEFAULT_BRAKE_EXIT_ANGULAR,
-            engaged=self._braking)
-        if engaged and not self._braking:
-            self.get_logger().info(
-                'active base brake engaged: odom v=(%.3f, %.3f, %.3f)'
-                % self._odom_velocity)
-        elif self._braking and not engaged:
-            self.get_logger().info(
-                'active base brake released: odom v=(%.3f, %.3f, %.3f)'
-                % self._odom_velocity)
-        self._braking = engaged
-        return target
 
     def _publish_wheels(self) -> None:
         """Ramp toward the target, publish the wheel speeds, keep the controller fed.
@@ -518,38 +320,24 @@ class OmniBaseController(Node):
         has a fresh command, and it substitutes zeros once
         ``cmd_vel_timeout`` has elapsed since the last Twist -- but as a
         *target* that the ``max_accel``/``max_angular_accel`` ramp decelerates
-        toward, not an instant jump (issue #141).  While the requested target
-        is zero, the active odom-feedback brake holds the base at rest instead
-        of letting residual motion creep (see ``brake_twist``).
+        toward, not an instant jump (issue #141).
         """
-        now = self.get_clock().now()
         if (self._last_cmd_time is not None
-                and (now - self._last_cmd_time).nanoseconds * 1e-9
-                <= self._timeout):
+                and (self.get_clock().now() - self._last_cmd_time).nanoseconds
+                * 1e-9 <= self._timeout):
             target = self._target
         else:
             if self._last_cmd_time is not None and not self._zeroed:
                 self._zeroed = True
-                age = (now - self._last_cmd_time).nanoseconds * 1e-9
+                age = ((self.get_clock().now() - self._last_cmd_time).nanoseconds
+                       * 1e-9)
                 self.get_logger().warn(
                     f'no cmd_vel for {age:.2f}s; zeroing the wheels')
             target = (0.0, 0.0, 0.0)
 
-        zero_target = all(abs(v) <= 1e-9 for v in target)
-        if zero_target:
-            if self._zero_since is None:
-                self._zero_since = now
-            target = self._active_brake_target(now)
-        else:
-            self._zero_since = None
-            self._braking = False
-        accel = (min(self._max_accel, DEFAULT_BRAKE_MAX_ACCEL)
-                 if zero_target else self._max_accel)
-        angular_accel = (
-            min(self._max_angular_accel, DEFAULT_BRAKE_MAX_ANGULAR_ACCEL)
-            if zero_target else self._max_angular_accel)
         self._cur = ramp_velocity(
-            self._cur, target, accel, angular_accel, self._dt)
+            self._cur, target, self._max_accel, self._max_angular_accel,
+            self._dt)
         wheels = body_to_wheel(*self._cur)
 
         msg = Float64MultiArray()
