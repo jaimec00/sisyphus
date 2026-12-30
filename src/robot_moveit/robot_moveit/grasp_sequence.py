@@ -2502,7 +2502,10 @@ class GraspSequencer:
         leaving a spurious failed stage) and return ``None`` so the caller stops
         carry cleanly and proceeds to honest post-carry measurement and
         placement verdicts (never leaving jaws closed on an aborted carry!).
-        Non-IK errors (collision, controller failure, etc.) keep exact ``_stage``
+        A plan rejected with OMPL ``GOAL_STATE_INVALID`` (``error_code=-27``)
+        is retried up to twice with a half ``-x`` step from the measured pads
+        and no lateral bias, then raises if it still fails; all other non-IK
+        errors (collision, controller failure, etc.) keep exact ``_stage``
         failure behaviour and raise ``SequenceError``.
         """
         name = 'carry_%d' % index
