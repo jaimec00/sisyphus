@@ -2391,10 +2391,10 @@ class GraspSequencer:
           ``CARRY_DISP_AIM_M`` / ``CARRY_START_DISP_AIM_M`` (6 mm above the
           unchanged 0.10 m acceptance floor — never over-push a satisfied carry
           into the -x wall pocket);
-        * 3D displacement is already >= 0.10 m floor AND either local IK hits
-          its ceiling with the start-ref aim also met
-          (``_carry_leg_once`` returns None) or a leg's -x progress falls below
-          ``CARRY_SATURATION_PROGRESS_M`` (saturation, no grinding);
+        * 3D displacement is already >= 0.10 m floor (and the start-ref aim is
+          met when a start pose was supplied) AND either local IK hits its
+          ceiling (``_carry_leg_once`` returns None) or a leg's -x progress
+          falls below ``CARRY_SATURATION_PROGRESS_M`` (saturation, no grinding);
         * below the 0.10 m floor, local 6D IK ceiling persists after bounded
           ``CARRY_IK_CEILING_STALL_LEGS`` small pure ``-x`` retries
           (``CARRY_IK_RETRY_STEP_M``);
@@ -2456,7 +2456,8 @@ class GraspSequencer:
             ey = target_y - obj[1]
             if (abs(ex_rem) <= CARRY_REACH_TOL_M and abs(ey) <= CARRY_REACH_TOL_M
                     and cur_disp >= MIN_PART_DISPLACEMENT_M
-                    and start_disp >= CARRY_START_DISP_AIM_M):
+                    and (start_ref is None
+                         or start_disp >= CARRY_START_DISP_AIM_M)):
                 self._log('carry reached target neighbourhood after %d leg(s): '
                           'object at %s' % (index, tuple(round(v, 5) for v in obj)))
                 break
@@ -2481,7 +2482,8 @@ class GraspSequencer:
             staged = self._carry_leg_once(result, leg_seq, goal, delta_x)
             if staged is None:
                 if (cur_disp >= MIN_PART_DISPLACEMENT_M
-                        and start_disp >= CARRY_START_DISP_AIM_M):
+                        and (start_ref is None
+                             or start_disp >= CARRY_START_DISP_AIM_M)):
                     self._log(
                         'carry clean local IK ceiling at object x=%.5f with '
                         'displacement %.4f m already >= %.2f m floor and '
