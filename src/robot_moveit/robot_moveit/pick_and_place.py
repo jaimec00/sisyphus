@@ -721,19 +721,7 @@ class PickAndPlaceSequencer(GraspSequencer):
             result.relative_pose_after_close = self.relative_pose_after_close
             result.object_pose_after_close = self.object_pose_after_close
             result.close = (self.contact_angle, self.contact_detected)
-            self._verdict(
-                result, 'jaws_stalled_on_part',
-                lambda: (self.contact_angle, self.contact_detected),
-                lambda value: (
-                    value[1] is not None,
-                    'jaw stalled at %.4f' % value[0]
-                    if value[1] is not None else
-                    'the jaw reached the commanded angle without stalling -- '
-                    'it closed on air'))
-            result.pad_bearing = self._verdict(
-                result, 'pad_bearing',
-                lambda: self.pad_bearing(result.grip_geometry),
-                lambda value: (value[0], _describe(value)))
+            self._record_close_verdicts(result)
             self._stage(result, 'settle', lambda: self._spin(PRE_LIFT_SETTLE_S))
             lift_origin = self._stage(
                 result, 'measure_lift_origin', self.pad_midpoint_world)
