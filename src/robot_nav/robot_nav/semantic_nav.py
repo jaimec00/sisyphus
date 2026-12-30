@@ -123,6 +123,16 @@ WALL_CEILING_SCALE = 3.0
 WALL_CEILING_SLACK_S = 30.0
 
 
+def _log_info(node, message: str) -> None:
+    """Log an info message when the node/fake exposes a callable info logger."""
+    get_logger = getattr(node, 'get_logger', None)
+    if not callable(get_logger):
+        return
+    info = getattr(get_logger(), 'info', None)
+    if callable(info):
+        info(message)
+
+
 def pose_from_robot_pose(pose: Pose) -> RosPose:
     """Return a ``geometry_msgs/Pose`` message from a ``robot_skills.Pose``.
 
@@ -570,12 +580,11 @@ class SemanticNavNode(Node):
             result.error = unknown_location_error(location, document)
             goal_handle.abort()
             return result
-        logger = getattr(self, 'get_logger', None)
-        if callable(logger):
-            logger().info(
-                'navigate_to_location %r resolved map goal (%.3f, %.3f, %.3f)'
-                % (location, float(pose.position.x), float(pose.position.y),
-                   float(pose.position.z)))
+        _log_info(
+            self,
+            'navigate_to_location %r resolved map goal (%.3f, %.3f, %.3f)'
+            % (location, float(pose.position.x), float(pose.position.y),
+               float(pose.position.z)))
 
         loc_ok, loc_detail = SemanticNavNode._preflight_localization(self)
         if not loc_ok:
@@ -590,11 +599,10 @@ class SemanticNavNode(Node):
             result.error = str(detail)
             goal_handle.abort()
             return result
-        logger = getattr(self, 'get_logger', None)
-        if callable(logger):
-            logger().info(
-                'navigate_to_location %r Nav2 goal succeeded (status %s)'
-                % (location, detail))
+        _log_info(
+            self,
+            'navigate_to_location %r Nav2 goal succeeded (status %s)'
+            % (location, detail))
 
         write_error = self._record_arrival(location, server_wait)
         if write_error:
