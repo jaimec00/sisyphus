@@ -570,10 +570,12 @@ class SemanticNavNode(Node):
             result.error = unknown_location_error(location, document)
             goal_handle.abort()
             return result
-        self.get_logger().info(
-            'navigate_to_location %r resolved map goal (%.3f, %.3f, %.3f)'
-            % (location, float(pose.position.x), float(pose.position.y),
-               float(pose.position.z)))
+        logger = getattr(self, 'get_logger', None)
+        if callable(logger):
+            logger().info(
+                'navigate_to_location %r resolved map goal (%.3f, %.3f, %.3f)'
+                % (location, float(pose.position.x), float(pose.position.y),
+                   float(pose.position.z)))
 
         loc_ok, loc_detail = SemanticNavNode._preflight_localization(self)
         if not loc_ok:
@@ -588,9 +590,11 @@ class SemanticNavNode(Node):
             result.error = str(detail)
             goal_handle.abort()
             return result
-        self.get_logger().info(
-            'navigate_to_location %r Nav2 goal succeeded (status %s)'
-            % (location, detail))
+        logger = getattr(self, 'get_logger', None)
+        if callable(logger):
+            logger().info(
+                'navigate_to_location %r Nav2 goal succeeded (status %s)'
+                % (location, detail))
 
         write_error = self._record_arrival(location, server_wait)
         if write_error:
