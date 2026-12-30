@@ -1497,3 +1497,48 @@ def test_lower_no_ik_ceiling_stops_vertical_loop_on_first_leg():
     assert len(vert_stages) == 1 and vert_stages[0][0] == 'lower_0'
     assert all(ok for _n, ok, _d in result.stages)
     assert result.failures == []
+
+
+def test_retract_after_place_lifts_vertically_with_place_anchor_and_stops_on_ceiling():
+    """Post-place stow lifts straight up with the placement yaw anchor."""
+    expected_ref = pp.yaw_rotated_anchor_joints(pp.PLACE_ANCHOR_YAW_RAD)
+
+    def _fake(fail_at=None):
+        seq = object.__new__(pp.PickAndPlaceSequencer)
+        seq._log = lambda *a, **k: None
+        pads = [0.150, -0.25578, 0.680]
+        seq.pad_midpoint_world = lambda: list(pads)
+        goals = []
+        calls = {'n': 0}
+
+        def _move(goal, **kw):
+            calls['n'] += 1
+            goals.append((tuple(goal), kw.get('hold_ref_joints')))
+            if fail_at is not None and calls['n'] == fail_at:
+                raise gs.SequenceError(
+                    'goal failed: status=3 no arm configuration puts the '
+                    'gripper within 0.02 m')
+            pads[0], pads[1], pads[2] = goal
+            return 'ok'
+        seq._move_preserving_grip = _move
+        return seq, goals
+
+    seq, goals = _fake()
+    lifted = seq._retract_after_place()
+    assert len(goals) == pp.RETRACT_AFTER_PLACE_MAX_LEGS
+    assert lifted == pytest.approx(
+        pp.RETRACT_AFTER_PLACE_MAX_LEGS * pp.RETRACT_AFTER_PLACE_STEP_M)
+    assert goals[0][0][2] == pytest.approx(
+        0.680 + pp.RETRACT_AFTER_PLACE_STEP_M)
+    for index, (goal, ref) in enumerate(goals):
+        assert goal[0] == pytest.approx(0.150)
+        assert goal[1] == pytest.approx(-0.25578)
+        assert goal[2] == pytest.approx(
+            0.680 + (index + 1) * pp.RETRACT_AFTER_PLACE_STEP_M)
+        assert ref == expected_ref
+
+    # A local IK ceiling stops the best-effort stow without raising.
+    seq, goals = _fake(fail_at=3)
+    lifted = seq._retract_after_place()
+    assert len(goals) == 3
+    assert lifted == pytest.approx(2 * pp.RETRACT_AFTER_PLACE_STEP_M)

@@ -64,6 +64,21 @@ NAV_LOCATION_POS = (1.2, 0.0)
 #: 1.2 m from start, so require >0.7 m displacement (well above zero, robust
 #: to semantic_nav neighborhood tolerance) and base staying upright.
 MIN_NAV_DISPLACEMENT_M = 0.7
+#: Final ground-truth base pose must still be at the named location (Nav2's
+#: xy tolerance is 0.10 m; 0.25 m allows settle/servo margin while catching a
+#: runaway/overshoot or a stale start_location record).
+MAX_NAV_TARGET_ERROR_M = 0.25
+
+
+def _nav_log_tail(output, max_chars=4000):
+    """Return recent navigation-stack log lines for failure diagnostics."""
+    tokens = ('semantic_nav', 'ground_truth_odom', 'map_node', 'omni_base',
+              'controller_server', 'planner_server', 'bt_navigator',
+              'velocity_smoother', 'collision_monitor', 'world_query',
+              'lifecycle_manager')
+    lines = [line for line in output.splitlines()
+             if any(token in line for token in tokens)]
+    return '\n'.join(lines[-60:])[-max_chars:]
 
 
 def _fixture_path():
@@ -354,6 +369,8 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
             assert set(before_obs['known_locations']) == set(doc_before.locations.keys())
             base_before = before_obs['robot']['pose']['position']
             bx0, by0 = float(base_before['x']), float(base_before['y'])
+            captured['bx0'] = bx0
+            captured['by0'] = by0
 
             # reset is refused at MCP router (hardware-safe ros mode).
             denied = await client.call_tool('reset', {})
@@ -399,12 +416,22 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
                     lambda: bool(buf.can_transform('map', 'base_link', Time())),
                     'map->base_link TF in listener buffer', 30.0)
                 odom_start = h.odom_latest
-
+                st_before = buf.lookup_transform('map', 'base_link', Time())
+                rot_before = st_before.transform.rotation
+                captured['nav_x0'] = float(st_before.transform.translation.x)
+                captured['nav_y0'] = float(st_before.transform.translation.y)
+                captured['nav_up_z0'] = (
+                    1.0 - 2.0 * (float(rot_before.x) ** 2
+                                 + float(rot_before.y) ** 2))
+                captured['odom_start'] = (float(odom_start[0]),
+                                          float(odom_start[1]))
+                nav_t0 = time.monotonic()
                 nav_res = await client.call_tool(
                     'navigate_to', {'location': NAV_LOCATION_NAME})
+                captured['nav_elapsed'] = time.monotonic() - nav_t0
                 nav_body = payload(nav_res)
                 assert nav_body['status'] == 'ok', (
-                    f'{nav_body}\n{h.logs()[-6000:]}')
+                    f'{nav_body}\n{_nav_log_tail(h.logs())}')
 
                 # Let base ramp down and settle before comparing observations,
                 # measured in SIM time on fresh transform stamps (not wall
@@ -451,6 +478,8 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
                 captured['tf_x'] = float(st_after.transform.translation.x)
                 captured['tf_y'] = float(st_after.transform.translation.y)
                 odom_end = h.odom_latest
+                captured['odom_end'] = (float(odom_end[0]),
+                                        float(odom_end[1]))
                 obs_ids = {o['object_id'] for o in after_obs['objects']}
                 doc_now = h.world_document()
                 assert obs_ids == {o.object_id for o in doc_now.objects}, (
@@ -474,6 +503,11 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
         f'world start_location {doc_after.start_location!r} '
         f'not updated to {NAV_LOCATION_NAME}')
     assert NAV_LOCATION_NAME in doc_after.locations
+    assert captured['nav_up_z0'] > 0.98, (
+        f'base not upright before nav after pick_and_place '
+        f'(nav_up_z0={captured["nav_up_z0"]:.3f}, '
+        f'nav0=({captured["nav_x0"]:.3f},{captured["nav_y0"]:.3f}))\n'
+        f'{_nav_log_tail(h.logs())}')
     # Real non-teleport base motion verified on /odom change and displacement:
     assert captured['odom_delta'] > MIN_NAV_DISPLACEMENT_M, (
         f'/odom displacement {captured["odom_delta"]:.3f} m below '
@@ -481,7 +515,28 @@ def test_mcp_tools_over_ros_backend_pick_place_navigate_and_observations(harness
     # Base stayed physically upright (catches tip-over on furniture/pads):
     assert captured['up_z'] > 0.98, (
         f'base not upright after nav (up_z={captured["up_z"]:.3f}, '
-        f'dx={captured["dx"]:.3f} dy={captured["dy"]:.3f})')
+        f'dx={captured["dx"]:.3f} dy={captured["dy"]:.3f}; '
+        f'before=({captured["bx0"]:.3f},{captured["by0"]:.3f}), '
+        f'nav0=({captured["nav_x0"]:.3f},{captured["nav_y0"]:.3f}) '
+        f'up_z0={captured["nav_up_z0"]:.3f}, '
+        f'obs=({captured["obs_x"]:.3f},{captured["obs_y"]:.3f}), '
+        f'tf=({captured["tf_x"]:.3f},{captured["tf_y"]:.3f}), '
+        f'odom=({captured["odom_start"][0]:.3f},{captured["odom_start"][1]:.3f})'
+        f'->({captured["odom_end"][0]:.3f},{captured["odom_end"][1]:.3f}) '
+        f'delta={captured["odom_delta"]:.3f}, '
+        f'nav_elapsed={captured["nav_elapsed"]:.2f}s)\n'
+        f'{_nav_log_tail(h.logs())}')
+    # Base ended at the named location (catches overshoot/runaway):
+    nav_target_err = math.hypot(
+        captured['obs_x'] - NAV_LOCATION_POS[0],
+        captured['obs_y'] - NAV_LOCATION_POS[1])
+    assert nav_target_err <= MAX_NAV_TARGET_ERROR_M, (
+        f'base ended {nav_target_err:.3f} m from {NAV_LOCATION_NAME} '
+        f'{NAV_LOCATION_POS} (limit {MAX_NAV_TARGET_ERROR_M:.2f} m); '
+        f'obs=({captured["obs_x"]:.3f},{captured["obs_y"]:.3f}), '
+        f'nav0=({captured["nav_x0"]:.3f},{captured["nav_y0"]:.3f}), '
+        f'nav_elapsed={captured["nav_elapsed"]:.2f}s')
+    captured['nav_target_err'] = nav_target_err
     # Independent live TF check captured back-to-back with get_observation from
     # the same warm buffer (stored in captured; no delayed re-query after
     # service calls / sleeps so both refer to the same settled base pose).
