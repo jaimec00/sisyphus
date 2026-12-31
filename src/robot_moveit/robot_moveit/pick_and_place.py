@@ -76,6 +76,7 @@ from robot_moveit.grasp_sequence import (
     _relative_pose,
     CARRY_DROP_STOP_RISE_M,
     CARRY_STEPS,
+    CARRY_TARGET_DX_M,
     CARRY_Y_BIAS_GAIN,
     CARRY_Y_BIAS_MAX_M,
     DWELL_S,
@@ -97,6 +98,11 @@ from robot_moveit.grasp_sequence import (
     REMOTE_DIMS,
     SequenceError,
     SIDE,
+)
+from robot_moveit.surface_handoff import (
+    handoff_clearance_reason,
+    handoff_reach_reason,
+    plan_surface_handoff,
 )
 from robot_moveit_ros_interfaces.action import PickAndPlace
 from robot_world import WorldDocument
@@ -130,6 +136,7 @@ __all__ = [
     'RELEASE_MAX_STEPS',
     'RELEASE_SETTLE_S',
     'RELEASE_STEP_RAD',
+    'resolve_surface_target',
     'resolve_target',
     'REST_HALF_HEIGHT_M',
     'result_message',
@@ -153,6 +160,15 @@ WORLD_UPDATE_POSE_SERVICE = '/world_query/update_object_pose'
 
 #: How long the node waits for the world query for a location target.
 WORLD_WAIT_TIMEOUT_S = 30.0
+
+#: Named-surface hand-off (#192): keep the candidate at least this far inside
+#: a support object's footprint edges, prefer the proven carry end at
+#: ``pick_x - CARRY_TARGET_DX_M``, verify the candidate within the arm's reach
+#: sphere, and keep it clear of the robot base cylinder.
+SURFACE_HANDOFF_INTERIOR_MARGIN_M = 0.08
+SURFACE_HANDOFF_REACH_RADIUS_M = 0.85
+SURFACE_HANDOFF_BASE_CLEARANCE_M = 0.16
+SURFACE_HANDOFF_GRID_DIVISIONS = 5
 
 #: Placement acceptance (R-C3, the manager's numbers -- the acceptance test
 #: asserts the same bounds independently from the sim).
@@ -584,6 +600,36 @@ def resolve_target(use_target_pose, target_pose, target_location,
     if pose is None:
         return None, unknown_location_error(target_location, document)
     return pose_tuple_from_message(pose), ''
+
+
+def resolve_surface_target(
+        document, support_name, object_id, *, check_pose=None,
+        prefer_xy=None, interior_margin_m=SURFACE_HANDOFF_INTERIOR_MARGIN_M,
+        grid_divisions=SURFACE_HANDOFF_GRID_DIVISIONS):
+    """Resolve a named support object to a reachable hand-off pose. Pure.
+
+    ``document`` is a ``WorldDocument``; ``support_name`` must be a
+    non-graspable support object id.  The picked object's current orientation
+    is preserved and the candidate search prefers the proven carry end
+    ``(pick_x - CARRY_TARGET_DX_M, pick_y)``; every candidate is filtered by
+    the injected ``check_pose(pose_pair, support_top_z)`` reach/clearance check.
+    Returns ``(pose_pair, '')`` or ``(None, error)``.
+    """
+    picked = document.find_object(object_id)
+    if picked is None:
+        return None, f'unknown object {object_id!r}'
+    if prefer_xy is None:
+        pos = picked.pose.position
+        prefer_xy = (float(pos.x) - CARRY_TARGET_DX_M, float(pos.y))
+    orientation = (
+        float(picked.pose.orientation.x), float(picked.pose.orientation.y),
+        float(picked.pose.orientation.z), float(picked.pose.orientation.w))
+    return plan_surface_handoff(
+        document, support_name, picked_object_id=object_id,
+        rest_half_height_m=REST_HALF_HEIGHT_M,
+        orientation_xyzw=orientation, prefer_xy=prefer_xy,
+        interior_margin_m=interior_margin_m,
+        grid_divisions=grid_divisions, check_pose=check_pose)
 
 
 def pose_tuple_from_message(pose):
@@ -1394,6 +1440,43 @@ class PickAndPlaceNode(Node):
 
     # -- the action --------------------------------------------------------
 
+    def _shoulder_world_xyz(self, sequencer):
+        """Return the right shoulder world position from TF, or ``None``."""
+        from rclpy.time import Time
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                transform = sequencer._tf_buffer.lookup_transform(
+                    'world', '%s_shoulder_link' % SIDE, Time())
+            except Exception:  # noqa: BLE001 - TF may still be filling
+                sequencer._spin(0.05)
+                continue
+            t = transform.transform.translation
+            return (float(t.x), float(t.y), float(t.z))
+        return None
+
+    def _check_handoff_pose(self, sequencer, document, object_id,
+                            support_object_id, pose_pair):
+        """Return ``(ok, reason)`` for candidate reach and scene clearance."""
+        try:
+            base_position = sequencer.base_world_pose()[0]
+        except Exception as exc:  # noqa: BLE001 - report refusal
+            return False, 'base pose unavailable: %s' % exc
+        reason = handoff_clearance_reason(
+            document, pose_pair, picked_object_id=object_id,
+            support_object_id=support_object_id,
+            base_xy=(base_position[0], base_position[1]),
+            base_clearance_radius_m=SURFACE_HANDOFF_BASE_CLEARANCE_M)
+        if reason:
+            return False, reason
+        shoulder = self._shoulder_world_xyz(sequencer)
+        reason = handoff_reach_reason(
+            pose_pair[0], shoulder,
+            reach_radius_m=SURFACE_HANDOFF_REACH_RADIUS_M)
+        if reason:
+            return False, reason
+        return True, ''
+
     def _execute(self, goal_handle):
         """Validate the goal, run the sequence, and fill the result (R-C4)."""
         request = goal_handle.request
@@ -1410,6 +1493,8 @@ class PickAndPlaceNode(Node):
                                   request.target_location)
             if error:
                 return self._fail(goal_handle, result, error)
+            sequencer = self._get_sequencer()
+            sequencer.set_object_id(request.object_id)
             target_location = None
             if request.use_target_pose:
                 target = pose_tuple_from_message(request.target_pose)
@@ -1424,11 +1509,27 @@ class PickAndPlaceNode(Node):
                 target, error = resolve_target(
                     False, None, request.target_location, document)
                 if target is None:
-                    return self._fail(goal_handle, result, error)
-            sequencer = self._get_sequencer()
-            sequencer.set_object_id(request.object_id)
+                    support = document.find_object(target_location)
+                    if support is not None and not support.graspable:
+                        target, error = resolve_surface_target(
+                            document, target_location, request.object_id,
+                            check_pose=lambda pose, _top_z: (
+                                self._check_handoff_pose(
+                                    sequencer, document, request.object_id,
+                                    support.object_id, pose)))
+                    if target is None:
+                        return self._fail(goal_handle, result, error)
+                    self.get_logger().info(
+                        'target_location %r resolved to hand-off pose %s'
+                        % (target_location, target))
             picked = sequencer.pick_and_place(
                 target, target_location=target_location)
+            # The sequencer publishes its terminal 'done' feedback just before
+            # returning; give that message time to reach action clients before
+            # the result is sent on another DDS topic, otherwise a loaded
+            # client can observe the result first and miss terminal feedback
+            # (test_action_publishes_stage_feedback race).
+            self._wait(0.25)
             self._fill_result(picked, result)
             if picked.success:
                 goal_handle.succeed()

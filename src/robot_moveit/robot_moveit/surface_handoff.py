@@ -30,6 +30,10 @@ __all__ = [
     'SupportFootprint',
     'support_footprint_from_object',
     'compute_handoff_pose',
+    'quaternion_yaw_xyzw',
+    'plan_surface_handoff',
+    'handoff_clearance_reason',
+    'handoff_reach_reason',
 ]
 
 
@@ -204,3 +208,163 @@ def compute_handoff_pose(
         f'{len(avoids)} existing objects; usable half extents '
         f'{u_lim:.3f}x{v_lim:.3f} m at top z {footprint.top_z:.4f} m): '
         f'{last_reason}')
+
+
+def quaternion_yaw_xyzw(q_xyzw) -> float:
+    """Return the world-frame yaw (rad) of a ROS ``(x, y, z, w)`` quaternion."""
+    qx, qy, qz, qw = _unit_quaternion_xyzw(q_xyzw)
+    siny = 2.0 * (qw * qz + qx * qy)
+    cosy = 1.0 - 2.0 * (qy * qy + qz * qz)
+    return float(math.atan2(siny, cosy))
+
+
+def _rotation_matrix_xyzw(q_xyzw):
+    qx, qy, qz, qw = _unit_quaternion_xyzw(q_xyzw)
+    return (
+        (1.0 - 2.0 * (qy * qy + qz * qz),
+         2.0 * (qx * qy - qz * qw),
+         2.0 * (qx * qz + qy * qw)),
+        (2.0 * (qx * qy + qz * qw),
+         1.0 - 2.0 * (qx * qx + qz * qz),
+         2.0 * (qy * qz - qx * qw)),
+        (2.0 * (qx * qz - qy * qw),
+         2.0 * (qy * qz + qx * qw),
+         1.0 - 2.0 * (qx * qx + qy * qy)),
+    )
+
+
+def _box_dims_from_spec(label):
+    spec = spec_for_label(label)
+    if spec.kind == BOX:
+        return tuple(float(v) for v in spec.dimensions[:3])
+    if spec.kind == CYLINDER:
+        radius, height = (float(spec.dimensions[0]),
+                          float(spec.dimensions[1]))
+        return (2.0 * radius, 2.0 * radius, height)
+    raise ValueError(f'unsupported shape kind {spec.kind!r} for {label!r}')
+
+
+def _pose_aabb(position_xyz, orientation_xyzw, dims_xyz):
+    """Return world AABB ``(min_xyz, max_xyz)`` for a box-like pose."""
+    px, py, pz = (float(v) for v in position_xyz)
+    hx, hy, hz = (float(v) / 2.0 for v in dims_xyz)
+    r = _rotation_matrix_xyzw(orientation_xyzw)
+    ex = abs(r[0][0]) * hx + abs(r[0][1]) * hy + abs(r[0][2]) * hz
+    ey = abs(r[1][0]) * hx + abs(r[1][1]) * hy + abs(r[1][2]) * hz
+    ez = abs(r[2][0]) * hx + abs(r[2][1]) * hy + abs(r[2][2]) * hz
+    return ((px - ex, py - ey, pz - ez), (px + ex, py + ey, pz + ez))
+
+
+def _object_pose_tuple(obj):
+    pose = obj.pose
+    return ((float(pose.position.x), float(pose.position.y),
+             float(pose.position.z)),
+            (float(pose.orientation.x), float(pose.orientation.y),
+             float(pose.orientation.z), float(pose.orientation.w)))
+
+
+def handoff_clearance_reason(
+        document, pose_pair, *, picked_object_id, support_object_id,
+        base_xy=None, base_clearance_radius_m=0.16, clearance_m=0.005):
+    """Return a refusal reason for world-scene collision/base clearance, or ``None``.
+
+    Uses the same ``scene_geometry`` primitive dimensions the planning-scene
+    bridge lays into MoveIt (``world_to_scene.scene_objects``): the candidate
+    object's oriented AABB is checked for positive clearance against every
+    other world object except the chosen support surface and the picked object
+    itself, and its horizontal footprint must clear the robot base keep-out
+    radius around ``base_xy``. Pure; no ROS or MoveIt runtime.
+    """
+    picked = document.find_object(picked_object_id)
+    if picked is None:
+        return f'unknown picked object {picked_object_id!r}'
+    dims = _box_dims_from_spec(picked.label)
+    cmin, cmax = _pose_aabb(pose_pair[0], pose_pair[1], dims)
+    margin = float(clearance_m)
+    if margin < 0.0 or not math.isfinite(margin):
+        raise ValueError('clearance_m must be >= 0 finite')
+    for obj in document.objects:
+        if obj.object_id in (picked_object_id, support_object_id):
+            continue
+        other_pos, other_quat = _object_pose_tuple(obj)
+        omin, omax = _pose_aabb(
+            other_pos, other_quat, _box_dims_from_spec(obj.label))
+        if all(cmin[i] < omax[i] + margin and cmax[i] > omin[i] - margin
+               for i in range(3)):
+            return (f'candidate pose overlaps world object {obj.object_id!r} '
+                    f'(clearance {margin:.3f} m)')
+    if base_xy is not None:
+        bx, by = float(base_xy[0]), float(base_xy[1])
+        radius = float(base_clearance_radius_m)
+        if radius < 0.0 or not math.isfinite(radius):
+            raise ValueError('base_clearance_radius_m must be >= 0 finite')
+        dx = max(cmin[0] - bx, 0.0, bx - cmax[0])
+        dy = max(cmin[1] - by, 0.0, by - cmax[1])
+        if math.hypot(dx, dy) < radius:
+            return (f'candidate pose within base keep-out radius '
+                    f'{radius:.3f} m of base ({bx:.3f}, {by:.3f})')
+    return None
+
+
+def handoff_reach_reason(position_xyz, shoulder_xyz,
+                         reach_radius_m=0.85):
+    """Return a refusal reason when a hand-off point is outside the reach sphere."""
+    if shoulder_xyz is None:
+        return 'arm shoulder position unavailable for reach check'
+    radius = float(reach_radius_m)
+    if radius <= 0.0 or not math.isfinite(radius):
+        raise ValueError('reach_radius_m must be positive finite')
+    dist = math.dist(tuple(float(v) for v in position_xyz),
+                     tuple(float(v) for v in shoulder_xyz))
+    if dist > radius:
+        return (f'candidate pose {dist:.3f} m from shoulder exceeds reach '
+                f'radius {radius:.3f} m')
+    return None
+
+
+def plan_surface_handoff(
+        document, support_name, *, picked_object_id, rest_half_height_m,
+        orientation_xyzw=None, prefer_xy=None, interior_margin_m=0.08,
+        avoid_radius_m=0.06, grid_divisions=5, check_pose=None):
+    """Plan a hand-off target on a named non-graspable support object.
+
+    The support object's label/extents come from ``scene_geometry`` via
+    :func:`support_footprint_from_object`; its ``yaw`` comes from the object
+    pose.  Candidate orientation defaults to the picked object's current world
+    orientation so a carried part keeps its upright pose.  Candidates near the
+    picked object (within ``avoid_radius_m``) and other world objects are
+    skipped so the hand-off is a real carry, not an in-place drop.  Returns
+    ``(pose_pair, '')`` or ``(None, reason)``.
+    """
+    support = document.find_object(support_name)
+    if support is None:
+        return None, f'unknown support object {support_name!r}'
+    if support.graspable:
+        return None, (f'object {support_name!r} is graspable; a hand-off '
+                      'surface must be a static (non-graspable) support')
+    picked = document.find_object(picked_object_id)
+    if picked is None:
+        return None, f'unknown picked object {picked_object_id!r}'
+    support_pos, support_quat = _object_pose_tuple(support)
+    footprint = support_footprint_from_object(
+        support_name, support.label, support_pos,
+        yaw_rad=quaternion_yaw_xyzw(support_quat))
+    if orientation_xyzw is None:
+        orientation_xyzw = _object_pose_tuple(picked)[1]
+    pick_pos, _pick_quat = _object_pose_tuple(picked)
+    avoid = [(pick_pos[0], pick_pos[1])]
+    for obj in document.objects:
+        if obj.object_id in (support_name, picked_object_id):
+            continue
+        opos, _ = _object_pose_tuple(obj)
+        avoid.append((opos[0], opos[1]))
+    return compute_handoff_pose(
+        footprint,
+        rest_half_height_m=rest_half_height_m,
+        interior_margin_m=interior_margin_m,
+        orientation_xyzw=orientation_xyzw,
+        prefer_xy=prefer_xy,
+        avoid_positions_xy=avoid,
+        avoid_radius_m=avoid_radius_m,
+        grid_divisions=grid_divisions,
+        check_pose=check_pose)

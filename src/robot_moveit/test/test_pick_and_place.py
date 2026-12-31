@@ -104,6 +104,15 @@ def fixture_document():
     return read_document(_fixture_path())
 
 
+def surface_fixture_document():
+    """Return the shipped named-surface hand-off fixture document."""
+    from ament_index_python.packages import get_package_share_directory
+    from robot_world.storage import read_document
+    path = os.path.join(get_package_share_directory('robot_moveit'), 'world',
+                        'surface_handoff_world.json')
+    return read_document(path)
+
+
 class _PickPlaceStack(_ExecutionStack):
     """The execution stack, launched against the shipped ``remote`` fixture."""
 
@@ -795,6 +804,50 @@ def test_unknown_location_refusal_mirrors_semantic_nav_wording():
     assert pose is None
     assert error == ("unknown location 'nowhere'; known locations: charger, "
                      + 'kitchen, living_room, table')
+
+
+def test_resolve_surface_target_plans_reachable_handoff_on_named_table():
+    """A non-graspable support object resolves to a reachable hand-off pose."""
+    document = surface_fixture_document()
+    calls = []
+
+    def _check(pose_pair, top_z):
+        calls.append((pose_pair, top_z))
+        return True, ''
+
+    pose, error = pp.resolve_surface_target(
+        document, 'table_1', gs.OBJECT_ID, check_pose=_check)
+    assert error == '' and pose is not None
+    (x, y, z), quat = pose
+    assert (x, y, z) == pytest.approx((0.15, -0.25578, 0.65273), abs=1e-9)
+    assert quat == pytest.approx(
+        (0.702334216930289, -0.08201614309950131,
+         -0.08201614309950131, 0.702334216930289))
+    assert len(calls) == 1 and calls[0][1] == pytest.approx(0.62773)
+    # The chosen pose is a real carry (>= 0.06 m from the pick object).
+    pick = document.find_object(gs.OBJECT_ID)
+    assert math.dist((x, y, z), (pick.pose.position.x, pick.pose.position.y,
+                                 pick.pose.position.z)) >= 0.06
+
+    # A reach/clearance rejection advances to the next interior candidate.
+    rejected = []
+
+    def _reject_first(pose_pair, _top_z):
+        rejected.append(pose_pair[0])
+        return len(rejected) > 1, 'first rejected'
+
+    pose2, error2 = pp.resolve_surface_target(
+        document, 'table_1', gs.OBJECT_ID, check_pose=_reject_first)
+    assert error2 == '' and pose2 is not None and len(rejected) == 2
+    assert pose2 != pose
+
+    none_pose, err = pp.resolve_surface_target(
+        document, 'table_1', gs.OBJECT_ID,
+        check_pose=lambda _p, _t: (False, 'out_of_reach'))
+    assert none_pose is None and 'out_of_reach' in err
+    none_pose, err = pp.resolve_surface_target(
+        document, 'missing_table', gs.OBJECT_ID)
+    assert none_pose is None and 'unknown support object' in err
 
 
 def test_xy_step_stops_within_tolerance_and_clamps_to_step():

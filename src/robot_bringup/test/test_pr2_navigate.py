@@ -537,6 +537,7 @@ def _drive_probe_worker(vx, wz, duration, domain_id):
     from mujoco_ros2_control.srv import GetBodyState
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
+    from rclpy.parameter import Parameter
 
     directory = tempfile.mkdtemp(prefix='pr2_drive_e2e_')
     world_path = os.path.join(directory, 'world.json')
@@ -561,7 +562,10 @@ def _drive_probe_worker(vx, wz, duration, domain_id):
     os.environ['FASTDDS_BUILTIN_TRANSPORTS'] = 'UDPv4'
     context = rclpy.Context()
     rclpy.init(context=context)
-    node = Node('pr2_drive_e2e_probe', context=context)
+    node = Node(
+        'pr2_drive_e2e_probe', context=context,
+        parameter_overrides=[
+            Parameter('use_sim_time', Parameter.Type.BOOL, True)])
     executor = None
     try:
         executor = SingleThreadedExecutor(context=context)
@@ -667,11 +671,25 @@ def _drive_probe_worker(vx, wz, duration, domain_id):
         # The plant was rotating +yaw all along; only the measurement wrapped.
         yaw = _yaw_from_quaternion(start.orientation)
         dyaw = 0.0
-        deadline = time.monotonic() + duration
+        # Hold the command for ``duration`` SIM seconds, not wall seconds: the
+        # command is integrated by the sim clock, and a loaded full-tier runner
+        # can run RTF < 1, which made a correct plant measure as ~0.63x on wall
+        # time (run 52899883255).  Wall clock still bounds the wait generously.
+        clock_deadline = time.monotonic() + 30.0
+        while (node.get_clock().now().nanoseconds == 0
+               and time.monotonic() < clock_deadline):
+            executor.spin_once(timeout_sec=0.05)
+        assert node.get_clock().now().nanoseconds > 0, (
+            '/clock never arrived for the sim-time drive window\n%s' % _logs())
+        start_sim_time = node.get_clock().now()
+        duration_ns = int(float(duration) * 1e9)
+        deadline = time.monotonic() + max(float(duration) * 5.0,
+                                          float(duration) + 30.0)
         final = start
         max_travel = 0.0
         max_pitch = 0.0
-        while time.monotonic() < deadline:
+        while (node.get_clock().now() - start_sim_time).nanoseconds < duration_ns \
+                and time.monotonic() < deadline:
             executor.spin_once(timeout_sec=0.0)
             cmd_pub.publish(twist)
             pose = _base_state()
