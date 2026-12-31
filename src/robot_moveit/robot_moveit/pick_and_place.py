@@ -1524,6 +1524,12 @@ class PickAndPlaceNode(Node):
                         % (target_location, target))
             picked = sequencer.pick_and_place(
                 target, target_location=target_location)
+            # The sequencer publishes its terminal 'done' feedback just before
+            # returning; give that message time to reach action clients before
+            # the result is sent on another DDS topic, otherwise a loaded
+            # client can observe the result first and miss terminal feedback
+            # (test_action_publishes_stage_feedback race).
+            self._wait(0.25)
             self._fill_result(picked, result)
             if picked.success:
                 goal_handle.succeed()
