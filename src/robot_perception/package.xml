@@ -10,6 +10,10 @@
   <buildtool_depend>ament_python</buildtool_depend>
   <depend>rclpy</depend>
   <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>tf2_ros</depend>
+  <depend>robot_world</depend>
+  <depend>robot_world_ros_interfaces</depend>
   <exec_depend>mujoco</exec_depend>
   <exec_depend>mujoco_ros2_control</exec_depend>
   <test_depend>robot_description</test_depend>
