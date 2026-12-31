@@ -545,7 +545,8 @@ def _drive_probe_worker(vx, wz, duration, domain_id):
     # Each session gets its own domain so the two launches never
     # share a FastDDS shared-memory port namespace (see module doc).
     domain = str(domain_id)
-    env = dict(os.environ, ROS_DOMAIN_ID=domain)
+    env = dict(os.environ, ROS_DOMAIN_ID=domain,
+               FASTDDS_BUILTIN_TRANSPORTS='UDPv4')
     # Clear stale FastDDS SHM first: the meta-traffic ports are host-global
     # (not domain-scoped), so leftover locks from an earlier session/run make
     # this launch fail with 'open_and_lock_file failed'.  Guarded by liveness,
@@ -557,6 +558,7 @@ def _drive_probe_worker(vx, wz, duration, domain_id):
     shm_before = _shm_inventory()
     process, group, output, reader = _spawn_launch(env, world_path)
     os.environ['ROS_DOMAIN_ID'] = domain
+    os.environ['FASTDDS_BUILTIN_TRANSPORTS'] = 'UDPv4'
     context = rclpy.Context()
     rclpy.init(context=context)
     node = Node('pr2_drive_e2e_probe', context=context)
@@ -778,12 +780,14 @@ def _goal_probe_worker(domain_id, goal=(GOAL_X, GOAL_Y, GOAL_YAW)):
     _write_world_file(world_path)
 
     domain = str(domain_id)
-    env = dict(os.environ, ROS_DOMAIN_ID=domain)
+    env = dict(os.environ, ROS_DOMAIN_ID=domain,
+               FASTDDS_BUILTIN_TRANSPORTS='UDPv4')
     _reap_orphans()
     _sweep_stale_shm()
     shm_before = _shm_inventory()
     process, group, output, reader = _spawn_launch(env, world_path)
     os.environ['ROS_DOMAIN_ID'] = domain
+    os.environ['FASTDDS_BUILTIN_TRANSPORTS'] = 'UDPv4'
     context = rclpy.Context()
     rclpy.init(context=context)
     node = Node('pr2_goal_e2e_probe', context=context)
