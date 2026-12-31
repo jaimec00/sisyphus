@@ -1382,6 +1382,11 @@ def main(argv=None):
         'test integrity audit': rc_audit,
         'test-count baseline': rc_baseline,
     }
+    print('=== CI VIDEO RENDER ===', flush=True)
+    subprocess.run(
+        [sys.executable,
+         str(Path(__file__).resolve().parent / 'render_ci_videos.py')],
+        check=False)
     failed = [name for name, rc in stages.items() if rc]
     if failed:
         print('FAILED stages: ' + ', '.join(failed))
