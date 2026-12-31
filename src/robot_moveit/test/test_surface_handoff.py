@@ -12,6 +12,10 @@ import pytest
 
 from robot_moveit.surface_handoff import (
     compute_handoff_pose,
+    handoff_clearance_reason,
+    handoff_reach_reason,
+    plan_surface_handoff,
+    quaternion_yaw_xyzw,
     support_footprint_from_object,
     SupportFootprint,
 )
@@ -190,3 +194,135 @@ def test_failure_reason_carries_last_reach_or_clearance_rejection_reason():
     assert pose is None
     assert 'planning_scene_collision' in err
     assert '0.070x0.070 m' in err or 'usable half extents' in err
+
+
+def _surface_document():
+    """Minimal WorldDocument with a graspable remote and static table support."""
+    from robot_world import WorldDocument
+    quat = {'x': 0.702334216930289, 'y': -0.08201614309950131,
+            'z': -0.08201614309950131, 'w': 0.702334216930289}
+    ident = {'x': 0.0, 'y': 0.0, 'z': 0.0, 'w': 1.0}
+    return WorldDocument.from_dict({
+        'world_schema_version': 1,
+        'start_location': 'charger',
+        'locations': {
+            'charger': {'position': {'x': 0.0, 'y': 0.0, 'z': 0.0},
+                        'orientation': ident}},
+        'objects': [
+            {'object_id': 'remote_1', 'label': 'remote', 'graspable': True,
+             'held_by': None,
+             'pose': {'position': {'x': 0.33, 'y': -0.25578, 'z': 0.65273},
+                      'orientation': quat}},
+            {'object_id': 'table_1', 'label': 'table', 'graspable': False,
+             'held_by': None,
+             'pose': {'position': {'x': 0.57, 'y': -0.25578, 'z': 0.42773},
+                      'orientation': ident}},
+            {'object_id': 'sofa_1', 'label': 'sofa', 'graspable': False,
+             'held_by': None,
+             'pose': {'position': {'x': -2.0, 'y': 1.6, 'z': 0.4},
+                      'orientation': ident}},
+        ],
+    })
+
+
+def test_quaternion_yaw_xyzw_matches_rotation_about_world_z():
+    assert quaternion_yaw_xyzw((0.0, 0.0, 0.0, 1.0)) == pytest.approx(0.0)
+    half = math.radians(30.0) / 2.0
+    assert quaternion_yaw_xyzw(
+        (0.0, 0.0, math.sin(half), math.cos(half))) == pytest.approx(
+            math.radians(30.0))
+    assert quaternion_yaw_xyzw(
+        (0.702334216930289, -0.08201614309950131,
+         -0.08201614309950131, 0.702334216930289)) == pytest.approx(
+             -0.2325, abs=1e-6)
+
+
+def test_plan_surface_handoff_picks_preferred_interior_pose_and_preserves_orientation():
+    doc = _surface_document()
+    pick = doc.find_object('remote_1')
+    pose, err = plan_surface_handoff(
+        doc, 'table_1', picked_object_id='remote_1',
+        rest_half_height_m=0.025,
+        prefer_xy=(0.23, -0.25578), interior_margin_m=0.08,
+        grid_divisions=5)
+    assert err == '' and pose is not None
+    (x, y, z), quat = pose
+    assert (x, y, z) == pytest.approx((0.25, -0.25578, 0.65273), abs=1e-9)
+    assert quaternion_yaw_xyzw(quat) == pytest.approx(
+        quaternion_yaw_xyzw((
+            pick.pose.orientation.x, pick.pose.orientation.y,
+            pick.pose.orientation.z, pick.pose.orientation.w)))
+    # Candidate stays inset from the table edge and away from the pick object.
+    assert x >= 0.17 + 0.08 - 1e-9
+    assert math.dist((x, y), (0.33, -0.25578)) >= 0.06 - 1e-9
+
+
+def test_plan_surface_handoff_filters_by_check_pose_and_refuses_bad_support():
+    doc = _surface_document()
+    calls = []
+
+    def _reject_all(pose_pair, top_z):
+        calls.append((pose_pair[0], top_z))
+        return False, 'scene_clearance_failed'
+
+    pose, err = plan_surface_handoff(
+        doc, 'table_1', picked_object_id='remote_1',
+        rest_half_height_m=0.025, prefer_xy=(0.23, -0.25578),
+        check_pose=_reject_all)
+    assert pose is None and 'scene_clearance_failed' in err
+    assert calls and all(c[1] == pytest.approx(0.62773) for c in calls)
+
+    bad, err = plan_surface_handoff(
+        doc, 'remote_1', picked_object_id='remote_1',
+        rest_half_height_m=0.025)
+    assert bad is None and 'graspable' in err
+    _none, err = plan_surface_handoff(
+        doc, 'missing', picked_object_id='remote_1',
+        rest_half_height_m=0.025)
+    assert 'unknown support object' in err
+    _none, err = plan_surface_handoff(
+        doc, 'table_1', picked_object_id='missing',
+        rest_half_height_m=0.025)
+    assert 'unknown picked object' in err
+
+
+def test_handoff_clearance_reason_blocks_object_and_base_overlaps():
+    doc = _surface_document()
+    (pose, _err) = plan_surface_handoff(
+        doc, 'table_1', picked_object_id='remote_1',
+        rest_half_height_m=0.025, prefer_xy=(0.23, -0.25578))
+    assert pose is not None
+    assert handoff_clearance_reason(
+        doc, pose, picked_object_id='remote_1',
+        support_object_id='table_1', base_xy=(0.0, 0.0)) is None
+    # A base directly on the candidate footprint is refused.
+    reason = handoff_clearance_reason(
+        doc, pose, picked_object_id='remote_1',
+        support_object_id='table_1', base_xy=(pose[0][0], pose[0][1]))
+    assert reason and 'base keep-out' in reason
+    # An overlapping non-support object is refused.
+    from dataclasses import replace
+    from robot_skills import Pose, Point, Quaternion
+    import robot_world
+    overlapping = replace(
+        doc.find_object('sofa_1'),
+        pose=Pose(position=Point(pose[0][0], pose[0][1], pose[0][2]),
+                  orientation=Quaternion(0.0, 0.0, 0.0, 1.0)))
+    doc2 = robot_world.WorldDocument(
+        locations=doc.locations, start_location=doc.start_location,
+        objects=(doc.find_object('remote_1'),
+                 doc.find_object('table_1'), overlapping))
+    reason = handoff_clearance_reason(
+        doc2, pose, picked_object_id='remote_1',
+        support_object_id='table_1', base_xy=(0.0, 0.0))
+    assert reason and 'overlaps world object' in reason
+
+
+def test_handoff_reach_reason_enforces_sphere_and_missing_shoulder():
+    assert handoff_reach_reason((0.25, -0.25, 0.65),
+                                (0.0, 0.0, 0.5), reach_radius_m=0.85) is None
+    reason = handoff_reach_reason((0.95, 0.0, 0.65),
+                                  (0.0, 0.0, 0.5), reach_radius_m=0.85)
+    assert reason and 'exceeds reach radius' in reason
+    assert 'unavailable' in handoff_reach_reason(
+        (0.2, 0.0, 0.6), None, reach_radius_m=0.85)
