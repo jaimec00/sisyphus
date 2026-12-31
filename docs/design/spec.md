@@ -113,9 +113,14 @@ store: a shipped seed plus an opt-in live file. `robot_world_ros` exposes that
 store on the ROS 2 graph. The store holds the scene. The backend holds the
 robot.
 
-**Perception.** Perception is meant to emit structured scene JSON with
-grounded 3D coordinates. The `robot_perception` package is a **skeleton**.
-Mock and MuJoCo currently report ground-truth poses.
+**Perception.** `robot_perception` provides the headless OSMesa RGB-D bridge
+(`headless_rgbd_bridge`), the pure depth-to-3D clustering/tracking/world-sync
+core, and the `depth_perception` node that consumes depth + `CameraInfo`,
+transforms points through live TF at the image timestamp, clusters objects on
+a known support plane, and writes tracked object poses into `robot_world` via
+its `AddObject` / `UpdateObjectPose` services. Mock and MuJoCo backends still
+report ground-truth poses by default; perception-fed manipulation is the
+remaining integration slice of issue #194.
 
 **Wire format.** `Observation` and `SkillResult` stamp `SCHEMA_VERSION`.
 Adding an optional field is non-breaking. Removing, renaming, or retyping a

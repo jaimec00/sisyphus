@@ -21,6 +21,7 @@ setup(
     entry_points={
         'console_scripts': [
             'headless_rgbd_bridge = robot_perception.rgbd_bridge:main',
+            'depth_perception = robot_perception.perception_node:main',
         ],
     },
 )
