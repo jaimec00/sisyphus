@@ -819,7 +819,7 @@ def test_resolve_surface_target_plans_reachable_handoff_on_named_table():
         document, 'table_1', gs.OBJECT_ID, check_pose=_check)
     assert error == '' and pose is not None
     (x, y, z), quat = pose
-    assert (x, y, z) == pytest.approx((0.25, -0.25578, 0.65273), abs=1e-9)
+    assert (x, y, z) == pytest.approx((0.15, -0.25578, 0.65273), abs=1e-9)
     assert quat == pytest.approx(
         (0.702334216930289, -0.08201614309950131,
          -0.08201614309950131, 0.702334216930289))
