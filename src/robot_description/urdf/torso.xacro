@@ -33,9 +33,9 @@
   <xacro:property name="torso_com_x" value="-0.038"/>
   <xacro:property name="torso_com_y" value="0.0"/>
   <xacro:property name="torso_com_z" value="0.388"/>
-  <xacro:property name="torso_i_xx" value="0.0216"/>
-  <xacro:property name="torso_i_yy" value="0.0105"/>
-  <xacro:property name="torso_i_zz" value="0.0098"/>
+  <xacro:property name="torso_i_xx" value="0.0200"/>
+  <xacro:property name="torso_i_yy" value="0.0107"/>
+  <xacro:property name="torso_i_zz" value="0.0099"/>
 
   <joint name="torso_mount_joint" type="fixed">
     <parent link="column_top"/>
