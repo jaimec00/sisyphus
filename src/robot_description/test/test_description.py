@@ -393,7 +393,7 @@ ANGLE_TOL_DEG = 1e-6
 #: a list of files that happen to be installed. Deleting an <xacro:include> is
 #: otherwise invisible here (the file stays installed and stays linted).
 SUBASSEMBLIES = (
-    'base.xacro', 'column.xacro', 'arm.xacro', 'gripper.xacro',
+    'base.xacro', 'column.xacro', 'torso.xacro', 'arm.xacro', 'gripper.xacro',
     'transmissions.xacro', 'ros2_control.xacro',
 )
 
@@ -2186,13 +2186,14 @@ def _arm_joints(model, side):
     return [model.joint_map['%s_%s' % (side, joint)] for joint in ARM_JOINTS]
 
 
-def test_so101_two_arms_mount_off_column_top_at_the_robot_model_shoulders(parsed_model):
-    """Both arms mount off ``column_top`` at the shoulder origin `RobotModel` enforces.
+def test_so101_two_arms_mount_off_torso_at_the_robot_model_shoulders(parsed_model):
+    """Both arms mount off ``torso_link`` at the shoulder origin `RobotModel` enforces.
 
     The fixed ``{side}_arm_mount_joint``'s origin is the shoulder frame in
-    ``column_top`` coordinates, so it must equal ``RobotModel.shoulder``'s: LEFT
-    at +``shoulder_offset_y``, RIGHT at -``shoulder_offset_y``, both at
-    ``shoulder_offset_z`` above the datum (mock_world.py). The ``side`` sign
+    ``torso_link`` (fixed at the ``column_top`` datum), so it must equal
+    ``RobotModel.shoulder``'s: LEFT at +``shoulder_offset_y``, RIGHT at
+    -``shoulder_offset_y``, both at ``shoulder_offset_z`` above the datum
+    (mock_world.py). The ``side`` sign
     convention is exactly the acceptance criterion for PR4 (RoboModel.shoulder's
     LEFT=+y / RIGHT=-y), so a sign error here is caught by name.
     """
@@ -2211,7 +2212,7 @@ def test_so101_two_arms_mount_off_column_top_at_the_robot_model_shoulders(parsed
         assert (abs(xyz[0]) < PLACEMENT_TOL_M
                 and abs(xyz[1] - want_y) < PLACEMENT_TOL_M
                 and abs(xyz[2] - want_z) < PLACEMENT_TOL_M), (
-            '%s_arm_mount_joint is at %s in column_top; expected '
+            '%s_arm_mount_joint is at %s in torso_link/column_top; expected '
             '(0, %s, %s) (RobotModel.shoulder).' % (
                 side, list(xyz), want_y, want_z))
         assert joint.parent == 'torso_link', (
