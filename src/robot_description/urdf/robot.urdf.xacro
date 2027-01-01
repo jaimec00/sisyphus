@@ -30,6 +30,7 @@
 
   <xacro:include filename="base.xacro"/>
   <xacro:include filename="column.xacro"/>
+  <xacro:include filename="torso.xacro"/>
   <xacro:include filename="arm.xacro"/>
   <xacro:include filename="gripper.xacro"/>
   <xacro:include filename="transmissions.xacro"/>

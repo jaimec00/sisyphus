@@ -1,0 +1,79 @@
+<?xml version="1.0"?>
+<!--
+  Upper-body riser between the lift carriage and the arm/camera mounts.
+
+  The RobotModel places each shoulder at `shoulder_offset_z = 0.50 m` above
+  `column_top` and the head camera at 0.05 m above it. Before this link existed
+  the URDF had fixed-joint frames there but no geometry between them, so the
+  arms and camera appeared to float in mid-air in every render (and no physical
+  riser was listed in the BOM). This link is the missing solid: a central riser
+  off the carriage, a crossbar at shoulder height, and side faces that meet the
+  camera housing. All dimensions are ESTIMATED aluminium-extrusion / printed
+  bracket placeholders until the bench build measures the real fabricated part.
+-->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <!-- Riser and crossbar geometry, in the torso_link frame (origin at the
+       column_top datum, +z up, +x forward). -->
+  <xacro:property name="torso_height" value="0.50"/>
+  <xacro:property name="torso_riser_x" value="-0.053"/>
+  <xacro:property name="torso_riser_y" value="0.0"/>
+  <xacro:property name="torso_riser_size_x" value="0.03"/>
+  <xacro:property name="torso_riser_size_y" value="0.08"/>
+  <xacro:property name="torso_riser_size_z" value="0.455"/>
+  <xacro:property name="torso_riser_z" value="0.2225"/>
+  <xacro:property name="torso_crossbar_x" value="-0.03"/>
+  <xacro:property name="torso_crossbar_y" value="0.0"/>
+  <xacro:property name="torso_crossbar_z" value="0.476"/>
+  <xacro:property name="torso_crossbar_size_x" value="0.08"/>
+  <xacro:property name="torso_crossbar_size_y" value="0.48"/>
+  <xacro:property name="torso_crossbar_size_z" value="0.052"/>
+  <!-- Estimated mass: 0.5 kg of printed/ali bracket + extrusion. -->
+  <xacro:property name="torso_mass" value="0.5"/>
+  <xacro:property name="torso_com_x" value="-0.038"/>
+  <xacro:property name="torso_com_y" value="0.0"/>
+  <xacro:property name="torso_com_z" value="0.388"/>
+  <xacro:property name="torso_i_xx" value="0.0200"/>
+  <xacro:property name="torso_i_yy" value="0.0107"/>
+  <xacro:property name="torso_i_zz" value="0.0099"/>
+
+  <joint name="torso_mount_joint" type="fixed">
+    <parent link="column_top"/>
+    <child link="torso_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <link name="torso_link">
+    <visual>
+      <origin xyz="${torso_riser_x} ${torso_riser_y} ${torso_riser_z}" rpy="0 0 0"/>
+      <geometry>
+        <box size="${torso_riser_size_x} ${torso_riser_size_y} ${torso_riser_size_z}"/>
+      </geometry>
+    </visual>
+    <visual>
+      <origin xyz="${torso_crossbar_x} ${torso_crossbar_y} ${torso_crossbar_z}" rpy="0 0 0"/>
+      <geometry>
+        <box size="${torso_crossbar_size_x} ${torso_crossbar_size_y} ${torso_crossbar_size_z}"/>
+      </geometry>
+    </visual>
+    <collision>
+      <origin xyz="${torso_riser_x} ${torso_riser_y} ${torso_riser_z}" rpy="0 0 0"/>
+      <geometry>
+        <box size="${torso_riser_size_x} ${torso_riser_size_y} ${torso_riser_size_z}"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="${torso_crossbar_x} ${torso_crossbar_y} ${torso_crossbar_z}" rpy="0 0 0"/>
+      <geometry>
+        <box size="${torso_crossbar_size_x} ${torso_crossbar_size_y} ${torso_crossbar_size_z}"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="${torso_com_x} ${torso_com_y} ${torso_com_z}" rpy="0 0 0"/>
+      <mass value="${torso_mass}"/>
+      <inertia ixx="${torso_i_xx}" iyy="${torso_i_yy}" izz="${torso_i_zz}"
+               ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+  </link>
+
+</robot>

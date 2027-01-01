@@ -89,6 +89,21 @@
   <xacro:property name="gripper_pivot_x" value="0.05"/>
   <xacro:property name="gripper_pivot_z" value="0.05"/>
 
+  <!-- Visual/collision connectors that close the gaps the folded meshes leave:
+       a hinge boss on the fixed-jaw body reaching each jaw pivot (the jaw
+       meshes sit 2 mm clear of Fixed_Jaw), and a strut on each moving jaw down
+       to its fingertip pad (the pad sits 16 mm clear of the jaw mesh at the
+       grip plane). ESTIMATED; the physical gripper is 3D printed with these
+       features in one part. Cylinders (not boxes) on purpose: the pad-box
+       contact rewrite in mjcf_model.py targets the four fingertip boxes on
+       the jaw bodies and must keep finding exactly four. -->
+  <xacro:property name="gripper_boss_radius" value="0.012"/>
+  <xacro:property name="gripper_boss_length" value="0.03"/>
+  <xacro:property name="gripper_bridge_x" value="0.086"/>
+  <xacro:property name="gripper_bridge_z" value="0.032"/>
+  <xacro:property name="gripper_bridge_radius" value="0.008"/>
+  <xacro:property name="gripper_bridge_length" value="0.026"/>
+
   <!-- SOURCED (xlerobot.urdf, R4 / D29): the body masses, kg. -->
   <xacro:property name="fixed_jaw_mass" value="0.0929859131176897"/>
   <xacro:property name="moving_jaw_mass" value="0.0202443794940372"/>
@@ -247,6 +262,34 @@
         <origin xyz="0 0 0" rpy="0 0 ${pi/2}"/>
         <geometry><mesh filename="${meshes_dir}/Fixed_Jaw_Motor.stl"/></geometry>
       </collision>
+      <visual>
+        <origin xyz="${gripper_pivot_x} ${gripper_tuck} ${gripper_pivot_z - gripper_boss_length / 2}"
+                rpy="0 0 0"/>
+        <geometry>
+          <cylinder radius="${gripper_boss_radius}" length="${gripper_boss_length}"/>
+        </geometry>
+      </visual>
+      <visual>
+        <origin xyz="${gripper_pivot_x} ${gripper_tuck} ${-(gripper_pivot_z - gripper_boss_length / 2)}"
+                rpy="0 0 0"/>
+        <geometry>
+          <cylinder radius="${gripper_boss_radius}" length="${gripper_boss_length}"/>
+        </geometry>
+      </visual>
+      <collision>
+        <origin xyz="${gripper_pivot_x} ${gripper_tuck} ${gripper_pivot_z - gripper_boss_length / 2}"
+                rpy="0 0 0"/>
+        <geometry>
+          <cylinder radius="${gripper_boss_radius}" length="${gripper_boss_length}"/>
+        </geometry>
+      </collision>
+      <collision>
+        <origin xyz="${gripper_pivot_x} ${gripper_tuck} ${-(gripper_pivot_z - gripper_boss_length / 2)}"
+                rpy="0 0 0"/>
+        <geometry>
+          <cylinder radius="${gripper_boss_radius}" length="${gripper_boss_length}"/>
+        </geometry>
+      </collision>
       <inertial>
         <mass value="${fixed_jaw_mass}"/>
         <inertia
@@ -273,9 +316,21 @@
         <origin xyz="0 0 0" rpy="0 0 ${pi/2}"/>
         <geometry><mesh filename="${meshes_dir}/Moving_Jaw.stl"/></geometry>
       </visual>
+      <visual>
+        <origin xyz="${gripper_bridge_x} 0 ${-gripper_bridge_z}" rpy="0 0 0"/>
+        <geometry>
+          <cylinder radius="${gripper_bridge_radius}" length="${gripper_bridge_length}"/>
+        </geometry>
+      </visual>
       <collision>
         <origin xyz="0 0 0" rpy="0 0 ${pi/2}"/>
         <geometry><mesh filename="${meshes_dir}/Moving_Jaw.stl"/></geometry>
+      </collision>
+      <collision>
+        <origin xyz="${gripper_bridge_x} 0 ${-gripper_bridge_z}" rpy="0 0 0"/>
+        <geometry>
+          <cylinder radius="${gripper_bridge_radius}" length="${gripper_bridge_length}"/>
+        </geometry>
       </collision>
       <inertial>
         <mass value="${moving_jaw_mass}"/>
@@ -309,9 +364,21 @@
         <origin xyz="0 0 0" rpy="0 0 ${pi/2}"/>
         <geometry><mesh filename="${meshes_dir}/Moving_Jaw.stl"/></geometry>
       </visual>
+      <visual>
+        <origin xyz="${gripper_bridge_x} 0 ${gripper_bridge_z}" rpy="0 0 0"/>
+        <geometry>
+          <cylinder radius="${gripper_bridge_radius}" length="${gripper_bridge_length}"/>
+        </geometry>
+      </visual>
       <collision>
         <origin xyz="0 0 0" rpy="0 0 ${pi/2}"/>
         <geometry><mesh filename="${meshes_dir}/Moving_Jaw.stl"/></geometry>
+      </collision>
+      <collision>
+        <origin xyz="${gripper_bridge_x} 0 ${gripper_bridge_z}" rpy="0 0 0"/>
+        <geometry>
+          <cylinder radius="${gripper_bridge_radius}" length="${gripper_bridge_length}"/>
+        </geometry>
       </collision>
       <inertial>
         <mass value="${moving_jaw_mass}"/>

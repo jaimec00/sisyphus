@@ -130,6 +130,10 @@
          * base_link <-> base_footprint (Never): fixed; the footprint is a
            virtual frame. -->
   <disable_collisions link1="column_rail_link" link2="column_top" reason="Adjacent"/>
+  <disable_collisions link1="column_top" link2="torso_link" reason="Adjacent"/>
+  <disable_collisions link1="torso_link" link2="left_shoulder_link" reason="Adjacent"/>
+  <disable_collisions link1="torso_link" link2="right_shoulder_link" reason="Adjacent"/>
+  <disable_collisions link1="torso_link" link2="head_camera_link" reason="Adjacent"/>
   <disable_collisions link1="base_link" link2="base_chassis_link" reason="Adjacent"/>
   <disable_collisions link1="base_link" link2="base_footprint" reason="Never"/>
 
