@@ -18,6 +18,14 @@ allowances/TBD quotes** — they are budget placeholders to size the order,
 **not** checked retail quotes; verify live prices and links before ordering.
 Nothing on this list has been purchased.
 
+**Order-day quote refresh (2027-01-01):** see
+[`first-body-build-guide.md`](first-body-build-guide.md) for the linked
+part-by-part order sheet, current prices/stock, assembly steps and software
+bring-up gaps. It supersedes older allowances where they differ (notably E7 is
+now the ATO 1 N·m 24 VDC power-off brake + 12 V→24 V boost, E8 Pico 2, E9
+Adafruit FT232H, E10 powered USB hub, and row 7 includes 2040 extrusion stock
+and corner brackets).
+
 ## Candidate list
 
 | # | Part | Qty | Unit | Subtotal | Where / notes |
