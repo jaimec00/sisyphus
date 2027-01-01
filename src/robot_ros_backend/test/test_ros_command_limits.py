@@ -107,10 +107,12 @@ def test_extend_column_command_steps_bounded_by_limits_velocity_cap():
     guard = default_command_guard(limits)
     v_cap = limits.motion.velocity_cap(MotionAxis.COLUMN)
     gw, joints, pub, _clock = _make_gateway(command_guard=guard)
-    # Extend from 0.30 to 0.42 (outside immediate initial step) and back down:
-    ok, reason = gw.extend_column(0.42, timeout_s=10.0)
+    # Extend from 0.30 to 0.42 (outside immediate initial step) and back down.
+    # Budget scales with the configured column cap (slow v1.2 lift = 0.012 m/s):
+    timeout_s = 0.50 / v_cap + 5.0
+    ok, reason = gw.extend_column(0.42, timeout_s=timeout_s)
     assert ok is True, reason
-    ok2, reason2 = gw.extend_column(0.20, timeout_s=10.0)
+    ok2, reason2 = gw.extend_column(0.20, timeout_s=timeout_s)
     assert ok2 is True, reason2
 
     cols = [m.data[0] for m in pub.published]
