@@ -17,12 +17,13 @@ fast-tier pytest exercises via `ctypes` with **zero hardware and zero skips**.
     addr `46` (sign-mag bit 15), SI `rad/s` converted via `4095 / (2*pi)`;
   * column (`column_lift`): `mode=step` -> Feetech mode `3` (`STEP`), writes
     relative step deltas to addr `42` (sign-mag bit 15) in exact step-quantised
-    SI increments, chunked to `<= max_linear_step_m` (default `0.02 m`) per
-    control cycle. Required because one single-turn revolution on nominal
-    `5 mm` RM1605 lead is only `5 mm` of column travel (`90` motor revolutions
-    across the `0.45 m` model travel).
-    **Bench caveat (D29):** `5 mm` screw lead is a pre-purchase engineering
-    assumption — measure actual screw pitch on the bench before enabling travel;
+    SI increments, chunked to `<= max_linear_step_m` (default `0.02 m`, one
+    revolution) per control cycle. Required because one single-turn revolution
+    on the selected `20 mm` SFS1620 lead is `20 mm` of column travel (`22.5`
+    motor revolutions across the `0.45 m` model travel).
+    **Bench caveat (D29):** `20 mm` screw lead is the v1.2 selected-part
+    decision — measure the delivered screw pitch and direction on the bench
+    before enabling travel;
   * arms and driven grippers: `mode=position` -> Feetech mode `0` (position),
     writes `Goal_Position` addr `42`.
 * **Position STEP multi-turn integration and anchor (`initial_position`).**
@@ -102,7 +103,7 @@ Hardware `<param>` values for `St3215System`:
 
 Joint `<param>` values: `servo_id`, `bus`, `mode` (`velocity` | `position` |
 `step`), `direction` (`±1`), `soft_min`, `soft_max`, `max_velocity`,
-`lead_m_per_rev` (column, default `0.005`), `zero_servo_steps` (revolute joints,
+`lead_m_per_rev` (column, default `0.020`), `zero_servo_steps` (revolute joints,
 default `2048`), `initial_position` (position/STEP anchor), and on mirrors
 `mimic_of`, `mimic_multiplier`, `mimic_offset`.
 
@@ -127,11 +128,13 @@ bus keys.
 3. **One servo at a time on the bus for re-ID.** Factory kits ship overlapping IDs
    (commonly `1`–`6`). Chaining un-re-ID'd kits causes bus collisions and can
    write two servos to the same ID.
-4. **Ball-screw column drop hazard:** a lead screw can backdrive under gravity
-   when torque is off. Keep the column supported/clamped before releasing torque,
-   and do **not** leave the column unsupported on torque release. `--torque-off-on-exit`
-   is off by default in the HIL tool (holds measured position instead); always
-   prefer PSU/E-stop cutoff for power-down.
+4. **Ball-screw column drop hazard:** a ball screw can backdrive under gravity
+   when torque is off. The selected 20 mm lead makes this worse than 5 mm;
+   **E7 fail-safe brake is required** (normally closed, 12 V coil on the switched
+   servo bus, >=0.5 N·m) and must be tested engaged before first power-on. Until
+   E7 is fitted, keep the column supported/clamped before releasing torque and
+   never leave it unsupported. `--torque-off-on-exit` is off by default in the
+   HIL tool (holds measured position instead); prefer PSU/E-stop cutoff.
 
 ### Step-by-step bench sequence
 
@@ -183,13 +186,14 @@ bus keys.
    * Put column servo `34` in STEP mode (`Mode` register `33 = 3`, done by plugin
      `configure()` on open).
    * Measure effective serial sync-read + write cycle rate on Bus C (`4` servos).
-     Multi-turn unwrap requires `< 0.5` motor rev (`2048` steps = `2.5 mm` linear
-     on 5 mm lead) per read sample: `ColumnHomingMachine` defaults `fast = 0.05 m/s`
-     (50 mm/s ≈ 10 rev/s) move `~0.2` rev (`819` steps) per `20 ms` tick at `50 Hz`
-     (`2.5×` under half-turn, `5×` at `100 Hz`). Verify sustained poll rate on the
-     bench and construct `ColumnHomingMachine` with lower speeds if needed (e.g.
-     `fast_speed_mps = 0.02`, `slow_speed_mps = 0.005` gives `> 6×` margin at
-     `50 Hz`) so dropped read cycles cannot cause half-turn unwrap reversal.
+     Multi-turn unwrap requires `< 0.5` motor rev (`2048` steps = `10 mm` linear
+     on 20 mm lead) per read sample: `ColumnHomingMachine` defaults
+     `fast = 0.012 m/s` (15 mm/s max no-load; ~0.6 rev/s) move `~0.012` rev
+     (`~50` steps) per `20 ms` tick at `50 Hz` (>100× under half-turn). Verify
+     sustained poll rate on the bench and construct `ColumnHomingMachine` with
+     lower speeds if the measured screw drive differs; the E7 normally-closed
+     brake must release before motion and engages automatically when the
+     switched 12 V bus drops.
    * Verify E2 bottom limit switch input transitions 0 -> 1 reliably by hand before
      commanding motion; run `seek_fast -> backoff -> seek_slow` toward the bottom
      switch with a watchdog armed and E-stop hand ready. On `homed`, record switch

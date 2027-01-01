@@ -242,7 +242,7 @@ class TestBodyDescription:
                 'a 3-omniwheel holonomic base',
                 'three omniwheels at 60, 180 and 300 degrees',
                 'four objects are on the table',
-                'Speed caps: base 0.6 m/s, column 0.15 m/s, arm 0.5 m/s.',
+                'Speed caps: base 0.6 m/s, column 0.012 m/s, arm 0.5 m/s.',
             ):
                 assert not re.search(pattern, innocent, re.IGNORECASE), (pattern, innocent)
 

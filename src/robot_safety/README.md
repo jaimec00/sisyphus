@@ -103,9 +103,9 @@ telemetry against caps; `CommandBoundaryGuard` (`command_limits.py`) is the
 command-side half for raw joint/column `Float64MultiArray` commands on
 `/arm_gripper_position_controller/commands` (`Ros2Gateway`):
 - `extend_column` steps published column position targets at no more than the
-  `limits.yaml` column velocity cap (`0.15 m/s`, derived from `MotionLimits`,
-  never a hard-coded constant in Python) per elapsed step, so a position
-  controller cannot step faster than `0.15 m/s` on that command path;
+  `limits.yaml` column velocity cap (`0.012 m/s` v1.2, derived from
+  `MotionLimits`, never a hard-coded constant in Python) per elapsed step, so a
+  position controller cannot step faster than `0.012 m/s` on that command path;
 - `set_gripper` rate-limits jaw position commands using the `arm` m/s cap
   divided by `jaw_lever_m` (`0.0962 m`) and stops + backs off closing if
   estimated force exceeds `gripper.max_force` (`40 N`);

@@ -343,7 +343,7 @@ ROBOT_MODEL_MAX_COLUMN_HEIGHT_M = 0.45
 #: package's dependency graph; that is an option, not a plan, and nobody owns
 #: it. PR6/PR7, which give the lift a real actuator model, are where to
 #: revisit the trade.
-SAFETY_COLUMN_SPEED_CAP_MPS = 0.15
+SAFETY_COLUMN_SPEED_CAP_MPS = 0.012
 
 #: Links that are pure frames and so carry no mass: the root and the ground
 #: projection. Every *other* link must have a real inertial (see

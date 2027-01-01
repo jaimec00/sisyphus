@@ -14,10 +14,11 @@ head-mounted camera link.
 | Subassembly | Current state |
 |---|---|
 | **Base** | LeKiwi 3-omniwheel holonomic base. `base_radius = 0.125 m`, `wheel_radius = 0.05 m`, sourced from LeRobot's `lekiwi.py`. Wheels sit at 60°/180°/300° on continuous joints named `base_{left,back,right}_wheel`. |
-| **Column** | Linear-rail lift, one prismatic joint `column_lift`. Travel in the model is **0.00–0.45 m**, reconciled with the BOM **600 mm** rail kit (~0.50 m usable stroke after blocks/nut housing; endstops strictly outside software travel, see #185). |
+| **Column** | Linear-rail lift, one prismatic joint `column_lift`, driven by the STS3215 through a **20 mm-lead SFS1620** ball screw (v1.2 decision, #185) with E7 fail-safe brake in the BOM. Travel in the model is **0.00–0.45 m** on the 600 mm rail kit (~0.50 m usable stroke after blocks/nut housing; endstops strictly outside software travel). Capability `0.015 m/s` no-load, policy cap `0.012 m/s`; 0.45 m stroke ~30 s no-load. |
+| **Torso riser** | `torso_link` fixed to `column_top` spans the 0.50 m shoulder height with a crossbar and overlaps the camera housing; arms mount off `torso_link` at the same `RobotModel` shoulders, so no frame is left visually floating. Physical riser/crossbar is BOM row 7. |
 | **Arms** | 2× SO-101, Feetech STS3215, 6-DOF, authored as a swappable xacro macro. |
-| **Gripper** | Stock SO-101 parallel-jaw, the arm's 6th DOF. The fingertip is a swappable link. |
-| **Head camera** | `head_camera_link` and a REP-103 optical frame exist on `column_top`. The sim runs on ground-truth poses. No camera hardware has been purchased. |
+| **Gripper** | Stock SO-101 parallel-jaw, the arm's 6th DOF. Hinge bosses (`gripper_base_link`) and jaw-to-fingertip struts close the mesh gaps; the fingertip is a swappable link. |
+| **Head camera** | `head_camera_link` and a REP-103 optical frame exist on `column_top` (body overlaps the torso riser). The sim runs on ground-truth poses. No camera hardware has been purchased. |
 
 Every actuated joint in the model is a Feetech STS3215 on one bus: 2 arms × 6
 + 3 base wheels + 1 column = 16 servos.
@@ -27,8 +28,8 @@ On hardware those 16 servos sit on three TTL buses (`left_arm` `11`–`16`,
 are state-only and receive no bus writes. The C++ `ros2_control`
 `SystemInterface` plugin `robot_sts3215_hardware/St3215System` (#196) drives
 them in Feetech velocity mode (`1`, wheels), `STEP` mode (`3`, column on
-nominal `5 mm` lead assumption pending bench verification, chunk-bounded to
-`0.02 m`) and position mode (`0`, arms/grippers), with a `0.2 s` latched command
+the selected `20 mm` SFS1620 lead pending delivered-screw bench verification,
+chunk-bounded to `0.02 m`) and position mode (`0`, arms/grippers), with a `0.2 s` latched command
 watchdog, comm-error-streak trip (zero wheel velocity + measured hold), soft
 limits inside mechanical endstops and safe reset = hold measured position.
 Pure C++ multi-turn tracking, endstop-switch clamps and column homing state
@@ -101,7 +102,7 @@ directly inside `RosRobotBackend` (`make_ros_backend` wires
 boxes from `PHYSICAL_GEOMS_BY_LABEL` + `limits.yaml` zones, base-goal clearance
 and velocity/force/e-stop telemetry checks). On direct controller command
 boundaries `Ros2Gateway` rate-limits column/jaw position commands through
-`CommandBoundaryGuard` (`limits.yaml` column `0.15 m/s` cap and `arm`-derived
+`CommandBoundaryGuard` (`limits.yaml` column `0.012 m/s` cap and `arm`-derived
 jaw rate) and backs off closing above `max_force` estimated jaw force. Jaw
 force maps to `SafetyState.gripper_forces` from sim `/joint_states` effort via
 the `0.0962 m` lever; real STS3215 current->torque->Newton mapping requires

@@ -34,8 +34,10 @@ velocity:
   # furniture, the robot should never be the fastest thing in the room.
   base: 0.6
   # A lift column moves a heavy mass through the height where hands are: slow
-  # enough that a pinch is a nudge, not an injury.
-  column: 0.15
+  # enough that a pinch is a nudge, not an injury. v1.2 hardware decision:
+  # STS3215 + 20 mm-lead SFS1620 gives 0.015 m/s no-load capability; policy sits
+  # at 80% of capability (strictly below URDF capability 0.015).
+  column: 0.012
   # In the range collaborative arms use for unfenced operation near people.
   arm: 0.5
 

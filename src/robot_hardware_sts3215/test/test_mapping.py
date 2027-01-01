@@ -207,11 +207,11 @@ def test_step_column_requires_measured_and_bounds_relative_chunk():
 
 def test_column_screw_lead_math_and_revolution_counts():
     m = ColumnScrewModel()
-    assert m.steps_per_metre == 819200.0
-    assert m.revolutions_for_stroke(0.6) == 120.0
-    assert m.revolutions_for_stroke(1.2) == 240.0
-    assert m.delta_m_to_steps(0.6) == 491520
-    assert abs(m.steps_to_delta_m(491520) - 0.6) < 1e-12
+    assert m.steps_per_metre == 204800.0
+    assert m.revolutions_for_stroke(0.6) == 30.0
+    assert m.revolutions_for_stroke(1.2) == 60.0
+    assert m.delta_m_to_steps(0.6) == 122880
+    assert abs(m.steps_to_delta_m(122880) - 0.6) < 1e-12
 
     m4 = ColumnScrewModel(lead_m_per_rev=0.004)
     assert m4.revolutions_for_stroke(0.6) == 150.0
