@@ -727,7 +727,7 @@ hardware_interface::CallbackReturn St3215System::on_init(
       ps.soft_lo = get_param_d(jinfo.parameters, "soft_min", -10.0);
       ps.soft_hi = get_param_d(jinfo.parameters, "soft_max", 10.0);
       ps.max_vel = get_param_d(jinfo.parameters, "max_velocity", 3.5);
-      ps.lead_m_per_rev = get_param_d(jinfo.parameters, "lead_m_per_rev", 0.005);
+      ps.lead_m_per_rev = get_param_d(jinfo.parameters, "lead_m_per_rev", 0.020);
       ps.zero_servo_steps = get_param_d(jinfo.parameters, "zero_servo_steps", 2048.0);
       if (!(ps.direction != 0.0) || !(ps.soft_lo < ps.soft_hi) || !(ps.max_vel > 0.0) ||
         !(ps.lead_m_per_rev > 0.0))

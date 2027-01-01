@@ -135,7 +135,7 @@ but knowing it exists keeps you from writing plans it will refuse.
   refused: the call still runs, `skill.height` comes back as the clamped value,
   and `reason` says so. Check `observation.robot.column_height` to see where
   the column really is.
-- Speed caps: base 0.6 m/s, column 0.15 m/s, arm 0.5 m/s.
+- Speed caps: base 0.6 m/s, column 0.012 m/s, arm 0.5 m/s.
 - Gripper force ceiling: 40 N.
 - An unsafe command is **aborted** — `status: "failed"`, `code: "rejected"` —
   and nothing moves.

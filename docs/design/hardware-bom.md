@@ -1,17 +1,22 @@
-# Hardware BOM — first body (v1.1, pre-purchase readiness draft)
+# Hardware BOM — first body (v1.2, pre-purchase decisions locked)
 
-**Status: candidate parts list — revised v1.1 on 2026-12-28 (roadmap #197 / #187).**
+**Status: candidate parts list — revised v1.2 on 2026-12-31 (roadmap #197 / #187).**
 This is a candidate list for a first physical robot matching the body the sim
-models. It is not a purchase declaration. Remaining software work comes before
-a hardware purchase (see `spec.md` / tracker #197): wiring the skill API to the
-physical stack behind safety, perception/localization without sim ground truth,
-chore guards and hardware control/watchdog seams, and open sim reliability items.
+models. It is not a purchase declaration. v1.2 closes the remaining pre-purchase
+engineering decisions: column drivetrain (20 mm-lead SFS1620 + STS3215 + E7
+fail-safe brake), torso riser hardware for the 0.50 m shoulder height, arm /
+gripper keep-vs-upgrade, and onboard compute timing. Remaining work before
+ordering is quote verification, bench measurement checks and the physical bench
+bring-up itself (see `spec.md` / tracker #197).
 
-**Price provenance rule (D29):** rows 1–6 below carry prices checked 2026-12-18
-(USD US retail, before tax/shipping). Rows added in v1.1 (**E1–E6** below) carry
-**unverified price allowances or TBD quotes** — they are budget placeholders to
-size the order, **not** checked retail quotes; verify live prices and links
-before ordering. Nothing on this list has been purchased.
+**Price provenance rule (D29):** rows 1, 2, 4, 5 and 6 carry prices checked
+2026-12-18 (USD US retail, before tax/shipping); row 3's rail/block split is a
+v1.2 allowance built around the 2026-12-31 GTPBAO SFS1620 listing ($167.48 CAD
+on Amazon.ca — verify USD quote), and row 7 is an allowance. Rows added in
+v1.1/v1.2 (**E1–E10** below) carry **verified quotes where stated or unverified
+allowances/TBD quotes** — they are budget placeholders to size the order,
+**not** checked retail quotes; verify live prices and links before ordering.
+Nothing on this list has been purchased.
 
 ## Candidate list
 
@@ -19,14 +24,15 @@ before ordering. Nothing on this list has been purchased.
 |---|---|---:|---:|---:|---|
 | 1 | **SO-ARM101 (SO-101) arm kit** — 6-DOF follower arm: 6× 12 V STS3215 servos, servo driver board, 3D-printed structural parts, cables | 2 | $295 | $590 | Seeed "SO-ARM101 Pro Unassembled Bundle" (seeedstudio.com/SO-ARM101-Pro-Unassembled-Bundle.html). Kits are sold as a leader+follower pair — one bundle gives one 12 V follower arm (what the model is) plus one 7.4 V leader arm (keep for teleop or spare). The "Pro Kit" ($299) is the pre-assembled variant; the "Pro Servo Motor Kit" ($189) drops the printed parts (if you print them yourself). |
 | 2 | **LeKiwi Kit (12 V)** — 3-omniwheel holonomic base: 3× STS3215 30 kg servos, 3× 100 mm omni wheels, 12 V 4500 mAh battery, 12→5 V DC-DC, 3D-printed base parts, cables | 1 | $175 | $175 | Seeed (seeedstudio.com/Lekiwi-Kit-p-6501.html) — in stock. Does **not** include a Raspberry Pi or camera. |
-| 3 | **Column: linear-rail kit** — 2× HGR20 600 mm rails, 1× RM1605 600 mm ball screw (BF12/BK12, DSG16H nut housing, coupling), 4× HGH20CA blocks | 1 | $80.98 | $80.98 | Amazon B08Q38744X. This kit is **600 mm**; model column travel is reconciled to **0.00–0.45 m** (#185), matching `0.45 travel + 0.08 carriage + 0.07 overtravel = 0.60 m` mast length. Nominal ~0.50 m usable stroke after blocks/nut housing is **unverified — measure on bench before order**. |
-| 4 | **STS3215 12 V 30 kg servo** — column drive (1) + spare (1) | 2 | ~$25 | ~$50 | Same servo as the arms/base (single bus). Seeed STS3215-30KG-Serial-Servo or RobotShop (~$32). |
+| 3 | **Column rails + ball screw: HGR20 600 mm rails/blocks + SFS1620 600 mm 20 mm-lead ball screw** — 2× HGR20 600 mm rails, 4× HGH20CA blocks, 1× SFS1620 16 mm diameter / **20 mm lead** 600 mm ball screw with nut, BK12/BF12 supports, coupling | 1 | ~$230 allowance | ~$230 | Splits the earlier RM1605 5 mm-lead kit (rejected: 3.75 mm/s, hardware-bom decision below). GTPBAO SFS1620 600 mm listing $167.48 on Amazon.ca (CAD, checked 2026-12-31; **verify a USD quote and exact 600 mm stock**); HGR20 600 mm 2-rail + 4-block set ~$60–80 allowance. Model column travel **0.00–0.45 m** matches `0.45 travel + 0.08 carriage + 0.07 overtravel = 0.60 m` mast length. Nominal ~0.50 m usable stroke and actual 20 mm lead are **unverified — measure delivered screw on bench before order/build**. |
+| 4 | **STS3215 12 V 30 kg servo** — column drive (1) + 2 spares (arm/gripper/column) | 3 | ~$25 | ~$75 | Same servo as the arms/base (single bus). Seeed STS3215-30KG-Serial-Servo or RobotShop (~$32). Kept on the column because it reuses the tested STEP/homing/hardware-interface stack; 20 mm lead gives 15 mm/s. |
 | 5 | **Orbbec Gemini 335** — head RGB-D camera | 1 | $264 | $264 | B&H 100100476 (RobotShop $304). Can be deferred until the perception path is built — the sim runs on ground-truth poses. |
-| 6 | **Column carriage, arm mounts, fingertip pads** — 3D-printed bracketry (or a print service) + fasteners/wire | 1 | ~$50 | ~$50 | Print at home or a service; the fingertip is a swappable link — the stock flat pads are in the model, a shaped pad is a later swap. |
+| 6 | **Column carriage, arm mounts, gripper brackets, fingertip pads** — 3D-printed bracketry (or a print service) + fasteners/wire, including the jaw hinge bosses, fingertip struts and compliant pad prints | 1 | ~$50 | ~$50 | Print at home or a service; the fingertip is a swappable link — the stock flat pads are in the model, a shaped pad is a later swap. The hinge-boss/fingertip-strut geometry now in `gripper.xacro` is part of this printed set. |
+| 7 | **Torso riser + arm crossbar** — 0.50 m structural riser (2020 extrusion or printed/machined plate) + 0.48 m crossbar + gussets/fasteners | 1 | ~$50 allowance | ~$50 | Required by the physical 0.50 m `shoulder_offset_z` gap between `column_top` and the shoulder mounts now modeled as `torso_link` (was missing geometry; arms floated in renders). Fabricate from the `torso.xacro` dimensions and measure the real build; ~$50 is an allowance, not a dated quote. |
 
-**Core robot rows 1–6 total (Dec 18 prices):** ~$1,210 (arms + base + column +
-camera + misc); without the camera ~$950. The cheaper arms variant (Pro Servo
-Motor Kit $189, own printing) saves ~$210.
+**Core robot rows 1–7 total (allowance):** ~$1,434 (arms + base + revised
+column + camera + printed brackets + torso riser); without the camera ~$1,170.
+The cheaper arms variant (Pro Servo Motor Kit $189, own printing) saves ~$210.
 
 ## v1.1 bring-up additions (safety, power, homing, localization, wiring)
 
@@ -46,14 +52,28 @@ purchase. Buy these or verified equivalents before powering the robot.
 | **E4** | **Localization sensor plan — DECIDED for v1 purchase: buy Option A (LD19 2D LiDAR) + buy `E3` BNO086 IMU** — A: LDROBOT LD19 (`sensor_msgs/LaserScan` + AMCL on derived/static map); B (RGB-D-only base visual odometry/SLAM) **deferred** — Orbbec Gemini 335 is kept for manipulation perception (#194), not primary base localization | 1 | **Option A verified examples:** LDROBOT **LD19 $99.00** ([Sunhokey](https://sunhokey.cn/products/dtof-lidar-ld19); secondary street range ~$40–$70 cited on [mechsen](https://mechsen.com/best-lidar-sensor-for-robots)) or Slamtec **RPLIDAR A1M8** ~**$94.05** after coupon on Amazon / **$110.01** on Amazon.de ([Amazon search](https://www.amazon.com/rplidar-a1m8), [Amazon.de WayPonDEV B0C9CB2Z29](https://amazon.de/-/en/WayPonDEV-Slamtec-RPLIDAR-A1M8-Scanner/dp/B0C9CB2Z29)) -> **Option A ~$94–$110 verified** (A1M8 coupon price fluctuates; confirm list price at checkout). **Option B: $0 extra** if RGB-D camera kept. | Replaces `ground_truth_odom` on hardware with `robot_localization` EKF (`3.8.3` already locked in `pixi.lock`) fusing wheel odometry `/odom` + `E3` BNO086 gyro, plus AMCL (`nav2-amcl` `1.3.12` already locked) on LD19 `LaserScan` for global map-pose correction. Sim non-ground-truth evidence: `wheel_odom` (no ground truth) navigated to `kitchen` on CI (#237, run `52434884494`), but with pre-registered localization budgets `loc_err_xy <= 0.60 m` / `loc_err_yaw <= 35°` — too coarse to rely on wheel encoders alone around furniture on a real floor, and LiDAR AMCL is lighter and more deterministic on low-texture walls than RGB-D visual SLAM. #195 validates the sim EKF/AMCL profiles in CI; that software validation does not leave sensor selection open. |
 | **E5** | **12 V servo bus supply & power budget** — bench **12 V PSU (`>=20 A` minimum / `>=30 A` preferred class, sizing tiers below)** + branch fuses; onboard LeKiwi 12 V 4500 mAh battery for untethered later | 1 | **Verified $217.72** — Circuit Specialists **CSI3020SW** (`0–30 V` voltage-adjustable switching bench supply rated `20 A` max; fetched page HTTP 200 on 2026-12-29, listed **10 In Stock, ready to be shipped**, free shipping listed on orders over $149). Link: [CSI3020SW](https://www.circuitspecialists.com/CSI3020SW.html). **CC-current-limit honesty:** distributor page confirms voltage adjustability and 20 A rating but **does not state an adjustable CC current-limit knob** — do not rely on supply CC limiting unless verified on a bench CC-CV unit; always combine branch fuses + software `Torque_Limit` (register 48) caps + `E1` NC-cutoff contactor. **$0** if a suitable `>=20 A` PSU is already owned (**verify amperage label, not assumed**). **Warning:** cheap `30V/10A` adjustable units (e.g. NICE-POWER `SPS-C3010` **$36.53**, [Amazon B0CDW12H3X](https://amazon.com/NICE-POWER-Adjustable-Switching-Regulated-Adjustments/dp/B0CDW12H3X)) are **10 A max and undersized** for full base+column bus (`10.8 A` all-stall). | LeKiwi battery is specced in kit for a 3-servo base; powering 13 additional arm/column servos from it without current budget can brown-out or trip voltage sag. |
 | **E6** | **Servo bus / USB-TTL driver topology & cables** — **3 serial bus chains** recommended (see bus plan below) instead of one 16-servo chain: 3 USB-to-TTL STS3215 bus boards (arm kits include 2 boards; add **1** matching 12 V-capable driver board + spare TTL cable set) | +1 board | **Board price verified $4.99–$5.00** — **preferred matching arm-kit board:** Seeed **Servo Driver Board for LeRobot** SKU `100011625` **$5.00** ([Seeed](https://www.seeedstudio.com/Servo-Driver-Board-for-LeRobot-p-6685.html), `5–12 V DC` screw-terminal input, USB/UART jumper — **not** the ESP32 XIAO variant); alt. Waveshare **Bus Servo Adapter (A)** **$4.99** ([Waveshare](https://www.waveshare.com/bus-servo-adapter-a.htm), USB-C+UART, `9–12.6 V`). Landed ~**$15–$25** incl. shipping (single-board shipping dominates). | Replaces "one bus, 16 servos" physical daisy chain with 3 clean chains (arms separate from base/column), isolating a stalled arm bus from base wheel commands and simplifying ID ranges. |
+| **E7** | **Fail-safe column brake** — normally-closed spring-applied electromagnetic brake on the ball-screw input/coupling, **>=0.5 N·m** holding torque, 12 V coil powered from the switched after-`E1` servo bus (de-energised = braked) | 1 | **~$80 allowance** — 0.5 N·m NEMA17-class brake modules list around $60–$85 (e.g. StepperOnline 17BK05 family is 24 V coil; choose a **12 V coil** equivalent or add a small isolated 12 V→24 V boost on the switched bus); exact shaft coupling/adapter **TBD on bench**. Verify holding torque > reflected gravity torque (~0.11 N·m at 20 mm lead, ~2.8–3.4 kg moving + 0.5 kg payload). | A vertical ball screw backdrives under gravity when the servo is unpowered/tripped: cutting 12 V via `E1` must engage a mechanical brake, not let the arm-loaded carriage drop. Coil on the switched bus makes E-stop/comm-loss/torque-off fail-safe brake automatically. |
+| **E8** | **Limit-switch USB input interface** — dedicated small USB-serial GPIO board for the three E2 NC switches (e.g. Raspberry Pi Pico/Pico 2 or Arduino Nano-class, NOT the Pi 4/Cecilia host), with headers/USB cable | 1 | **~$15 allowance** (e.g. Pico 2 ~$5–7 + headers/cable; verify final SKU). 3.3 V NC switches with pull-ups; host reads NO/NC state at >=50 Hz and feeds `ColumnHomingMachine` with >=5 ms debounce. Later onboard mini-PC may read the same switches natively via GPIO. | E2 switches have no host port otherwise: tethered bench bring-up needs a real digital input path for `ColumnHomingMachine` before powered lift motion. The Pi 4 is not a controller host for this robot. |
+| **E9** | **IMU USB-I2C interface** — USB-to-I2C/Qwiic bridge for the BNO086 (e.g. Adafruit FT232H Breakout or equivalent) + Qwiic/STEMMA cable | 1 | **~$25 allowance** (bridge ~$15–20 + cable ~$4–6). Later onboard mini-PC can use native I2C; keep the USB bridge for bench/tethered EKF bring-up. | E3 BNO086 is I²C/SPI/UART; a tethered laptop has no native I²C header, so without this bridge the IMU cannot feed `robot_localization` EKF during first bench tests. |
+| **E10** | **Powered USB hub + cables** — 7-port powered USB 3 hub + USB-C/USB-A/2.0 cables and strain relief for 3 servo bus boards + E8 + E9 + LiDAR + camera | 1 | **~$40 allowance** (hub ~$25–35 + cables ~$10–15; $0 if already owned). | Seven USB endpoints on a laptop; unpowered hub and thin cables brown out / drop serial under servo current spikes. Powered hub also isolates bench host ports. |
 
-**Original 6-line total stays ~$1,210 (camera incl.) / ~$950 (no camera).**
-For v1.1 additions, summing the verified pre-shipping component quotes above:
+**Core rows 1–7 total (v1.2 allowances):** ~$1,434 (camera incl.) / ~$1,170
+(no camera); the original v1.1 6-line total was ~$1,210 / ~$950 before the
+column-lead and torso-riser changes.
+For v1.1/v1.2 additions, summing the verified pre-shipping component quotes above:
 
 - **`E1`+`E2`+`E3`+`E6` verified electronics only:** `$23.49 + $7.83 + $34.95 + $5.00 = $71.27` (`$79.27` including the `$8.00` mid-estimate for `E1` fuses/holders — fuses remain an allowance, not a dated SKU quote).
 - **Localization buy plan (`E3` BNO086 `$34.95` already in the `$71.27` above + `E4` Option A LD19 `$99.00`):** adds **`$99.00`** over that base set -> **$170.27** verified parts (`$178.27` with `$8` fuse allowance).
-- **With owned suitable `>=20 A` bench PSU ($0 extra):** **$170.27** verified parts (**$178.27** with fuse allowance) + shipping/tax on the non-PSU items (estimated `$35–$65` landed shipping/tax allowance, not a quote).
-- **With verified `E5` `CSI3020SW` PSU (`$217.72`):** `$170.27 + $217.72 =` **$387.99** verified parts (**$395.99** with `$8` fuse allowance) before tax (`CSI3020SW` page lists free shipping on orders over $149; other rows' shipping remains estimated). If operator substitutes a `>=30 A` CC-CV bench PSU, use its own dated quote in place of `$217.72`.
+- **v1.2 safety/interface additions (`E7` brake ~$80, `E8` endstop interface ~$15, `E9` IMU USB-I2C ~$25, `E10` powered hub ~$40):** adds **~$160 allowance** (not dated SKU quotes; coupling/coil/SKU TBD) -> **$330.27** parts (`$338.27` with fuse allowance) before `E5`.
+- **With owned suitable `>=20 A` bench PSU ($0 extra):** **$330.27** parts (**$338.27** with fuse allowance) + shipping/tax on the non-PSU items (estimated `$35–$65` landed shipping/tax allowance, not a quote).
+- **With verified `E5` `CSI3020SW` PSU (`$217.72`):** `$330.27 + $217.72 =` **$547.99** parts (**$555.99** with fuse allowance) before tax (`CSI3020SW` page lists free shipping on orders over $149; other rows' shipping remains estimated). If operator substitutes a `>=30 A` CC-CV bench PSU, use its own dated quote in place of `$217.72`.
+
+**Approximate landed first-body budget (v1.2, with verified E5 PSU):** core
+rows 1–7 `~$1,434` + electronics/brake/interfaces/PSU `~$548` + shipping/tax
+allowance `$35–$65` = **~$2,020–$2,050** before optional onboard compute.
+With an owned `>=20 A` bench PSU it is **~$1,770–$1,830**. Onboard compute is
+deferred (see decision log below). All non-verified prices/allowances must be
+re-quoted at order day per D29.
 
 #### `E1` / `E5` / `E6` safety & electrical verification notes (pre-purchase)
 
@@ -103,7 +123,7 @@ For v1.1 additions, summing the verified pre-shipping component quotes above:
   (`robot_localization` EKF fusing wheel odometry + E3 IMU) and `AMCL` can be
   tested in CI **without any `pixi.toml` or `pixi.lock` change**.
 
-### Verified STS3215 datasheet specifications (ST-3215-C018, 12 V class) and column speed check
+### Verified STS3215 datasheet specifications (ST-3215-C018, 12 V class) and column speed check (20 mm lead selected)
 
 Source: Feetech official wiki model page for **ST-3215-C018** (`doc revision A/0`,
 <https://ftservo.github.io/ftservo-wiki/en/products/models/st-3215-c018/main>,
@@ -120,7 +140,7 @@ retail price quotes (prices above still follow D29).
 | No-load running current | `180 mA` @ 12 V | Light-load current baseline; stall sizing is what dominates PSU/fuse peaks. |
 | Operating / input voltage | Datasheet table `4–14 V`; wiki key-spec table `9–12.6 V` (wiki flags website `4–14` vs PDF `12` discrepancy as *claims requiring confirmation*) | Use a **regulated `12.0 V`** nominal supply (inside every listed range). Avoid >12.6 V peaks (e.g. unregulated charger/float rails) unless datasheet range confirmed. **Confirm all arm/base kit links are the 12 V STS3215 variant, not the 7.4 V / 19.5 kg·cm variant**, before order. |
 | Encoder / limit angle / ID | 12-bit magnetic (`0–4095` = 4096 steps/rev); limit angle `NO limit`; IDs `0–253` | Matches `4096` steps/rev and bus IDs up to `253` (`254` broadcast). Multi-turn travel needs homing + turn-count handling (`0x0A`), not raw 1-turn position alone. |
-| Backlash | `≤ 0.5°` (datasheet table) | Screw angular lash ≈ `0.007 mm` on a 5 mm lead — small, but coupling/spline lash still needs homing against one direction. |
+| Backlash | `≤ 0.5°` (datasheet table) | Screw angular lash ≈ `0.028 mm` on the selected 20 mm lead — small, but coupling/spline lash still needs homing against one direction. |
 
 ### Power budget (now using verified `2.7 A` stall current)
 
@@ -146,41 +166,82 @@ retail price quotes (prices above still follow D29).
   range) and measure peak voltage sag under loaded lift+carry before untethered
   runs; keep logic 5 V rails isolated and fused.
 
-### Ball-screw column speed reality check (pre-purchase decision required — #185)
+### Column drivetrain decision — 20 mm-lead SFS1620 + STS3215 + E7 brake (CLOSED #185)
 
-With verified STS3215 no-load speed `0.222 s/60°` (`≈ 0.75 rev/s`) and the candidate
-**`RM1605` 5 mm lead** ball screw (nominal pitch — confirm kit lead listing):
+**Decision (2026-12-31):** keep the STS3215 column servo and switch the ball
+screw from the rejected RM1605 **5 mm** lead to an **SFS1620 16 mm×20 mm-lead**
+600 mm ball screw. Rejected alternatives: direct STS3215 on 5 mm lead
+(`3.75 mm/s`, `~120 s` full stroke, untenable), and a 24 V stepper/CAN drive
+(new supply, driver and controller code; unnecessary once lead is 4× larger).
+Keeping the 16-servo STS3215 bus preserves the tested `Sts3215System` STEP
+mode, multi-turn tracker and homing core.
 
-- Linear no-load column speed is only `0.75 rev/s × 0.005 m/rev ≈ 0.00375 m/s`
-  (**`~3.75 mm/s`**, slower under load/friction).
-- Screw steps per metre: `4096 / 0.005 = 819,200 steps/m`.
-  - `0.30 m` column move = `60` screw revolutions = `245,760` steps -> **`~80 s`**
-    at no-load speed (longer under load).
-  - `0.45 m` column move = `90` screw revolutions = `368,640` steps -> **`~120 s`**
-    at no-load speed.
-  - `0.60 m` stroke would be `120` revolutions (`~160 s`).
-- Compare to current model/policy numbers: URDF `column_lift_velocity` is
-  `0.25 m/s` and `limits.yaml` column speed cap is `0.15 m/s`. Reaching even
-  `0.05 m/s` (`5 cm/s`) at a 5 mm lead needs `10 rev/s` = **`600 rpm`** at the
-  screw (`~13×` the STS3215's `45 rpm` output speed); reaching `0.15 m/s` needs
-  `30 rev/s` = **`1800 rpm`** (`~40×`).
+With verified STS3215 no-load speed `0.222 s/60°` (`≈ 0.75 rev/s`):
 
-**Therefore, before purchase, #185 must either:**
-1. **Change the column actuator / drive ratio:** use an actuator with a much
-   higher screw-shaft rpm (e.g. NEMA stepper + driver or high-rpm DC gearmotor +
-   encoder as intended by typical RM1605 linear kits — motor/drive choice **TBD
-   before order**, would replace the column STS3215 on that axis), or belt-pulley
-   step-up ratio (sacrificing torque — size against `10 kg·cm` rated servo torque);
-   **or**
-2. **Keep an STS3215 on a 5 mm screw with honest slow-lift limits:** set model
-   `column_lift_velocity` and `limits.yaml` column speed cap to realistic
-   `~0.003 m/s`, raise `extend_column` / action timeouts above worst-case full
-   stroke (`> 180 s` for `0.45 m`), and accept multi-second-per-cm lifts (well
-   outside current `0.15 m/s` policy assumptions). Tested at `~5–20 s` chore
-   budgets today, a `60–120 s` column move breaks chore timing expectations.
+- Linear no-load column speed = `0.75 rev/s × 0.020 m/rev = 0.015 m/s`
+  (`15 mm/s`, slower under load).
+- Screw steps per metre: `4096 / 0.020 = 204,800 steps/m` (`204.8 steps/mm`;
+  `1 step ≈ 4.88 µm`). One `20 mm` STEP chunk is exactly one motor revolution
+  (`4096` steps).
+- `0.45 m` full stroke = `22.5` screw revolutions = `92,160` encoder steps ->
+  **`~30 s`** no-load; a typical `0.10 m` lift = `5` revolutions -> **`~6.7 s`**.
+- Torque check: lifting ~`2.9 kg` moving assembly + `0.5 kg` payload (`~33 N`)
+  through a 20 mm screw at ~90% efficiency needs
+  `τ = 33 × 0.020 / (2π × 0.9) ≈ 0.12 N·m`, against `0.98 N·m` rated /
+  `2.94 N·m` stall STS3215 torque — **~8× rated margin**. A 20 mm-lead ball
+  screw is strongly backdrivable, so **E7 fail-safe brake is required** and
+  always engages when the switched 12 V bus drops; vertical drop torque at the
+  screw is `~0.11 N·m`, so the `>=0.5 N·m` brake has ~4.5× margin.
+- Model/policy values are now reconciled to hardware: URDF
+  `column_lift_velocity = 0.015 m/s` (capability), `limits.yaml`
+  `velocity.column = 0.012 m/s` (policy, strictly below capability, 80% of
+  no-load), homing defaults `fast = 0.012`, `slow = 0.004`, `phase_timeout =
+  60 s`, `total_timeout = 180 s`, `max_seek_travel = 0.60 m` (full-stroke
+  homing from the top takes `~37 s` at fast speed, inside the 60 s phase).
+- **Bench checks before flashing values:** measure delivered screw lead
+  (confirm 20 mm), direction sign, and that the nut/housing clears the 600 mm
+  rail carriage for `>=0.465 m` usable stroke. A 20 mm lead may have higher
+  friction/heat at speed; confirm actuator temperature and current while lifting
+  rated payload. If the delivered SFS1620 differs, recompute these numbers
+  rather than inheriting them.
 
-Leaving a rotary 45 rpm servo on a 5 mm screw while modelling `0.25 m/s` velocity
-is a **model-vs-hardware mismatch of ~67×** and is not a valid purchase config.
+### First-body hardware decisions locked (v1.2, 2026-12-31)
+
+- **Torso riser / arm mounts (new row 7):** add a `torso_link` from `column_top`
+  to shoulder height (`0.50 m`) with a crossbar at `z = 0.50 m` and a front face
+  that overlaps the head-camera housing. This was missing geometry in the URDF:
+  the 0.50 m `shoulder_offset_z` and 0.05 m camera mount were rigid fixed-joint
+  frames with empty air between them. The physical part is a 0.50 m 2020/2040
+  extrusion or printed/machined plate + 0.48 m crossbar and gussets, row 7
+  (`~$50` allowance). Photo/render confirmation is tracked with the torso link
+  tests; bench-verify fabricated height matches `torso.xacro`.
+- **Arms / grippers (kept, not upgraded):** keep 2× SO-ARM101 Pro kits
+  (`$590`) and stock parallel jaws. Rejected AgileX PiPER (listed `$1,999` per
+  arm + `~$200` gripper each, ~`$4,400` pair) for first body: it is a stronger
+  arm (1.5 kg payload, 626 mm reach, 0.1 mm vendor-claimed repeatability), but
+  swapping it would invalidate the SO-101 URDF/MJCF, IK, MoveIt configuration,
+  grasp tests and simulated demos — large software rework before a first
+  physical body. Record PiPER as the first upgrade if bench tests prove SO-101
+  payload (`~0.5 kg` Seeed spec) or repeatability blocks chores. Add two spare
+  STS3215 12 V servos (row 4 qty 3) and print compliant fin-ray fingertip pads
+  from the existing tip macro when needed; keep `40 N` jaw-force cap as an
+  uncalibrated bench target until load-cell calibration (Kt/current→torque).
+- **Compute / tethering:** first bench bring-up uses an existing laptop/bench
+  PC over USB serial (`/dev/serial/by-id/...`) and tethered power; **do not**
+  use the Pi 4 (Cecilia) as the robot's real-time sim/controller host. Defer an
+  onboard N100/N150 mini-PC (`~$180–$250` allowance) until untethered trials;
+  it has more ROS 2/Nav2/perception headroom than a Pi 5 at similar kit cost.
+- **Sensors / base / host interfaces (unchanged parts + new E8–E10):**
+  Orbbec Gemini 335 (`$264` allowance) for manipulation perception, LD19
+  LiDAR + BNO086 IMU for non-ground-truth base localization, LeKiwi 12 V base
+  and 3-bus electrical plan as in v1.1. Because first bench bring-up is
+  tethered to a laptop, add the missing host interfaces: **E8** dedicated
+  USB-serial GPIO board (Pico/Arduino class) for the three E2 NC limit switches,
+  **E9** USB-to-I2C/Qwiic bridge for BNO086, **E10** powered USB hub + cables.
+  These are not the Pi 4/Cecilia host.
+- **Spare/print kit:** E6 extra USB-TTL board + spare TTL cable set, row 6
+  print set includes jaw hinge bosses/fingertip struts; add spare STS3215s
+  (row 4 qty 3).
 
 ### Electrical bus topology vs model's "one bus" wording
 
@@ -249,9 +310,10 @@ physical TTL serial buses** (logical robot model unchanged):
 - Servo operating modes differ by bus: arm joints and driven grippers in position
   mode (`Mode` register address `33` value `0`), base wheels in velocity mode
   (`value 1`), and the ball-screw column in **Feetech `STEP` mode (`value 3`)**
-  because single-turn position mode spans one screw lead only (5 mm at nominal
-  RM1605 pitch -> 120 revolutions for 600 mm screw length, **90 revolutions for the
-  reconciled 0.45 m model travel** — see #185 and multi-turn math below). The
+  because single-turn position mode spans one screw lead only (20 mm on the
+  selected SFS1620 -> 30 revolutions for 600 mm screw length, **22.5 revolutions
+  for the reconciled 0.45 m model travel** — see #185 and multi-turn math
+  below). The
   STS3215 mode values `0=position, 1=velocity, 2=pwm, 3=step` and register map
   are verified against Feetech's control table (`rustypot` STS3215 definition):
   `Goal_Position` address `42` (2 B sign-magnitude bit 15), `Goal_Speed` address
@@ -278,31 +340,31 @@ physical TTL serial buses** (logical robot model unchanged):
 **Ball-screw lead and step conversion** (`ColumnScrewModel` in
 `robot_hardware_sts3215.mapping`, unit-tested in #213):
 
-- Nominal lead `lead_m_per_rev = 0.005 m/rev` (`RM1605` = 16 mm nominal diameter,
-  **5 mm pitch**), encoder `4096 steps/rev`:
-  - `steps_per_metre = 4096 / 0.005 = 819,200 steps/m` (`819.2 steps/mm`;
-    `1 step ≈ 1.22 µm`).
+- Selected lead `lead_m_per_rev = 0.020 m/rev` (`SFS1620` = 16 mm nominal
+  diameter, **20 mm lead**), encoder `4096 steps/rev`:
+  - `steps_per_metre = 4096 / 0.020 = 204,800 steps/m` (`204.8 steps/mm`;
+    `1 step ≈ 4.88 µm`).
   - Displacement `delta_m` -> signed screw steps `round(direction * delta_m *
     steps_per_metre)`; joint metres from screw steps is the exact inverse.
   - Revolutions for stroke `s` = `s / lead_m_per_rev`:
-    - `0.45 m` full reconciled travel = **`90` revolutions** = `368,640` encoder steps.
-    - `0.30 m` default `start_column_height` = `60` revolutions = `245,760` steps.
-    - Full `600 mm` screw length = `120` revolutions (never traversed — software
+    - `0.45 m` full reconciled travel = **`22.5` revolutions** = `92,160` encoder steps.
+    - `0.30 m` default `start_column_height` = `15` revolutions = `61,440` steps.
+    - Full `600 mm` screw length = `30` revolutions (never traversed — software
       travel ends at `0.45 m`).
-  - **UNVERIFIED — bench-verify before purchase:** `RM1605` is also sold with
-    10 mm or 20 mm leads. Confirm Amazon B08Q38744X ships **5 mm lead** and
-    measure carriage travel for exactly one screw revolution on the bench
+  - **UNVERIFIED — bench-verify before purchase/build:** confirm the delivered
+    SFS1620 is **20 mm lead** (not 5/10 mm), nut mounting matches the 600 mm
+    rail/carriage, and measure carriage travel for exactly one screw revolution
     before flashing `lead_m_per_rev` or `direction` (`+1`/`-1`).
 
 **Operating mode & multi-turn position tracking (verified register map):**
 
 - Column runs in Feetech **`STEP` mode (`operating_mode` addr `33` = `3`)**
   because position mode (`0`) commands a single-turn angle only, while a
-  `0.45 m` stroke spans `90` screw revolutions. In `STEP` mode, `goal_position`
+  `0.45 m` stroke spans `22.5` screw revolutions. In `STEP` mode, `goal_position`
   (addr `42`, sign-mag bit 15) commands **relative step deltas**; `plan_bus_writes`
   splits every relative move into chunks of at most `MAX_STEP_CHUNK_M = 0.02 m`
-  (`20 mm`, `16,384` steps per chunk) so a single command can never request an
-  unbounded slew.
+  (`20 mm`, `4,096` steps per chunk — exactly one screw revolution) so a single
+  command can never request an unbounded slew.
 - `present_position` (addr `56`, **2 bytes**, sign-magnitude bit 15 per
   `rustypot` STS3215 table) is a **single-turn** reading modulo `4096`.
   Multi-turn height is tracked in software by `MultiTurnTracker` using
@@ -377,27 +439,26 @@ bottom bumper contact (~-0.015) < hard_min (0.000) < bottom switch trip (~0.002)
    immediately** (never continue driving into an endstop on a missing/stuck
    switch). Recovery requires clearing fault and restarting homing from a safe
    position.
-- **CRITICAL bench override — code defaults are too fast/short for a direct
-  45 rpm STS3215 on a 5 mm lead (flagged explicitly for bench verification):**
-  `ColumnHomingMachine` defaults are `fast_speed_mps=0.05`, `slow_speed_mps=0.01`,
-  `phase_timeout_s=15.0`, `total_timeout_s=45.0`, `max_seek_travel_m=1.0`. At the
-  verified max linear speed `~0.00375 m/s` (45 rpm on 5 mm lead), homing from the
-  top (`q ≈ 0.445 m`) to the min switch (`~0.002 m`) travels `~0.443 m`, taking
-  **`~120 s` even at full 45 rpm** — longer than the `45 s` default total timeout,
-  which would fault every cold-start homing from high travel. Therefore, **if the
-  actuator choice keeps a 45 rpm STS3215 on a 5 mm lead**, hardware configuration
-  MUST pass explicit constructor overrides such as:
-  `fast_speed_mps=0.0035`, `slow_speed_mps=0.0015` (strictly `< fast_speed_mps`),
-  `backoff_m=0.01`, `phase_timeout_s=180.0`, `total_timeout_s=300.0`,
-  `max_seek_travel_m=0.60`. Recompute these from measured no-load/under-load
-  screw rpm on the bench if a different actuator or gear ratio is selected.
+- **Defaults updated for the 20 mm-lead decision:** `ColumnHomingMachine`
+  defaults are now `fast_speed_mps=0.012` (80% of the 0.015 m/s no-load speed),
+  `slow_speed_mps=0.004`, `backoff_m=0.01`, `phase_timeout_s=60.0`,
+  `total_timeout_s=180.0`, `max_seek_travel_m=0.60`. Homing from the top
+  (`q ≈ 0.445 m`) to the min switch (`~0.002 m`) travels `~0.443 m`, taking
+  `~37 s` at `0.012 m/s` (inside the 60 s phase and 180 s total). The earlier
+  old `0.05 m/s` default was a 5 mm-lead placeholder and would stall/fault. Recompute
+  these from measured no-load/under-load speed on the bench if the delivered
+  screw or servo differs. The E7 brake must be released before motion and can
+  hold the carriage when homing starts from power-on; verify brake release time
+  before `seek_fast`.
 
 ## What is not on this list
 
-- **Compute** — no onboard computer is listed for a first bring-up. An onboard
-  Pi 5 is an optional later add.
-- **PiPER arms** — a later payload upgrade; the SO-101 arm is a swappable
-  macro.
+- **Compute** — no onboard computer is in the first bench order; bring-up is
+  tethered to an existing laptop over USB serial. Defer an N100/N150 mini-PC
+  (`~$180–$250` allowance) until untethered trials. Do not use the Pi 4
+  (Cecilia) as the robot's real-time/simulation host.
+- **PiPER arms** — the recorded first payload/accuracy upgrade path if bench
+  testing proves SO-101 limits; not part of the first order (see decision log).
 - **Wrist cameras, microphone, suction** — deferred.
 - **Tools, filament, bench 12 V supply** — assume you have them; a bench supply
   is optional (the LeKiwi kit ships a battery).
@@ -411,9 +472,10 @@ bottom bumper contact (~-0.015) < hard_min (0.000) < bottom switch trip (~0.002)
   payload. Gripper = stock parallel-jaw, the arm's 6th DOF.
 - **Base** — LeKiwi 3-omniwheel holonomic, `base_radius = 0.125 m`,
   `wheel_radius = 0.05 m` (the URDF's numbers, from LeRobot's `lekiwi.py`).
-- **Column** — single STS3215 on a linear rail, one prismatic joint
-  `column_lift`. Model travel is **0.00–0.45 m**, reconciled to the 600 mm rail
-  kit (#185).
+- **Column** — single STS3215 on HGR20 linear rails with a **20 mm-lead
+  SFS1620** ball screw, one prismatic joint `column_lift`, plus E7 fail-safe
+  brake. Model travel is **0.00–0.45 m**; linear speed capability **0.015 m/s**
+  (policy cap `0.012 m/s`), reconciled to hardware (#185).
 - **Camera** — one head-mounted RGB-D on `column_top`, REP-103 optical frame
   (the frame exists in the URDF).
 
@@ -436,13 +498,22 @@ bottom bumper contact (~-0.015) < hard_min (0.000) < bottom switch trip (~0.002)
   explicit buy/defer rationale above, `E5` has a dated in-stock quote
   (`CSI3020SW` `$217.72`, CC-knob caveat stated honestly), and `E1`/`E2`/`E6`
   already carry dated SKU quotes; `pyserial` lockfile status is current (#234).
-- **Before ordering, still open (tracked engineering items, not missing BOM rows):**
-  column **actuator / speed** decision (#185 — the verified 45 rpm STS3215 on a
-  5 mm lead gives only ~3.75 mm/s linear speed vs 0.15 m/s policy cap and makes
-  full-stroke homing ~2 minutes at slow seek; stroke itself is reconciled at
-  0.45 m and usable carriage stroke is flagged for measurement); #195 EKF+AMCL
-  sim profile validation on CI (software profile, sensors already chosen);
-  confirm 12 V STS3215 (ST-3215-C018 class) SKU on every arm/base kit link and
-  confirm PSU current-limit behavior on bench if relying on CC mode; SO-101 base
-  mount plate / HGR20 4-block carriage mounting holes.
+- **Closed by v1.2 (2026-12-31):** column **actuator/speed/lead** decision
+  (#185 — SFS1620 20 mm lead + STS3215 + E7 fail-safe brake; 15 mm/s capability,
+  0.012 m/s policy cap, homing defaults updated); torso riser/arm-mount
+  geometry and BOM row 7; arm/gripper keep-vs-upgrade (keep SO-101 Pro, PiPER
+  recorded as later upgrade); onboard compute disposition (tethered first,
+  mini-PC later); localization sensor choice (LD19 + BNO086); tethered host
+  interface gaps E8 (limit-switch USB GPIO), E9 (IMU USB-I2C), E10 (powered
+  USB hub).
+- **Before ordering, still open (bench/order-day checks, not missing decisions):**
+  re-quote the SFS1620 600 mm + HGR20 rail/block split and verify **20 mm lead**
+  and usable stroke on the delivered kit (>= ~0.465 m); confirm 12 V STS3215
+  (ST-3215-C018 class) SKU on every arm/base kit link; confirm E7 brake SKU /
+  12 V coil and coupling adapters + holding torque margin; confirm E8/E9/E10
+  interface SKUs and fit; confirm E5 PSU current-limit behavior;
+  fabricate/measure torso riser from `torso.xacro`; print/verify gripper hinge
+  bosses, fingertip struts and compliant pads; #195 EKF+AMCL sim profile
+  validation on CI (software profile, sensors chosen); SO-101 base mount
+  plate / HGR20 4-block carriage holes.
 - Nothing is ordered yet.

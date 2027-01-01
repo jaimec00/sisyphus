@@ -27,7 +27,7 @@ struct PhysicalSpec
   double soft_lo{0.0};
   double soft_hi{1.0};
   double max_vel{1.0};
-  double lead_m_per_rev{0.005};
+  double lead_m_per_rev{0.020};
   double initial_pos{0.0};
   double zero_servo_steps{2048.0};
 };

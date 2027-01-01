@@ -108,8 +108,9 @@ Do not extrapolate the table to conditions outside the tested cells:
 2. **Column static gravity droop at placeholder gain.** Even without
    instability, `kp=100` N/m on the ~5.2 kg lifted column+arms mass droops
    ~`0.5 m` (`1.2` target settled at ~`0.686 m` when unassisted). A real
-   `RM1605` ball-screw lift has far higher effective stiffness / self-locking
-   behaviour than that placeholder spring. PR #205's sweep therefore applies
+   ball-screw lift with the selected 20 mm-lead SFS1620 and E7 fail-safe brake
+   has far higher effective stiffness/holding than that placeholder spring but is
+   backdrivable unpowered (the brake holds it). PR #205's sweep therefore applies
    test-private servo holds on its in-memory model only (`implicitfast`
    integrator, explicit viscous damping on position actuators, and a stiff
    damped column PD hold `kp=20000, kv=1000`), keeping production `overlay.xml`
@@ -141,10 +142,10 @@ confirm them:
   until real SO-101 pinch retention and real base mass/grip are bench-verified
   (#162/#192 and bench test), even though `0.5 kg` passed in-process forward
   dynamics.
-- **Column lift speed:** respect URDF `column_lift_velocity` (`0.25 m/s`
-  currently marked ESTIMATED — subject to the #185 rotary servo ball-screw
-  speed reconciliation before purchase, since a 45 rpm rotary hobby servo on a
-  5 mm lead screw moves only ~3.75 mm/s).
+- **Column lift speed:** respect URDF `column_lift_velocity` **`0.015 m/s`**
+  capability / `limits.yaml` **`0.012 m/s`** policy (v1.2 #185 decision:
+  STS3215 on 20 mm-lead SFS1620; ~30 s full 0.45 m stroke, vs the rejected
+  3.75 mm/s 5 mm-lead configuration).
 
 ## Pre-purchase geometry and BOM recommendations (link to #187)
 
@@ -155,13 +156,13 @@ confirm them:
    reported in `spec.md` #80), so adding high forward mass at `1.2 m` directly
    eats static tip margin.
 2. **Confirm rail block / screw mass before order.** BOM candidate `HGR20`
-   `600 mm` rail + `RM1605` screw + four blocks + motor bracket puts several
-   kg into the mast base — favourable for static base stability if fixed at
-   chassis level (`column_rail` bottom), unfavourable if hung high on a
+   `600 mm` rail + `SFS1620` 20 mm-lead screw + four blocks + motor bracket puts
+   several kg into the mast base — favourable for static base stability if fixed
+   at chassis level (`column_rail` bottom), unfavourable if hung high on a
    moving carriage. Keep screw drive mass at the chassis base, not the carriage.
-   Reconcile the `600 mm` rail / ~`0.50 m` usable stroke vs `1.2 m` URDF travel
-   mismatch under **#185** before ordering — a `0.5 m` real stroke also reduces
-   maximum column height at which the robot can be driven.
+   The `600 mm` rail / ~`0.50 m` usable stroke vs `0.45 m` model travel is
+   reconciled (#185); a `0.45 m` real stroke also limits maximum column height
+   at which the robot can be driven.
 3. **Hardware E-stop and power cutoff** (BOM v1.1 E1) are independent of tip
    envelope: a dynamic tip risk must not rely on software velocity ramping
    alone to stop base motion.

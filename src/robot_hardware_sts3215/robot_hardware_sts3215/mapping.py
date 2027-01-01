@@ -17,12 +17,16 @@ Servo IDs are configurable bench parameters (kits ship overlapping IDs and
 must be re-ID'd one servo at a time before chaining).
 
 Column drive note (issue #185 / #196): single-turn position mode spans one
-motor revolution = one screw lead (5 mm on nominal RM1605 pitch), far less
-than column travel. ``column_lift`` therefore defaults to Feetech ``STEP``
-operating mode (mode 3, relative signed step moves of at most
-``MAX_STEP_CHUNK_M`` per command), paired with homing on a hardware limit
-switch and soft limits strictly inside hard endstops. Nominal 5 mm lead is
-explicitly an engineering assumption flagged for bench verification (D29).
+motor revolution = one screw lead, far less than column travel. The selected
+first-body drivetrain keeps the STS3215 but uses a 20 mm lead SFS1620 ball
+screw (hardware-bom.md v1.2): one motor revolution is 20 mm of travel, so the
+0.45 m stroke is 22.5 motor revolutions and the 45 rpm servo gives 15 mm/s
+no-load. ``column_lift`` therefore defaults to Feetech ``STEP`` operating
+mode (mode 3, relative signed step moves of at most ``MAX_STEP_CHUNK_M`` per
+command), paired with homing on a hardware limit switch, soft limits strictly
+inside hard endstops, and a fail-safe normally-closed brake on the screw.
+The 20 mm lead is a purchased-part decision still to be confirmed by measuring
+the delivered screw on the bench before flashing ``lead_m_per_rev``.
 """
 
 from __future__ import annotations
@@ -88,7 +92,7 @@ class JointBusSpec:
     hard_max: float = 1.0
     soft_min: float = 0.0
     soft_max: float = 1.0
-    lead_m_per_rev: float = 0.005
+    lead_m_per_rev: float = 0.020
     mimic_of: str | None = None
     mimic_multiplier: float = -1.0
 
@@ -252,7 +256,7 @@ def plan_bus_writes(
 class ColumnScrewModel:
     """Linear travel <-> screw rotation conversion for a ball-screw column."""
 
-    lead_m_per_rev: float = 0.005
+    lead_m_per_rev: float = 0.020
     steps_per_rev: int = RESOLUTION_STEPS
     direction: float = 1.0
 
@@ -357,12 +361,12 @@ class ColumnHomingMachine:
     """
 
     def __init__(self, *, switch_dir: float = -1.0,
-                 fast_speed_mps: float = 0.05,
-                 slow_speed_mps: float = 0.01,
+                 fast_speed_mps: float = 0.012,
+                 slow_speed_mps: float = 0.004,
                  backoff_m: float = 0.01,
-                 phase_timeout_s: float = 15.0,
-                 total_timeout_s: float = 45.0,
-                 max_seek_travel_m: float = 1.0) -> None:
+                 phase_timeout_s: float = 60.0,
+                 total_timeout_s: float = 180.0,
+                 max_seek_travel_m: float = 0.60) -> None:
         """Configure switch approach direction, speeds and safety deadlines."""
         if switch_dir not in (-1.0, 1.0):
             raise ValueError('switch_dir must be +1.0 or -1.0')

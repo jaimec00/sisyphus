@@ -40,8 +40,10 @@ custom risks.
   (`pick_and_place`: grasp, lift, carry, lower, release, verify).
 - **Not built:** Real backend, perception beyond a skeleton, wiring the
   operator skills to the Nav2/MoveIt ROS stack. No hardware purchased.
-- **BOM:** [`hardware-bom.md`](hardware-bom.md) is a candidate parts list.
-  Remaining software work comes before a hardware purchase.
+- **BOM:** [`hardware-bom.md`](hardware-bom.md) v1.2 records the pre-purchase
+  decisions (20 mm-lead SFS1620 column + E7 fail-safe brake, torso riser row 7,
+  SO-101 keep vs PiPER upgrade path, tethered first bring-up / deferred mini-PC).
+  Bench/order-day checks remain; no hardware is purchased.
 
 ## Open questions
 - **Brain LLM choice** (which hosted model) and when to consider a
@@ -55,17 +57,17 @@ custom risks.
   STS3215 lift authored in this repo; no dimension is taken from that paper.
 - **Column travel vs rail length:** reconciled to **0.00–0.45 m** model travel
   on the 600 mm rail kit (#185) across URDF, `limits.yaml`, BOM, `spec.md` and
-  tests. Remaining pre-purchase column decision: direct STS3215 on a 5 mm lead
-  yields only ~3.75 mm/s (45 rpm), so actuator / gear ratio must be chosen (see
-  `hardware-bom.md` speed check and homing timeout overrides).
+  tests. **Closed (v1.2, 2026-12-31):** keep the STS3215 and switch to a
+  **20 mm-lead SFS1620** ball screw (15 mm/s no-load, ~30 s full stroke,
+  0.012 m/s policy cap, ~8x rated torque margin) plus **E7 fail-safe brake**;
+  reject 5 mm lead (3.75 mm/s) and 24 V stepper/CAN drive (new controller/supply).
 
 ## Next steps
-Remaining software work comes before a hardware purchase:
-
-1. **Real backend** behind the same `RobotBackend` interface.
-2. **Perception** that emits structured scene data with coordinates.
-3. **Wire the operator skills** to the classical Nav2/MoveIt ROS stack.
-4. **Open sim issues**, including server-side chore guards and the column
-   travel versus 600 mm rail mismatch.
-5. After that software work, revisit the candidate BOM and a first physical
-   body.
+v1.2 of [`hardware-bom.md`](hardware-bom.md) closes the pre-purchase engineering
+decisions (column 20 mm-lead SFS1620 + E7 brake, torso riser row 7, SO-101 keep
+/ PiPER upgrade path, tethered first bring-up). The next high-ROI step is
+**ordering the first body** once order-day quotes and bench-order checks are
+confirmed, then executing the documented bench bring-up (E-stop/brake, single
+servo re-ID, column homing, serial `ros2_control`); software work that remains
+(physical `RealBackend` adapter, perception-fed manipulation, multi-object
+coverage) can continue while parts ship rather than blocking purchase.

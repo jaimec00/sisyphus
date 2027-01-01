@@ -168,9 +168,9 @@ def test_unwrap_delta_matches_python_reference(lib):
         assert rc == -1
 
 
-def test_mt_tracker_90_revolutions_round_trip_and_python_parity(lib):
-    # 0.45 m column travel on nominal 5 mm screw pitch = 90 revolutions =
-    # 368,640 motor steps — far beyond single-turn 4096-step range.
+def test_mt_tracker_column_travel_round_trip_and_python_parity(lib):
+    # 0.45 m column travel on the selected 20 mm screw pitch = 22.5
+    # revolutions = 92,160 motor steps — far beyond single-turn range.
     h = lib.sts_mt_tracker_create(4096, 1.0)
     py = MultiTurnTracker(resolution=4096, direction=1.0)
     assert h
@@ -181,15 +181,15 @@ def test_mt_tracker_90_revolutions_round_trip_and_python_parity(lib):
         # matching Python MultiTurnTracker).
         assert lib.sts_mt_tracker_update(h, raw, ctypes.byref(total)) == 1
         assert py.update(raw) == 0 and total.value == 0
-        deltas = [800] * 460 + [640]
-        assert sum(deltas) == 368640
+        deltas = [800] * 115 + [160]
+        assert sum(deltas) == 92160
         for d in deltas:
             raw = (raw + d) % 4096
             assert lib.sts_mt_tracker_update(
                 h, raw, ctypes.byref(total)) == 1
             assert total.value == py.update(raw)
-        assert total.value == 368640
-        metres = total.value * 0.005 / 4096.0
+        assert total.value == 92160
+        metres = total.value * 0.020 / 4096.0
         assert metres == pytest.approx(0.45, abs=1e-12)
         for d in reversed(deltas):
             raw = (raw - d) % 4096

@@ -21,7 +21,8 @@ def test_column_steps_respect_limits_velocity_cap_and_never_overshoot():
     guard = default_command_guard(limits)
     cap = limits.motion.velocity_cap(MotionAxis.COLUMN)
     prev = 0.0
-    for _ in range(60):
+    max_steps = int(math.ceil(0.40 / (cap * 0.1))) + 5
+    for _ in range(max_steps):
         nxt = guard.step_column_position(prev, 0.40, 0.1)
         assert abs(nxt - prev) <= cap * 0.1 + 1e-12
         assert 0.0 <= nxt <= 0.40

@@ -361,7 +361,7 @@ def test_full_homing_sequence_below_soft_min_turn_reset_and_reanchor():
     assert b.get_state()['positions']['column_lift'] == pytest.approx(0.002, abs=1e-6)
 
     # Post-homing activation and continuity: small raw move of -82 steps
-    # (~0.1 mm at 819,200 steps/m) shifts measured q by exact relative delta,
+    # (~0.1 mm at 204,800 steps/m) shifts measured q by exact relative delta,
     # with no whole-turn discontinuity jump after 0x0A + reanchor.
     b.deactivate(now_s=t + 0.05)
     ok_act, why = b.activate(now_s=t + 0.1)

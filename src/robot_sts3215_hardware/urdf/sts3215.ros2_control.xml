@@ -56,7 +56,7 @@
     <param name="direction">1.0</param>
     <param name="soft_min">0.005</param>
     <param name="soft_max">0.445</param>
-    <param name="lead_m_per_rev">0.005</param>
+    <param name="lead_m_per_rev">0.020</param>
     <param name="initial_position">0.3</param>
   </joint>
   <joint name="left_shoulder_pan">
