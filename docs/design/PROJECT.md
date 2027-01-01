@@ -16,6 +16,7 @@ lives in [`hardware-bom.md`](hardware-bom.md). Coding rules live in
 | **What the robot currently is** — body, seams, sim stack, gaps | [`spec.md`](spec.md) |
 | **How the body was built** — URDF/MJCF roadmap | [`urdf-mjcf-pr-breakdown.md`](urdf-mjcf-pr-breakdown.md) |
 | **Candidate parts for a first body** | [`hardware-bom.md`](hardware-bom.md) |
+| **Linked order sheet, assembly and software wiring guide** | [`first-body-build-guide.md`](first-body-build-guide.md) |
 | How to work in this repo | [`../../AGENTS.md`](../../AGENTS.md) |
 
 ## Reality check
@@ -38,8 +39,10 @@ custom risks.
   navigation, and MoveIt pick-and-place.
 - **Sim chore:** the sim has a classical pick-and-place of one remote
   (`pick_and_place`: grasp, lift, carry, lower, release, verify).
-- **Not built:** Real backend, perception beyond a skeleton, wiring the
-  operator skills to the Nav2/MoveIt ROS stack. No hardware purchased.
+- **Not built:** physical hardware launch/Real adapter (serial ROS 2 control,
+  endstop input bridge, IMU/LiDAR drivers, calibration), perception-fed
+  manipulation, and multi-object/left-arm coverage beyond `remote_1`. No
+  hardware purchased.
 - **BOM:** [`hardware-bom.md`](hardware-bom.md) v1.2 records the pre-purchase
   decisions (20 mm-lead SFS1620 column + E7 fail-safe brake, torso riser row 7,
   SO-101 keep vs PiPER upgrade path, tethered first bring-up / deferred mini-PC).
@@ -71,3 +74,10 @@ confirmed, then executing the documented bench bring-up (E-stop/brake, single
 servo re-ID, column homing, serial `ros2_control`); software work that remains
 (physical `RealBackend` adapter, perception-fed manipulation, multi-object
 coverage) can continue while parts ship rather than blocking purchase.
+
+**Parallel now (do not wait for hardware):** run MCP usability evaluations in
+sim (Mock/MuJoCo/`robot_mcp --backend ros`) with real LLM tool calls and fixed
+scenarios; measure task success, turns, refusal recovery and latency, and fix
+tool schemas/prompt before physical integration. The linked order sheet,
+assembly sequence and remaining software checklist are in
+[`first-body-build-guide.md`](first-body-build-guide.md).
