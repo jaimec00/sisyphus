@@ -13,7 +13,7 @@ bring-up itself (see `spec.md` / tracker #197).
 2026-12-18 (USD US retail, before tax/shipping); row 3's rail/block split is a
 v1.2 allowance built around the 2026-12-31 GTPBAO SFS1620 listing ($167.48 CAD
 on Amazon.ca — verify USD quote), and row 7 is an allowance. Rows added in
-v1.1/v1.2 (**E1–E7** below) carry **verified quotes where stated or unverified
+v1.1/v1.2 (**E1–E10** below) carry **verified quotes where stated or unverified
 allowances/TBD quotes** — they are budget placeholders to size the order,
 **not** checked retail quotes; verify live prices and links before ordering.
 Nothing on this list has been purchased.
@@ -52,7 +52,10 @@ purchase. Buy these or verified equivalents before powering the robot.
 | **E4** | **Localization sensor plan — DECIDED for v1 purchase: buy Option A (LD19 2D LiDAR) + buy `E3` BNO086 IMU** — A: LDROBOT LD19 (`sensor_msgs/LaserScan` + AMCL on derived/static map); B (RGB-D-only base visual odometry/SLAM) **deferred** — Orbbec Gemini 335 is kept for manipulation perception (#194), not primary base localization | 1 | **Option A verified examples:** LDROBOT **LD19 $99.00** ([Sunhokey](https://sunhokey.cn/products/dtof-lidar-ld19); secondary street range ~$40–$70 cited on [mechsen](https://mechsen.com/best-lidar-sensor-for-robots)) or Slamtec **RPLIDAR A1M8** ~**$94.05** after coupon on Amazon / **$110.01** on Amazon.de ([Amazon search](https://www.amazon.com/rplidar-a1m8), [Amazon.de WayPonDEV B0C9CB2Z29](https://amazon.de/-/en/WayPonDEV-Slamtec-RPLIDAR-A1M8-Scanner/dp/B0C9CB2Z29)) -> **Option A ~$94–$110 verified** (A1M8 coupon price fluctuates; confirm list price at checkout). **Option B: $0 extra** if RGB-D camera kept. | Replaces `ground_truth_odom` on hardware with `robot_localization` EKF (`3.8.3` already locked in `pixi.lock`) fusing wheel odometry `/odom` + `E3` BNO086 gyro, plus AMCL (`nav2-amcl` `1.3.12` already locked) on LD19 `LaserScan` for global map-pose correction. Sim non-ground-truth evidence: `wheel_odom` (no ground truth) navigated to `kitchen` on CI (#237, run `52434884494`), but with pre-registered localization budgets `loc_err_xy <= 0.60 m` / `loc_err_yaw <= 35°` — too coarse to rely on wheel encoders alone around furniture on a real floor, and LiDAR AMCL is lighter and more deterministic on low-texture walls than RGB-D visual SLAM. #195 validates the sim EKF/AMCL profiles in CI; that software validation does not leave sensor selection open. |
 | **E5** | **12 V servo bus supply & power budget** — bench **12 V PSU (`>=20 A` minimum / `>=30 A` preferred class, sizing tiers below)** + branch fuses; onboard LeKiwi 12 V 4500 mAh battery for untethered later | 1 | **Verified $217.72** — Circuit Specialists **CSI3020SW** (`0–30 V` voltage-adjustable switching bench supply rated `20 A` max; fetched page HTTP 200 on 2026-12-29, listed **10 In Stock, ready to be shipped**, free shipping listed on orders over $149). Link: [CSI3020SW](https://www.circuitspecialists.com/CSI3020SW.html). **CC-current-limit honesty:** distributor page confirms voltage adjustability and 20 A rating but **does not state an adjustable CC current-limit knob** — do not rely on supply CC limiting unless verified on a bench CC-CV unit; always combine branch fuses + software `Torque_Limit` (register 48) caps + `E1` NC-cutoff contactor. **$0** if a suitable `>=20 A` PSU is already owned (**verify amperage label, not assumed**). **Warning:** cheap `30V/10A` adjustable units (e.g. NICE-POWER `SPS-C3010` **$36.53**, [Amazon B0CDW12H3X](https://amazon.com/NICE-POWER-Adjustable-Switching-Regulated-Adjustments/dp/B0CDW12H3X)) are **10 A max and undersized** for full base+column bus (`10.8 A` all-stall). | LeKiwi battery is specced in kit for a 3-servo base; powering 13 additional arm/column servos from it without current budget can brown-out or trip voltage sag. |
 | **E6** | **Servo bus / USB-TTL driver topology & cables** — **3 serial bus chains** recommended (see bus plan below) instead of one 16-servo chain: 3 USB-to-TTL STS3215 bus boards (arm kits include 2 boards; add **1** matching 12 V-capable driver board + spare TTL cable set) | +1 board | **Board price verified $4.99–$5.00** — **preferred matching arm-kit board:** Seeed **Servo Driver Board for LeRobot** SKU `100011625` **$5.00** ([Seeed](https://www.seeedstudio.com/Servo-Driver-Board-for-LeRobot-p-6685.html), `5–12 V DC` screw-terminal input, USB/UART jumper — **not** the ESP32 XIAO variant); alt. Waveshare **Bus Servo Adapter (A)** **$4.99** ([Waveshare](https://www.waveshare.com/bus-servo-adapter-a.htm), USB-C+UART, `9–12.6 V`). Landed ~**$15–$25** incl. shipping (single-board shipping dominates). | Replaces "one bus, 16 servos" physical daisy chain with 3 clean chains (arms separate from base/column), isolating a stalled arm bus from base wheel commands and simplifying ID ranges. |
-| **E7** | **Fail-safe column brake** — normally-closed spring-applied electromagnetic brake on the ball-screw input/coupling, **>=0.5 N·m** holding torque, 12 V coil powered from the switched after-`E1` servo bus (de-energised = braked) | 1 | **~$80 allowance** — 0.5 N·m NEMA17-class brake modules list around $60–$85 (e.g. StepperOnline 17BK05 family is 24 V coil; choose a **12 V coil** equivalent or add a small isolated 12 V→24 V boost on the switched bus); exact shaft coupling/adapter **TBD on bench**. Verify holding torque > reflected gravity torque (~0.11 N·m at 20 mm lead, ~2.9 kg moving + 0.5 kg payload). | A vertical ball screw backdrives under gravity when the servo is unpowered/tripped: cutting 12 V via `E1` must engage a mechanical brake, not let the arm-loaded carriage drop. Coil on the switched bus makes E-stop/comm-loss/torque-off fail-safe brake automatically. |
+| **E7** | **Fail-safe column brake** — normally-closed spring-applied electromagnetic brake on the ball-screw input/coupling, **>=0.5 N·m** holding torque, 12 V coil powered from the switched after-`E1` servo bus (de-energised = braked) | 1 | **~$80 allowance** — 0.5 N·m NEMA17-class brake modules list around $60–$85 (e.g. StepperOnline 17BK05 family is 24 V coil; choose a **12 V coil** equivalent or add a small isolated 12 V→24 V boost on the switched bus); exact shaft coupling/adapter **TBD on bench**. Verify holding torque > reflected gravity torque (~0.11 N·m at 20 mm lead, ~2.8–3.4 kg moving + 0.5 kg payload). | A vertical ball screw backdrives under gravity when the servo is unpowered/tripped: cutting 12 V via `E1` must engage a mechanical brake, not let the arm-loaded carriage drop. Coil on the switched bus makes E-stop/comm-loss/torque-off fail-safe brake automatically. |
+| **E8** | **Limit-switch USB input interface** — dedicated small USB-serial GPIO board for the three E2 NC switches (e.g. Raspberry Pi Pico/Pico 2 or Arduino Nano-class, NOT the Pi 4/Cecilia host), with headers/USB cable | 1 | **~$15 allowance** (e.g. Pico 2 ~$5–7 + headers/cable; verify final SKU). 3.3 V NC switches with pull-ups; host reads NO/NC state at >=50 Hz and feeds `ColumnHomingMachine` with >=5 ms debounce. Later onboard mini-PC may read the same switches natively via GPIO. | E2 switches have no host port otherwise: tethered bench bring-up needs a real digital input path for `ColumnHomingMachine` before powered lift motion. The Pi 4 is not a controller host for this robot. |
+| **E9** | **IMU USB-I2C interface** — USB-to-I2C/Qwiic bridge for the BNO086 (e.g. Adafruit FT232H Breakout or equivalent) + Qwiic/STEMMA cable | 1 | **~$25 allowance** (bridge ~$15–20 + cable ~$4–6). Later onboard mini-PC can use native I2C; keep the USB bridge for bench/tethered EKF bring-up. | E3 BNO086 is I²C/SPI/UART; a tethered laptop has no native I²C header, so without this bridge the IMU cannot feed `robot_localization` EKF during first bench tests. |
+| **E10** | **Powered USB hub + cables** — 7-port powered USB 3 hub + USB-C/USB-A/2.0 cables and strain relief for 3 servo bus boards + E8 + E9 + LiDAR + camera | 1 | **~$40 allowance** (hub ~$25–35 + cables ~$10–15; $0 if already owned). | Seven USB endpoints on a laptop; unpowered hub and thin cables brown out / drop serial under servo current spikes. Powered hub also isolates bench host ports. |
 
 **Core rows 1–7 total (v1.2 allowances):** ~$1,434 (camera incl.) / ~$1,170
 (no camera); the original v1.1 6-line total was ~$1,210 / ~$950 before the
@@ -61,16 +64,16 @@ For v1.1/v1.2 additions, summing the verified pre-shipping component quotes abov
 
 - **`E1`+`E2`+`E3`+`E6` verified electronics only:** `$23.49 + $7.83 + $34.95 + $5.00 = $71.27` (`$79.27` including the `$8.00` mid-estimate for `E1` fuses/holders — fuses remain an allowance, not a dated SKU quote).
 - **Localization buy plan (`E3` BNO086 `$34.95` already in the `$71.27` above + `E4` Option A LD19 `$99.00`):** adds **`$99.00`** over that base set -> **$170.27** verified parts (`$178.27` with `$8` fuse allowance).
-- **v1.2 safety addition (`E7` fail-safe brake):** adds an **~$80 allowance** (not a dated SKU quote; coupling/12 V coil TBD) -> **$250.27** parts (`$258.27` with fuse allowance) before `E5`.
-- **With owned suitable `>=20 A` bench PSU ($0 extra):** **$250.27** parts (**$258.27** with fuse allowance) + shipping/tax on the non-PSU items (estimated `$35–$65` landed shipping/tax allowance, not a quote).
-- **With verified `E5` `CSI3020SW` PSU (`$217.72`):** `$250.27 + $217.72 =` **$467.99** parts (**$475.99** with fuse allowance) before tax (`CSI3020SW` page lists free shipping on orders over $149; other rows' shipping remains estimated). If operator substitutes a `>=30 A` CC-CV bench PSU, use its own dated quote in place of `$217.72`.
+- **v1.2 safety/interface additions (`E7` brake ~$80, `E8` endstop interface ~$15, `E9` IMU USB-I2C ~$25, `E10` powered hub ~$40):** adds **~$160 allowance** (not dated SKU quotes; coupling/coil/SKU TBD) -> **$330.27** parts (`$338.27` with fuse allowance) before `E5`.
+- **With owned suitable `>=20 A` bench PSU ($0 extra):** **$330.27** parts (**$338.27** with fuse allowance) + shipping/tax on the non-PSU items (estimated `$35–$65` landed shipping/tax allowance, not a quote).
+- **With verified `E5` `CSI3020SW` PSU (`$217.72`):** `$330.27 + $217.72 =` **$547.99** parts (**$555.99** with fuse allowance) before tax (`CSI3020SW` page lists free shipping on orders over $149; other rows' shipping remains estimated). If operator substitutes a `>=30 A` CC-CV bench PSU, use its own dated quote in place of `$217.72`.
 
 **Approximate landed first-body budget (v1.2, with verified E5 PSU):** core
-rows 1–7 `~$1,434` + electronics/brake/PSU `~$468` + shipping/tax allowance
-`$35–$65` = **~$1,940–$1,970** before optional onboard compute. With an owned
-`>=20 A` bench PSU it is **~$1,690–$1,750**. Onboard compute is deferred (see
-decision log below). All non-verified prices/allowances must be re-quoted at
-order day per D29.
+rows 1–7 `~$1,434` + electronics/brake/interfaces/PSU `~$548` + shipping/tax
+allowance `$35–$65` = **~$2,020–$2,050** before optional onboard compute.
+With an owned `>=20 A` bench PSU it is **~$1,770–$1,830**. Onboard compute is
+deferred (see decision log below). All non-verified prices/allowances must be
+re-quoted at order day per D29.
 
 #### `E1` / `E5` / `E6` safety & electrical verification notes (pre-purchase)
 
@@ -228,9 +231,14 @@ With verified STS3215 no-load speed `0.222 s/60°` (`≈ 0.75 rev/s`):
   use the Pi 4 (Cecilia) as the robot's real-time sim/controller host. Defer an
   onboard N100/N150 mini-PC (`~$180–$250` allowance) until untethered trials;
   it has more ROS 2/Nav2/perception headroom than a Pi 5 at similar kit cost.
-- **Sensors / base (unchanged):** Orbbec Gemini 335 (`$264` allowance) for
-  manipulation perception, LD19 LiDAR + BNO086 IMU for non-ground-truth base
-  localization, LeKiwi 12 V base and 3-bus electrical plan as in v1.1.
+- **Sensors / base / host interfaces (unchanged parts + new E8–E10):**
+  Orbbec Gemini 335 (`$264` allowance) for manipulation perception, LD19
+  LiDAR + BNO086 IMU for non-ground-truth base localization, LeKiwi 12 V base
+  and 3-bus electrical plan as in v1.1. Because first bench bring-up is
+  tethered to a laptop, add the missing host interfaces: **E8** dedicated
+  USB-serial GPIO board (Pico/Arduino class) for the three E2 NC limit switches,
+  **E9** USB-to-I2C/Qwiic bridge for BNO086, **E10** powered USB hub + cables.
+  These are not the Pi 4/Cecilia host.
 - **Spare/print kit:** E6 extra USB-TTL board + spare TTL cable set, row 6
   print set includes jaw hinge bosses/fingertip struts; add spare STS3215s
   (row 4 qty 3).
@@ -495,14 +503,17 @@ bottom bumper contact (~-0.015) < hard_min (0.000) < bottom switch trip (~0.002)
   0.012 m/s policy cap, homing defaults updated); torso riser/arm-mount
   geometry and BOM row 7; arm/gripper keep-vs-upgrade (keep SO-101 Pro, PiPER
   recorded as later upgrade); onboard compute disposition (tethered first,
-  mini-PC later); localization sensor choice (LD19 + BNO086).
+  mini-PC later); localization sensor choice (LD19 + BNO086); tethered host
+  interface gaps E8 (limit-switch USB GPIO), E9 (IMU USB-I2C), E10 (powered
+  USB hub).
 - **Before ordering, still open (bench/order-day checks, not missing decisions):**
   re-quote the SFS1620 600 mm + HGR20 rail/block split and verify **20 mm lead**
   and usable stroke on the delivered kit (>= ~0.465 m); confirm 12 V STS3215
   (ST-3215-C018 class) SKU on every arm/base kit link; confirm E7 brake SKU /
-  12 V coil and coupling adapters + holding torque margin; confirm E5 PSU
-  current-limit behavior; fabricate/measure torso riser from `torso.xacro`;
-  print/verify gripper hinge bosses, fingertip struts and compliant pads; #195
-  EKF+AMCL sim profile validation on CI (software profile, sensors chosen);
-  SO-101 base mount plate / HGR20 4-block carriage holes.
+  12 V coil and coupling adapters + holding torque margin; confirm E8/E9/E10
+  interface SKUs and fit; confirm E5 PSU current-limit behavior;
+  fabricate/measure torso riser from `torso.xacro`; print/verify gripper hinge
+  bosses, fingertip struts and compliant pads; #195 EKF+AMCL sim profile
+  validation on CI (software profile, sensors chosen); SO-101 base mount
+  plate / HGR20 4-block carriage holes.
 - Nothing is ordered yet.
