@@ -1728,29 +1728,29 @@ def test_head_camera_optical_frame_is_rep103_optical(parsed_model):
     assert len(rpy) == 3 and all(isinstance(v, float) for v in rpy), (
         'head_camera_optical_joint origin rpy is %r.' % (rpy,))
     r = _rotation_from_rpy(rpy)
-    # Body axes expressed in the optical frame. With the optical convention
-    # (z fwd / x right / y down) the body's +x (forward) lands on +z, +y
-    # (left) on -x, and +z (up) on -y.
-    body_axes = {
-        '+x (forward)': (1.0, 0.0, 0.0),
-        '+y (left)': (0.0, 1.0, 0.0),
-        '+z (up)': (0.0, 0.0, 1.0),
+    # Columns of the URDF child-frame rotation are the optical child axes
+    # expressed in the body frame: +x right = body -y, +y down = body -z,
+    # +z forward = body +x.
+    expected_columns = {
+        'optical +x (right)': (0.0, -1.0, 0.0),
+        'optical +y (down)': (0.0, 0.0, -1.0),
+        'optical +z (forward)': (1.0, 0.0, 0.0),
     }
-    expected = {
-        '+x (forward)': (0.0, 0.0, 1.0),
-        '+y (left)': (-1.0, 0.0, 0.0),
-        '+z (up)': (0.0, -1.0, 0.0),
+    observed_columns = {
+        'optical +x (right)': tuple(r[i][0] for i in range(3)),
+        'optical +y (down)': tuple(r[i][1] for i in range(3)),
+        'optical +z (forward)': tuple(r[i][2] for i in range(3)),
     }
-    observed = {name: _rotate(r, vec) for name, vec in body_axes.items()}
-    mismatch = [(name, observed[name], expected[name])
-                for name in body_axes
-                if not all(abs(observed[name][i] - expected[name][i])
+    mismatch = [(name, observed_columns[name], expected_columns[name])
+                for name in expected_columns
+                if not all(abs(observed_columns[name][i]
+                               - expected_columns[name][i])
                            < PLACEMENT_TOL_M for i in range(3))]
     assert not mismatch, (
-        'head_camera_optical_joint rpy=%s does not map the body axes onto the '
-        'REP-103 optical convention (z forward, x right, y down): %r. For a '
-        'housing with depth axis along +x the body->optical transform is '
-        '(0, -pi/2, +pi/2).' % (list(rpy), mismatch))
+        'head_camera_optical_joint rpy=%s does not give the REP-103 optical '
+        'axes (z forward, x right, y down): %r. For a housing whose depth axis '
+        'is body +x the transform is (-pi/2, 0, -pi/2).' % (
+            list(rpy), mismatch))
 
 
 def test_head_camera_optical_frame_origin_matches_the_mount(parsed_model):

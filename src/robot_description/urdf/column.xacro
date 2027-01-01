@@ -345,21 +345,17 @@
        (the lens), rotated so the camera's depth/viewing axis (the body's +x)
        lands on optical +z with x right and y down.
 
-       That rotation is rpy "(0, -pi/2, +pi/2)" under urdfdom's fixed-axis
-       roll-pitch-yaw (R = Rx·Ry·Rz about the *link* X/Y/Z in Rz·Ry·Rx matrix
-       order), which maps body +x (depth, forward) -> optical +z, body +y
-       (left) -> optical -x (right), body +z (up) -> optical -y (down).
-       Verified numerically against the urdf_parser_py model in
-       test_head_camera_optical_frame_is_rep103_optical. The stock
-       "-pi/2 0 -pi/2" camera transform is correct only for a camera_link
-       whose viewing axis is *not* the link's +x; here the housing is drawn
-       with the depth axis along +x (forward), so the naive stock value would
-       leave the camera gazing off the robot's left flank. The rotation is a
-       property of the REP-105 convention, not a tunable.
-       It is the frame every camera->base transform will publish detections
-       in (D26: project detections to metric poses). -->
+       That rotation is rpy "(-pi/2, 0, -pi/2)" under urdfdom's fixed-axis
+       roll-pitch-yaw (R = Rz·Ry·Rx matrix order), which gives the optical
+       frame axes expressed in the body frame as: +x (right) = body -y,
+       +y (down) = body -z, +z (forward) = body +x. The optical +z depth axis
+       therefore points along the housing's +x forward axis, matching the
+       visual mesh and the overlay site in mjcf/overlay.xml. The rotation is
+       a property of the REP-105 convention, not a tunable. It is the frame
+       every camera->base transform publishes detections in (D26: project
+       detections to metric poses). -->
   <joint name="head_camera_optical_joint" type="fixed">
-    <origin xyz="0 0 0" rpy="0 ${-pi/2} ${pi/2}"/>
+    <origin xyz="0 0 0" rpy="${-pi/2} 0 ${-pi/2}"/>
     <parent link="head_camera_link"/>
     <child link="head_camera_optical_frame"/>
   </joint>

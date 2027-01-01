@@ -171,17 +171,16 @@ def test_head_camera_orientation_is_rep103_optical():
     At the (static, zero) home state the ``column_top`` body's own world
     orientation is the identity (only fixed joints and a prismatic slide lie
     before it), so the sensor site's world orientation equals the overlay's
-    declared ``euler="0 -pi/2 +pi/2"`` applied by MuJoCo. The resulting frame
-    is the REP-103 optical frame: z forward (the head's +x, the depth axis),
-    x right, y down. That is the frame road-map #4's RGB-D pipeline consumes,
-    and is what the issue means by "camera present at the correct pose".
+    declared quaternion applied by MuJoCo. The resulting frame is the
+    REP-103 optical frame: z forward (the head's +x, the depth axis), x
+    right (body -y), y down (body -z).
     """
     model = load_mjcf_model()
     _, _, rot = _camera_site_frame(model)
-    # Probe-verified REP-103 optical frame at home (see status.md R-PR7-6):
-    #   z forward/+world-x, x right/+world-y, y down/-world-z.
-    expected = np.array([[0.0, 0.0, -1.0],
-                         [1.0, 0.0, 0.0],
+    # REP-103 optical frame at home (columns are the optical axes in world):
+    #   +x right = -world-y, +y down = -world-z, +z forward = +world-x.
+    expected = np.array([[0.0, 0.0, 1.0],
+                         [-1.0, 0.0, 0.0],
                          [0.0, -1.0, 0.0]])
     np.testing.assert_allclose(rot, expected, atol=1e-3)
 

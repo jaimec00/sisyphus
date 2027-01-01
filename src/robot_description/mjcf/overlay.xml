@@ -103,9 +103,12 @@
   <!-- PR7-HEAD-CAMERA-BEGIN
   Head camera sensor site at the REP-103 optical frame, relative to column_top
   (R-PR7-6): column_top -> head_camera_mount (xyz 0 0 0.05, rpy 0) ->
-  head_camera_link -> head_camera_optical_joint (xyz 0 0 0, rpy 0 -pi/2 +pi/2) ->
-  head_camera_optical_frame. So pos (0,0,0.05), euler (0, -pi/2, +pi/2).
+  head_camera_link -> head_camera_optical_joint (xyz 0 0 0, rpy -pi/2 0 -pi/2) ->
+  head_camera_optical_frame. Position (0,0,0.05); quaternion (w,x,y,z) =
+  (0.5, -0.5, 0.5, -0.5), which puts optical +z forward along body +x,
+  +x right along body -y and +y down along body -z. Previous euler
+  (0,-pi/2,+pi/2) gave the transposed/backward frame (camera looked -x).
   -->
-    <site name="head_camera_site" pos="0 0 0.05" euler="0 -1.5708 1.5708" size="0.01"/>
+    <site name="head_camera_site" pos="0 0 0.05" quat="0.5 -0.5 0.5 -0.5" size="0.01"/>
   <!-- PR7-HEAD-CAMERA-END -->
 </mujoco>
