@@ -34,7 +34,7 @@
 
   Shape (per arm, all joints revolute; the fixed mount is not a DOF):
 
-      column_top —fixed (<side>_arm_mount_joint)→ <side>_shoulder_link
+      torso_link —fixed (<side>_arm_mount_joint)→ <side>_shoulder_link
       <side>_shoulder_link —revolute (<side>_shoulder_pan)→ <side>_shoulder_pitch_link
       <side>_shoulder_pitch_link —revolute (<side>_shoulder_lift)→ <side>_upper_arm_link
       <side>_upper_arm_link —revolute (<side>_elbow_flex)→ <side>_lower_arm_link
@@ -142,7 +142,7 @@
   <xacro:macro name="so101_arm"
                params="name mount_xyz mount_rpy meshes_dir">
     <joint name="${name}_arm_mount_joint" type="fixed">
-      <parent link="column_top"/>
+      <parent link="torso_link"/>
       <child link="${name}_shoulder_link"/>
       <origin xyz="${mount_xyz}" rpy="${mount_rpy}"/>
     </joint>

@@ -207,6 +207,10 @@ REENABLED_PAIRS = sorted(
 #: between them is an adjacency artefact, never a plan-avoidable collision.
 KEPT_BODY_PAIRS = sorted([
     ('column_rail_link', 'column_top'),
+    ('column_top', 'torso_link'),
+    ('torso_link', 'left_shoulder_link'),
+    ('torso_link', 'right_shoulder_link'),
+    ('torso_link', 'head_camera_link'),
     ('base_link', 'base_chassis_link'),
     ('base_link', 'base_footprint'),
 ])

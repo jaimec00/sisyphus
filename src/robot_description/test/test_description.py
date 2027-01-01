@@ -153,6 +153,7 @@ EXPECTED_LINKS = {
     'base_right_wheel_link',
     'column_rail_link',
     'column_top',
+    'torso_link',
     'head_camera_link',
     'head_camera_optical_frame',
     'left_shoulder_link',
@@ -1795,6 +1796,149 @@ def test_head_camera_frames_are_present_and_optical_frame_is_massless(parsed_mod
         'head_camera_optical_frame is a pure frame and must stay massless.')
 
 
+def _bounds_from_box(size, center):
+    """Return ``((xlo, ylo, zlo), (xhi, yhi, zhi))`` for an axis-aligned box."""
+    half = tuple(float(v) / 2.0 for v in size)
+    return (
+        tuple(float(center[i]) - half[i] for i in range(3)),
+        tuple(float(center[i]) + half[i] for i in range(3)),
+    )
+
+
+def _bounds_overlap(a, b):
+    """Return True when axis-aligned ``(lo, hi)`` bounds share interior volume."""
+    return all(a[0][i] < b[1][i] and b[0][i] < a[1][i] for i in range(3))
+
+
+def test_torso_riser_connects_carriage_shoulders_and_camera(parsed_model):
+    """The new torso solid fills the frame gaps between carriage, arms and camera.
+
+    The shoulder mounts sit ``shoulder_offset_z = 0.50 m`` above ``column_top``
+    and the camera sits ``0.05 m`` above it. Without geometry in between, fixed
+    joints still hold the bodies together in physics but every render shows the
+    arms and camera floating. This asserts the torso link is fixed to the
+    carriage, reaches both shoulder mounts, and actually overlaps the camera
+    housing so the visual is connected.
+    """
+    joint = parsed_model.joint_map.get('torso_mount_joint')
+    assert joint is not None and joint.type == 'fixed', (
+        'torso_mount_joint must be a fixed joint carrying torso_link')
+    assert (joint.parent, joint.child) == ('column_top', 'torso_link'), (
+        'torso_mount_joint must connect column_top -> torso_link; got %r -> %r'
+        % (joint.parent, joint.child))
+    assert all(abs(v) < PLACEMENT_TOL_M for v in _joint_xyz(joint)), (
+        'torso_link origin must sit at the column_top datum')
+
+    torso = parsed_model.link_map['torso_link']
+    boxes = []
+    for collision in torso.collisions:
+        if getattr(collision.geometry, 'size', None) is not None:
+            size, center = _box_geometry(collision, "torso_link's <collision>")
+            boxes.append(_bounds_from_box(size, center))
+    assert boxes, 'torso_link must carry box collision geometry'
+    assert min(b[0][2] for b in boxes) <= PLACEMENT_TOL_M, (
+        'torso geometry must reach down to the column_top datum (z=0)')
+    assert max(b[1][2] for b in boxes) >= ROBOT_MODEL_SHOULDER_OFFSET_Z - PLACEMENT_TOL_M, (
+        'torso geometry must reach the shoulder mount height z=%s'
+        % ROBOT_MODEL_SHOULDER_OFFSET_Z)
+
+    crossbars = [b for b in boxes
+                 if b[0][2] < ROBOT_MODEL_SHOULDER_OFFSET_Z < b[1][2] + PLACEMENT_TOL_M]
+    assert any(
+        b[0][1] <= -ROBOT_MODEL_SHOULDER_OFFSET_Y + PLACEMENT_TOL_M
+        and b[1][1] >= ROBOT_MODEL_SHOULDER_OFFSET_Y - PLACEMENT_TOL_M
+        and b[0][0] <= 0.0 <= b[1][0]
+        for b in crossbars), (
+        'a torso crossbar must span both shoulder y offsets and overlap the '
+        'shoulder bases in x')
+
+    camera = parsed_model.link_map['head_camera_link']
+    cam_size, cam_center = _box_geometry(
+        camera.collisions[0], "head_camera_link's <collision>")
+    camera_joint_xyz = _joint_xyz(
+        parsed_model.joint_map['head_camera_mount'])
+    cam_bounds = _bounds_from_box(
+        cam_size,
+        tuple(cam_center[i] + camera_joint_xyz[i] for i in range(3)))
+    assert any(_bounds_overlap(b, cam_bounds) for b in boxes), (
+        'the camera housing does not overlap torso geometry; it would float '
+        'above the carriage again')
+
+
+def test_gripper_geometry_bridges_pivots_and_fingertips(parsed_model):
+    """Each gripper has hinge bosses to its pivots and struts to its fingertip pads.
+
+    The jaw meshes sit 2 mm clear of ``Fixed_Jaw`` and the fingertip pad boxes
+    sit 16 mm clear of the jaw meshes in the symmetric re-model; the meshes are
+    rigidly joined through the joint frames but visibly detached. The cylinders
+    added in ``gripper.xacro`` must overlap both ends of each gap.
+    """
+    fixed_jaw_half_z = 0.024  # Fixed_Jaw.stl measured half extent along z
+    moving_jaw_half_z = 0.024  # Moving_Jaw.stl measured half extent along z
+    moving_jaw_x = (-0.01, 0.082)  # after the pi/2 visual yaw
+    for side in ARMS:
+        base_link = parsed_model.link_map['%s_gripper_base_link' % side]
+        bosses = []
+        for collision in base_link.collisions:
+            radius = getattr(collision.geometry, 'radius', None)
+            length = getattr(collision.geometry, 'length', None)
+            if radius is not None and length is not None:
+                center = collision.origin.xyz if collision.origin else (0, 0, 0)
+                bosses.append((float(center[2]) - float(length) / 2.0,
+                               float(center[2]) + float(length) / 2.0))
+        assert len(bosses) >= 2, '%s gripper has no hinge bosses' % side
+        assert any(lo <= fixed_jaw_half_z + PLACEMENT_TOL_M
+                   and hi >= 0.05 - PLACEMENT_TOL_M for lo, hi in bosses), (
+            '%s upper jaw pivot is not connected to the fixed-jaw body' % side)
+        assert any(lo <= -0.05 + PLACEMENT_TOL_M
+                   and hi >= -fixed_jaw_half_z - PLACEMENT_TOL_M
+                   for lo, hi in bosses), (
+            '%s lower jaw pivot is not connected to the fixed-jaw body' % side)
+
+        for jaw in ('upper', 'lower'):
+            jaw_link = parsed_model.link_map[
+                '%s_gripper_%s_jaw_link' % (side, jaw)]
+            bridges = []
+            for collision in jaw_link.collisions:
+                radius = getattr(collision.geometry, 'radius', None)
+                length = getattr(collision.geometry, 'length', None)
+                if radius is not None and length is not None:
+                    center = collision.origin.xyz if collision.origin else (0, 0, 0)
+                    bridges.append((float(center[0]), float(center[2]),
+                                    float(radius), float(length)))
+            assert bridges, '%s %s jaw has no fingertip strut' % (side, jaw)
+
+            tip_link = parsed_model.link_map[
+                '%s_gripper_%s_tip_link' % (side, jaw)]
+            tip_size, tip_center = _box_geometry(
+                tip_link.collisions[0], '%s %s tip' % (side, jaw))
+            tip_joint_xyz = _joint_xyz(parsed_model.joint_map[
+                '%s_gripper_%s_tip_joint' % (side, jaw)])
+            tip_x = tuple(tip_joint_xyz[0] + tip_center[0]
+                          + s * tip_size[0] / 2.0 for s in (-1, 1))
+            tip_z = tuple(tip_joint_xyz[2] + tip_center[2]
+                          + s * tip_size[2] / 2.0 for s in (-1, 1))
+
+            connected = False
+            for x, z, radius, length in bridges:
+                bridge_x = (x - radius, x + radius)
+                bridge_z = (z - length / 2.0, z + length / 2.0)
+                overlaps_tip = (
+                    bridge_x[0] < tip_x[1] and tip_x[0] < bridge_x[1]
+                    and bridge_z[0] < tip_z[1] and tip_z[0] < bridge_z[1])
+                overlaps_jaw_mesh = (
+                    bridge_x[0] < moving_jaw_x[1]
+                    and moving_jaw_x[0] < bridge_x[1]
+                    and bridge_z[0] < moving_jaw_half_z
+                    and -moving_jaw_half_z < bridge_z[1])
+                if overlaps_tip and overlaps_jaw_mesh:
+                    connected = True
+                    break
+            assert connected, (
+                '%s %s fingertip pad and jaw mesh are not bridged by any '
+                'strut' % (side, jaw))
+
+
 def test_solid_links_have_visual_and_collision_geometry(parsed_model):
     """Every link that is a body has geometry, and the body clears the wheels.
 
@@ -2070,8 +2214,8 @@ def test_so101_two_arms_mount_off_column_top_at_the_robot_model_shoulders(parsed
             '%s_arm_mount_joint is at %s in column_top; expected '
             '(0, %s, %s) (RobotModel.shoulder).' % (
                 side, list(xyz), want_y, want_z))
-        assert joint.parent == 'column_top', (
-            '%s mounts off %s, not column_top' % (side, joint.parent))
+        assert joint.parent == 'torso_link', (
+            '%s mounts off %s, not torso_link' % (side, joint.parent))
         assert joint.child == '%s_shoulder_link' % side, (
             '%s_arm_mount_joint must child %s_shoulder_link, not %s' % (
                 side, side, joint.child))
